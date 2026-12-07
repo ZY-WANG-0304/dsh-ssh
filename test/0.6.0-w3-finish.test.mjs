@@ -8,8 +8,10 @@
 //  - i18n-08：去掉英文 dev 腔文案、删掉与基础字典逐字相同的 `panel.refresh` 覆盖。
 //  - F-05：确认没有引用的顶层声明已从 50/50-settings-section/82 删除，仍有调用点
 //    的保留（删除依据是当时的全仓引用计数，报告里附命令）。
-//  - PERF-12：save/delete 需要调用的远端 $HOME 缓存失效钩子存在并已混入
-//    RemoteManager（路由接线归 lib/routes/hosts.js 的 owner，见报告）。
+//  - PERF-12：save/delete 需要调用的远端 $HOME 缓存失效钩子存在并已混入 RemoteManager
+//    （本用例只锁“存在性 + 已混入”，不锁行为：真正的“保存/删除后缓存被清、改用户名后
+//    重新解析 $HOME”由 test/0.6.0-security-boundaries.test.mjs 的 PERF-12 用例覆盖，
+//    见 w4a-tests FG-5；路由接线归 lib/routes/hosts.js 的 owner，见报告）。
 //
 // 客户端分片不能 import，字典/纯函数用 vm 从真实源码求值（同 0.5.0-panel 系列）。
 import assert from 'node:assert/strict'
@@ -195,12 +197,14 @@ test('50 的注释里不再描述已删除的 panel-nav 订阅总线', () => {
 
 // ── PERF-12 钩子（路由接线由 hosts.js owner 完成） ─────────────────────────
 
-test('PERF-12：save/delete 要调用的远端 $HOME 缓存失效钩子存在且已混入 RemoteManager', () => {
+test('PERF-12：save/delete 要调用的远端 $HOME 缓存失效钩子存在且已混入 RemoteManager（只锁存在性/混入；行为覆盖见 0.6.0-security-boundaries）', () => {
   const runtime = readMain('lib/remote/runtime.js')
   assert.match(runtime, /invalidateHostHome\(hostId\) \{/u, '钩子必须按设备 id 清缓存')
   assert.match(runtime, /const key = this\.hostHomeKey\(host\)/u, '缓存键是 id + 目标身份')
   const remote = readMain('lib/remote.js')
   assert.match(remote, /Object\.assign\(RemoteManager\.prototype, runtimeMethods/u, '钩子要能被 manager.invalidateHostHome 调用')
-  // 行为本身由 test/0.6.0-sshperf-opt.test.mjs 的 PERF-12 用例覆盖；路由里的
-  // 两处调用归 lib/routes/hosts.js 的 owner（w3-security2）接线，见报告。
+  // 行为本身（save/delete 后 invalidation 被调用、改用户名后重新探测）由
+  // test/0.6.0-security-boundaries.test.mjs 的 PERF-12 用例执行级覆盖（w4a-tests
+  // FG-5：把 invalidateHostHome 的 body 改坏时，本文件保持绿、那个文件变红）。
+  // 路由里的两处调用归 lib/routes/hosts.js 的 owner（w3-security2）接线，见报告。
 })

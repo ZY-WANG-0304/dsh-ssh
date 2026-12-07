@@ -7,11 +7,15 @@
 // 路径），诊断要用的 errno/错误码保留；被抹掉的本机文件名以
 // `(file: state.json)` 形式留在行尾，目录名不保留（可能等于用户名）。
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 import { createPluginLog, redactLogLine } from '../lib/index.js'
+import { RemoteStore } from '../lib/store.js'
 import { REDACTED_PATH } from '../lib/util.js'
 
 const ROOT_URL = new URL('../', import.meta.url)
@@ -223,4 +227,204 @@ test('SEC-08 static: native.js info lines and secrets.js warn lines pass through
   for (const line of warns) {
     assert.match(line, /redactText\(/u, `secrets warn line must be redacted: ${line.trim()}`)
   }
+})
+
+// ---------------------------------------------------------------------------
+// 0.6.0 Wave 4B F1: lib/store.js 的直写 console 收进脱敏出口
+//
+// SEC-08 的静态断言原来只扫 lib/index.js，store 里三处直写 console.* 逃过了门禁：
+// state.json 损坏时，备份文件的绝对路径（含用户名）直接进 Host 日志，注入的
+// 插件 log 收不到。现在三处走 `this.log`，默认 fallback（没注入 log 的宿主）
+// 也先过 redactText；这里同时锁住静态扫描与两端运行行为。
+// ---------------------------------------------------------------------------
+
+/** 浏览器半：lib/client.js（产物）、lib/client.xterm.js 与 lib/client/ 分片。 */
+const BROWSER_HALF = /^lib\/client/u
+const CONSOLE_CALL = /console\.(?:log|warn|error|info|debug)\s*\(/u
+
+/**
+ * Three console calls live inside remote shell command strings (`node -e '…'`):
+ * they execute on the other machine and are not this host's SEC-08 sink. Each
+ * entry pins the exact call plus the remote-command marker that proves it, and
+ * the test fails when an entry goes stale (ratchet, same idea as the static
+ * route gate).
+ */
+const REMOTE_COMMAND_CONSOLE = [
+  { file: 'lib/preflight.js', needle: "r.on('error',()=>console.log('000'))", marker: 'node -e' },
+  { file: 'lib/remote/shared.js', needle: 'console.log(r.status)', marker: 'fetch(' },
+  { file: 'lib/remote/deploy.js', needle: "console.log('busy')", marker: 'net.connect' }
+]
+
+/** Every `.js` file under `lib/`, repo-relative (`lib/store.js`, …). */
+function listNodeSourceFiles(relativeDir = 'lib') {
+  const files = []
+  const absolute = fileURLToPath(new URL(`${relativeDir}/`, ROOT_URL))
+  for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+    const relative = `${relativeDir}/${entry.name}`
+    if (entry.isDirectory()) files.push(...listNodeSourceFiles(relative))
+    else if (entry.name.endsWith('.js')) files.push(relative)
+  }
+  return files
+}
+
+/** The one console fallback block in lib/store.js, as 0-based line indexes. */
+function storeFallbackLines() {
+  const lines = readSource('lib/store.js').split('\n')
+  const start = lines.findIndex((line) => line.includes('// SEC-08 fallback:'))
+  const end = lines.findIndex((line) => line.includes('// /SEC-08 fallback'))
+  assert.ok(start >= 0 && end > start, 'lib/store.js must delimit its SEC-08 console fallback')
+  return { lines, start, end }
+}
+
+test('SEC-08 static: no host-side file under lib/ writes console outside the redacted store fallback', () => {
+  const { lines, start, end } = storeFallbackLines()
+  const fallback = lines.slice(start + 1, end).join('\n')
+  assert.match(fallback, /redactText\(/u, 'the fallback must mask the line before printing it')
+  assert.equal((fallback.match(/console\.(?:log|warn|error|info|debug)\s*\(/gu) || []).length, 3,
+    'the fallback has exactly one console method per level')
+
+  // F-10 (W4B): the old SEC-08 assertion read only `lib/index.js`, so store.js'
+  // three direct console writes were invisible. The scan now covers the whole
+  // Host half under lib/. Guard the breadth itself: a silent shrink (bad glob,
+  // renamed directory) must not turn the gate green.
+  const allFiles = listNodeSourceFiles()
+  const hostFiles = allFiles.filter((relative) => !BROWSER_HALF.test(relative))
+  assert.ok(hostFiles.length >= 70, `lib/ Host half scan is suspiciously small: ${hostFiles.length} files`)
+  for (const file of ['lib/index.js', 'lib/store.js', 'lib/routes.js', 'lib/transfer.js', 'lib/ssh.js']) {
+    assert.ok(hostFiles.includes(file), `${file} must stay inside the SEC-08 console scan`)
+  }
+  // The browser half is filtered, not missing: the walk must still see it.
+  for (const file of ['lib/client.js', 'lib/client.xterm.js', 'lib/client/90-apply.js']) {
+    assert.ok(allFiles.includes(file), `${file} must be found by the lib/ walk (filtered later, not skipped)`)
+  }
+  for (const entry of REMOTE_COMMAND_CONSOLE) {
+    assert.ok(hostFiles.includes(entry.file), `${entry.file} must stay inside the scan (its console call is allowlisted)`)
+  }
+
+  const offenders = []
+  for (const relative of hostFiles) {
+    if (BROWSER_HALF.test(relative)) continue
+    for (const [index, line] of readSource(relative).split('\n').entries()) {
+      if (!CONSOLE_CALL.test(line)) continue
+      if (relative === 'lib/store.js' && index > start && index < end) continue
+      if (REMOTE_COMMAND_CONSOLE.some((entry) => entry.file === relative && line.includes(entry.needle))) continue
+      offenders.push(`${relative}:${index + 1}: ${line.trim()}`)
+    }
+  }
+  assert.deepEqual(offenders, [], 'all host-side console output must go through the injected redacted log')
+
+  // The allowlisted lines are remote command strings, not local logging.
+  for (const entry of REMOTE_COMMAND_CONSOLE) {
+    const line = readSource(entry.file).split('\n').find((row) => row.includes(entry.needle))
+    assert.ok(line, `${entry.file} no longer contains the remote-command console call`)
+    assert.ok(line.includes(entry.marker), `${entry.file} console call is no longer inside ${entry.marker}`)
+  }
+})
+
+function consoleCapture() {
+  const rows = []
+  const saved = { log: console.log, warn: console.warn, error: console.error }
+  console.log = (...args) => rows.push(args.join(' '))
+  console.warn = (...args) => rows.push(args.join(' '))
+  console.error = (...args) => rows.push(args.join(' '))
+  return {
+    rows,
+    restore: () => {
+      console.log = saved.log
+      console.warn = saved.warn
+      console.error = saved.error
+    }
+  }
+}
+
+async function makeStoreHome(t) {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-ssh-sec08-store-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  return { home, root: join(home, 'ssh-remote') }
+}
+
+function assertNoLocalPath(text, home, label) {
+  assert.equal(text.includes(home), false, `${label} leaks the store home: ${text}`)
+  assert.equal(/[A-Za-z]:[\\/]/u.test(text), false, `${label} leaks a drive path: ${text}`)
+}
+
+test('SEC-08 store: the corrupt-state warning reaches the injected redacted sink and never the console', async (t) => {
+  const { home, root } = await makeStoreHome(t)
+  await mkdir(root, { recursive: true })
+  await writeFile(join(root, 'state.json'), '{ not-json', 'utf8')
+
+  const consoleRows = consoleCapture()
+  const sink = sinkCapture()
+  let context = null
+  const log = createPluginLog({ context: () => context, out: sink.out })
+  const store = new RemoteStore({ dshHome: home, secrets: false, log })
+  context = store
+  try {
+    await store.load()
+  } finally {
+    consoleRows.restore()
+    await store.dispose()
+  }
+
+  assert.deepEqual(consoleRows.rows, [], 'the store must not write the console directly when a log is injected')
+  const warn = sink.rows.find(([level]) => level === 'warn')
+  assert.ok(warn, 'the injected log saw the corrupt-state line')
+  const line = warn[1]
+  assertNoLocalPath(line, home, 'the injected sink line')
+  assert.equal(line.includes(REDACTED_PATH), true, `the backup path must be masked: ${line}`)
+  // Diagnosis survives: the file name is in the sentence, the parse reason too.
+  assert.match(line, /state\.json/u)
+  assert.match(line, /无法解析（.+/u)
+  assert.match(line, /已备份到/u)
+})
+
+test('SEC-08 store: the no-log console fallback masks the backup path before printing', async (t) => {
+  const { home, root } = await makeStoreHome(t)
+  await mkdir(root, { recursive: true })
+  await writeFile(join(root, 'state.json'), '{ not-json', 'utf8')
+
+  const consoleRows = consoleCapture()
+  let store = null
+  try {
+    store = new RemoteStore({ dshHome: home, secrets: false })
+    await store.load()
+  } finally {
+    consoleRows.restore()
+    await store?.dispose()
+  }
+
+  const line = consoleRows.rows.find((row) => /state\.json 无法解析/u.test(row))
+  assert.ok(line, `the fallback must keep the warning: ${JSON.stringify(consoleRows.rows)}`)
+  assertNoLocalPath(line, home, 'the fallback line')
+  assert.equal(line.includes(REDACTED_PATH), true, `the fallback must mask the backup path: ${line}`)
+  assert.match(line, /已备份到/u, 'the fallback keeps the useful half of the sentence')
+})
+
+test('SEC-08 store: migration/display-fill lines use the injected log too', async (t) => {
+  const { home, root } = await makeStoreHome(t)
+  await mkdir(root, { recursive: true })
+  await writeFile(join(root, 'state.json'), JSON.stringify({
+    version: 1,
+    hosts: [],
+    workspaces: [{ id: 'ws-1', name: 'demo', remotePath: '/srv/demo' }]
+  }), 'utf8')
+
+  const consoleRows = consoleCapture()
+  const sink = sinkCapture()
+  let context = null
+  const log = createPluginLog({ context: () => context, out: sink.out })
+  const store = new RemoteStore({ dshHome: home, secrets: false, log })
+  context = store
+  try {
+    await store.load()
+  } finally {
+    consoleRows.restore()
+    await store.dispose()
+  }
+
+  assert.deepEqual(consoleRows.rows, [], 'migration logs must not bypass the sink')
+  // createPluginLog routes 'info' to out.log (the sinkCapture level name is the console method).
+  const info = sink.rows.filter(([level]) => level === 'log').map(([, text]) => text)
+  assert.ok(info.some((text) => /state\.json 已从 v1 迁移到 v3/u.test(text)), JSON.stringify(info))
+  assert.ok(info.some((text) => /已补齐 1 个工作区的显示字段/u.test(text)), JSON.stringify(info))
 })

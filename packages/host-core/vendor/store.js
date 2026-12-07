@@ -9,7 +9,7 @@ import { chmod, copyFile, mkdir, open, readFile, readdir, rename, stat, unlink }
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
-import { nowIso, randomId } from './util.js'
+import { nowIso, randomId, redactText } from './util.js'
 import { SecretStore, secretLabel } from './secrets.js'
 import { isLegacyAutoWorkspaceName, workspaceDisplayFields } from './native.js'
 
@@ -556,11 +556,19 @@ export class RemoteStore {
     // the index) if a caller edits the arrays directly.
     this.hostIndex = new Map()
     this.workspaceIndex = new Map()
+    // SEC-08 fallback: the plugin normally injects its redacting sink
+    // (`createPluginLog` in lib/index.js). Hosts that construct a store without
+    // one (tests, sandboxes, split packages) still must not print this machine's
+    // layout: a corrupt state.json names the absolute backup path, whose
+    // directory contains the user name. `redactText` is the same mask the sink
+    // uses, so the fallback is redacted before it reaches the console.
     this.log = log || ((level, message) => {
-      if (level === 'error') console.error(`[ssh-remote] ${message}`)
-      else if (level === 'warn') console.warn(`[ssh-remote] ${message}`)
-      else console.log(`[ssh-remote] ${message}`)
+      const line = `[ssh-remote] ${redactText(String(message ?? ''), this)}`
+      if (level === 'error') console.error(line)
+      else if (level === 'warn') console.warn(line)
+      else console.log(line)
     })
+    // /SEC-08 fallback
     // `secrets: false` keeps a throwaway DSH home from touching the user's
     // credential store (tests, sandboxes). An object is an injected store.
     this.secretStore = secrets === false
@@ -905,7 +913,7 @@ export class RemoteStore {
         try {
           await rename(this.statePath, backup)
           this.recoveredFrom = backup
-          console.warn(`[ssh-remote] state.json 无法解析（${result.reason}），已备份到 ${backup}`)
+          this.log('warn', `state.json 无法解析（${result.reason}），已备份到 ${backup}`)
         } catch (error) {
           this.loadError = error
           throw new Error(`state.json 损坏且无法备份，已拒绝写入: ${error?.message || error}`)
@@ -919,12 +927,12 @@ export class RemoteStore {
       if (await importLegacyHosts(this.state)) dirty = true
       const migration = migrateState(this.state)
       if (migration.from !== migration.to) {
-        console.log(`[ssh-remote] state.json 已从 v${migration.from} 迁移到 v${migration.to}`)
+        this.log('info', `state.json 已从 v${migration.from} 迁移到 v${migration.to}`)
         dirty = true
       }
       const displayMigrated = migrateWorkspaceDisplay(this.state)
       if (displayMigrated.length) {
-        console.log(`[ssh-remote] 已补齐 ${displayMigrated.length} 个工作区的显示字段`)
+        this.log('info', `已补齐 ${displayMigrated.length} 个工作区的显示字段`)
         dirty = true
       }
       // Older builds cached the remote Web token for the console proxy. The

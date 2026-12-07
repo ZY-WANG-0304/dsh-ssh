@@ -11,28 +11,32 @@ const { useState, useEffect, useMemo, useRef, useCallback } = React
 const name = '@looooong/dsh-ssh-client'
 const NS = '@looooong/dsh-ssh-client'
 
-    // ── vendored terminal engine (C7/F-02: lazy) ────────────────────────────
-    // The client is a classic browser script: there is no package resolution at
-    // runtime, so `npm run build:client` inlines the UMD builds of the packages
-    // the terminal UI needs. Each marker line below is build metadata: the build
-    // replaces it with a memoized lazy factory that evaluates that UMD bundle
-    // against a private `module`/`exports` pair (and a `self` alias of
-    // `globalThis`), so nothing ever leaks onto `window`.
+    // ── terminal engine (C7/F-02: on-demand chunk) ──────────────────────────
+    // The xterm UMD bodies are ~290 KB and every DSH window used to download and
+    // parse them because they were inlined in this bundle (first as eager code,
+    // then as a lazy factory that still carried all the bytes). They now ship as a
+    // separate package-local chunk, `lib/client.xterm.js`, which the DSH client
+    // module system serves next to this bundle and only fetches when a terminal is
+    // opened:
     //
-    // The factory body is only compiled and executed on the first call, and this
-    // part calls it from `loadTerminalVendor()` -- i.e. when 63 opens the first
-    // terminal tab, not when the plugin module loads. A session that never opens
-    // a terminal never pays for the ~289 KB xterm parse/eval. The aggregate
-    // packages/client twin inlines the same markers eagerly (a module object) and
-    // a hot-swapped older bundle may pass the same shape, so `terminalVendorModule`
-    // accepts a lazy factory or a ready module.
+    //   * current DSH: `require.async('./client.xterm.js')` injects the chunk
+    //     script, materializes its factory and resolves with its exports;
+    //   * a shell that serves package-local chunks but has no `require.async`
+    //     (older 0.2.x shell): the boot graph in `window.__DSH_BOOT__` carries the
+    //     bundle revision, so the same chunk is appended as a plain script and its
+    //     global export is read (`terminalVendorScript` / `terminalVendorChunkUrl`);
+    //   * the aggregate `packages/client` twin still inlines both UMD bodies at
+    //     build time (a plain module object) — accept that shape too, so the twin
+    //     and a hot-swapped older bundle keep working with no chunk at all;
+    //   * anything else (no chunk route, chunk 404, blocked script) rejects with a
+    //     readable error; the terminal view shows it with a Retry button instead of
+    //     a white pane, and the rest of the plugin is unaffected.
     //
-    // Versions are pinned in package.json (devDependencies); the build verifies
-    // the installed version against that pin and records it in a comment. Re-run
-    // `npm run build:client` after changing the pin.
-    //
-    // Public part-scope names for the rest of the client:
-    //   loadTerminalVendor() -- { XTerm, FitAddon }, loads the engine on first use
+    // The two marker lines below stay in the part on purpose: the root build turns
+    // them into the chunk (never into this bundle), while `packages/client`'s own
+    // build still inlines them. `terminalVendorBundled` reads the bindings only
+    // through `typeof`, so the aggregate bundle stays parseable without them.
+    // @vendor-chunk: client.xterm.js
     // vendored @xterm/xterm@5.5.0 (lib/xterm.js) -- MIT, see THIRD_PARTY_NOTICES.md
     const __vendorXterm = (() => {
       const module = { exports: {} };
@@ -49,17 +53,104 @@ const NS = '@looooong/dsh-ssh-client'
 !function(e,t){"object"==typeof exports&&"object"==typeof module?module.exports=t():"function"==typeof define&&define.amd?define([],t):"object"==typeof exports?exports.FitAddon=t():e.FitAddon=t()}(self,(()=>(()=>{"use strict";var e={};return(()=>{var t=e;Object.defineProperty(t,"__esModule",{value:!0}),t.FitAddon=void 0,t.FitAddon=class{activate(e){this._terminal=e}dispose(){}fit(){const e=this.proposeDimensions();if(!e||!this._terminal||isNaN(e.cols)||isNaN(e.rows))return;const t=this._terminal._core;this._terminal.rows===e.rows&&this._terminal.cols===e.cols||(t._renderService.clear(),this._terminal.resize(e.cols,e.rows))}proposeDimensions(){if(!this._terminal)return;if(!this._terminal.element||!this._terminal.element.parentElement)return;const e=this._terminal._core,t=e._renderService.dimensions;if(0===t.css.cell.width||0===t.css.cell.height)return;const r=0===this._terminal.options.scrollback?0:e.viewport.scrollBarWidth,i=window.getComputedStyle(this._terminal.element.parentElement),o=parseInt(i.getPropertyValue("height")),s=Math.max(0,parseInt(i.getPropertyValue("width"))),n=window.getComputedStyle(this._terminal.element),l=o-(parseInt(n.getPropertyValue("padding-top"))+parseInt(n.getPropertyValue("padding-bottom"))),a=s-(parseInt(n.getPropertyValue("padding-right"))+parseInt(n.getPropertyValue("padding-left")))-r;return{cols:Math.max(2,Math.floor(a/t.css.cell.width)),rows:Math.max(1,Math.floor(l/t.css.cell.height))}}}})(),e})()));
       return module.exports;
     })()
+    const TERMINAL_VENDOR_CHUNK = './client.xterm.js'
+    const TERMINAL_VENDOR_CHUNK_FILE = 'client.xterm.js'
+    const TERMINAL_VENDOR_GLOBAL = '__dshSshTerminalVendor'
     let terminalVendorCache = null
+    let terminalVendorLoading = null
+
+    // The aggregate twin passes a ready module object; the lazy/older shape is a
+    // memoized factory. Both are accepted (and a chunk export may be either).
     function terminalVendorModule(value) {
       return typeof value === 'function' ? value() : value
     }
+
+    function terminalVendorShape(xtermModule, fitModule) {
+      const xterm = terminalVendorModule(xtermModule)
+      const fit = terminalVendorModule(fitModule)
+      if (!xterm || typeof xterm.Terminal !== 'function') {
+        throw new Error('terminal engine chunk exported no xterm Terminal')
+      }
+      if (!fit || typeof fit.FitAddon !== 'function') {
+        throw new Error('terminal engine chunk exported no FitAddon')
+      }
+      return { XTerm: xterm.Terminal, FitAddon: fit.FitAddon }
+    }
+
+    // Only the packages/client twin (or a hot-swapped eager bundle) defines these.
+    function terminalVendorBundled() {
+      if (typeof __vendorXterm === 'undefined' || typeof __vendorFit === 'undefined') return null
+      return terminalVendorShape(__vendorXterm, __vendorFit)
+    }
+
+    // Document-relative URL of the chunk, derived exactly like the client module
+    // system's own chunk URL: row.url is `<base>/??<id>/client.js&rev=<rev>`, and
+    // the chunk route is `<base>/<id>/<chunk file>?rev=<rev>`.
+    function terminalVendorChunkUrl(ownerId) {
+      try {
+        const boot = globalThis.__DSH_BOOT__
+        const rows = boot && Array.isArray(boot.entries) ? boot.entries : []
+        for (const row of rows) {
+          if (!row || row.id !== ownerId || typeof row.url !== 'string') continue
+          const resource = row.url.indexOf('/??')
+          const revision = row.url.indexOf('&rev=', resource + 3)
+          if (resource < 0 || revision < 0) return ''
+          return `${row.url.slice(0, resource)}/${ownerId}/${TERMINAL_VENDOR_CHUNK_FILE}?${row.url.slice(revision + 1)}`
+        }
+      } catch {
+        // A shell without the documented boot graph simply has no fallback URL.
+      }
+      return ''
+    }
+
+    function terminalVendorScript(url) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script')
+        script.async = true
+        script.src = url
+        script.addEventListener('load', () => { script.remove(); resolve() }, { once: true })
+        script.addEventListener('error', () => { script.remove(); reject(new Error(`terminal engine chunk failed to load: ${url}`)) }, { once: true })
+        document.head.appendChild(script)
+      })
+    }
+
+    // Loads the chunk once per page and normalizes it to { XTerm, FitAddon }.
+    async function terminalVendorChunk(ownerId) {
+      if (typeof require.async === 'function') {
+        const exported = await require.async(TERMINAL_VENDOR_CHUNK)
+        return terminalVendorShape(exported && exported.__vendorXterm, exported && exported.__vendorFit)
+      }
+      const url = terminalVendorChunkUrl(ownerId)
+      if (!url) {
+        throw new Error('terminal engine chunk loading is not supported by this DSH shell')
+      }
+      await terminalVendorScript(url)
+      const exported = globalThis[TERMINAL_VENDOR_GLOBAL]
+      return terminalVendorShape(exported && exported.__vendorXterm, exported && exported.__vendorFit)
+    }
+
+    // Cached, single-flight, retryable: a rejected load clears the pending slot so
+    // the view's Retry button simply calls this again.
     function loadTerminalVendor() {
-      if (terminalVendorCache) return terminalVendorCache
-      const xterm = terminalVendorModule(__vendorXterm)
-      const fit = terminalVendorModule(__vendorFit)
-      const vendor = { XTerm: xterm.Terminal, FitAddon: fit.FitAddon }
-      terminalVendorCache = vendor
-      return vendor
+      if (terminalVendorCache) return Promise.resolve(terminalVendorCache)
+      if (terminalVendorLoading) return terminalVendorLoading
+      const bundled = terminalVendorBundled()
+      if (bundled) {
+        terminalVendorCache = bundled
+        return Promise.resolve(bundled)
+      }
+      terminalVendorLoading = terminalVendorChunk(name)
+        .then((vendor) => {
+          terminalVendorCache = vendor
+          return vendor
+        })
+        .finally(() => { terminalVendorLoading = null })
+      return terminalVendorLoading
+    }
+
+    // Synchronous probe for the mount effect: null until the chunk has landed.
+    function terminalVendorReady() {
+      return terminalVendorCache
     }
 const DICT = {
 zh: {
@@ -259,7 +350,7 @@ zh: {
 'z.configAliasUnlink': '解除关联',
 'z.configAliasLoadFailed': 'SSH 配置别名读取失败，仍可手动输入连接信息。',
 'z.assetInstallMode': '资源下载方式',
-'z.assetInstallMode.local-download-upload': '本地下载后上传',
+'z.assetInstallMode.local-download-upload': '本机下载后上传',
 'z.assetInstallMode.remote-download': '远端服务器下载',
 'z.assetInstallModeDescription': '远端服务器下载可减少上传等待，但服务器需要能访问配置的 npm 源，并具备下载、解压和校验工具。',
 'z.dockerInputMode': 'Docker',
@@ -308,14 +399,9 @@ zh: {
 'device.status.stopped': '已停止',
 'device.status.disconnected': '已断开',
 'device.status.updating': '更新中',
-'device.status.needsUpdate': '需要更新',
 'device.showAllProjects': '显示全部 ({count})',
 'device.showLessProjects': '收起',
 'device.lastOnline': '最近在线 {time}',
-'device.justNow': '刚刚',
-'device.minutesAgo': '{count} 分钟前',
-'device.hoursAgo': '{count} 小时前',
-'device.yesterday': '昨天',
 'device.infoUnavailable': '暂无法获取',
 'device.version': '版本',
 'device.copyDeviceId': '复制设备 ID',
@@ -663,14 +749,9 @@ en: {
 'device.status.stopped': 'Stopped',
 'device.status.disconnected': 'Disconnected',
 'device.status.updating': 'Updating',
-'device.status.needsUpdate': 'Update required',
 'device.showAllProjects': 'Show all ({count})',
 'device.showLessProjects': 'Show less',
 'device.lastOnline': 'Last online {time}',
-'device.justNow': 'Just now',
-'device.minutesAgo': '{count} min ago',
-'device.hoursAgo': '{count} hr ago',
-'device.yesterday': 'Yesterday',
 'device.infoUnavailable': 'Unavailable',
 'device.version': 'Version',
 'device.copyDeviceId': 'Copy device ID',
@@ -823,7 +904,7 @@ const FAILURE_EN = {
 'editor-unavailable': 'The local editor is not available.',
 'file-binary': 'This is a binary file and cannot be opened as text.',
 'file-is-directory': 'That path is a folder, not a file.',
-'file-missing': 'The file does not exist or cannot be read.',
+'file-missing': 'The file or folder does not exist or cannot be read.',
 'file-remote-changed': 'The remote file changed on the server.',
 'file-too-large': 'The file is too large for this channel.',
 'forward-bind-failed': 'The local port could not be bound.',
@@ -4517,10 +4598,6 @@ Object.assign(DICT.zh, {
 'health.stale': '数据可能已过期',
 'health.justNow': '刚刚',
 'health.secondsAgo': '{count} 秒前',
-'health.durationDay': '{count}天',
-'health.durationHour': '{count}小时',
-'health.durationMinute': '{count}分',
-'health.durationSecond': '{count}秒',
 'health.diskMount': '根分区 {mount}',
 'service.stateLabel': '服务状态',
 'service.targetVersion': '目标版本',
@@ -4596,10 +4673,6 @@ Object.assign(DICT.en, {
 'health.stale': 'Data may be stale',
 'health.justNow': 'just now',
 'health.secondsAgo': '{count}s ago',
-'health.durationDay': '{count}d',
-'health.durationHour': '{count}h',
-'health.durationMinute': '{count}m',
-'health.durationSecond': '{count}s',
 'health.diskMount': 'Root {mount}',
 'service.stateLabel': 'Service state',
 'service.targetVersion': 'Target version',
@@ -4783,25 +4856,6 @@ const number = Number(value)
 return Number.isFinite(number) ? number.toFixed(2) : '—'
 }
 
-function deviceHealthUptime(seconds) {
-if (!Number.isFinite(seconds) || seconds < 0) return '—'
-const total = Math.floor(seconds)
-const days = Math.floor(total / 86400)
-const hours = Math.floor((total % 86400) / 3600)
-const minutes = Math.floor((total % 3600) / 60)
-const secs = total % 60
-const unit = (key, count) => t(key, { count: String(count) })
-const parts = days > 0
-? [unit('health.durationDay', days), unit('health.durationHour', hours)]
-: hours > 0
-? [unit('health.durationHour', hours), unit('health.durationMinute', minutes)]
-: minutes > 0
-? [unit('health.durationMinute', minutes), unit('health.durationSecond', secs)]
-: [unit('health.durationSecond', secs)]
-const english = typeof isEnglishUi === 'function' ? isEnglishUi() : false
-return parts.join(english ? ' ' : '')
-}
-
 function deviceHealthMetricsUrl(hostId, { fresh = false, minAgeMs = 0 } = {}) {
 const id = encodeURIComponent(String(hostId || ''))
 const share = Number(minAgeMs) > 0 ? `&minAgeMs=${Math.floor(Number(minAgeMs))}` : ''
@@ -4980,7 +5034,7 @@ onClick: () => { void load({ fresh: true }) }
 h('div', { className: 'sshR-health-grid' },
 card('uptime', t('health.uptime'),
 sample && sample.uptimeSec !== null && sample.uptimeSec !== undefined && Number.isFinite(Number(sample.uptimeSec))
-? deviceHealthUptime(Number(sample.uptimeSec))
+? fmtUptime(Number(sample.uptimeSec))
 : '—',
 ''),
 card('load', t('health.load'), loadValue,
@@ -5995,8 +6049,6 @@ if (stage && action) return `${stage} · ${t('error.action.label', { action })}`
 return stage || (action ? t('error.action.label', { action }) : '')
 }
 
-// Action wrappers throw this shape so a caller can render the same error row
-// as the snapshot error state.
 function panelFailure(error) {
 const info = panelErrorOf(error)
 const wrapped = new Error(info.message)
@@ -6021,8 +6073,6 @@ return panelDataOf(snapshot).hosts.find((host) => host.id === hostId) || null
 function panelWorkspacesOf(snapshot, hostId) {
 return panelDataOf(snapshot).workspaces.filter((workspace) => workspace.hostId === hostId)
 }
-// Projects of one device, most recently opened first (spec B.6 projects
-// block); the first entry is also what the list row's terminal action uses.
 function panelProjectsOf(snapshot, hostId) {
 return panelDataOf(snapshot).workspaces
 .filter((workspace) => workspace.hostId === hostId)
@@ -6033,15 +6083,10 @@ function panelSettingsOf(snapshot) {
 return panelDataOf(snapshot).settings || null
 }
 function panelExpectedVersion(settings) {
-// Same resolution as the frozen helper (resolvedDshVersion wins), inlined
-// so the panel does not depend on that helper staying exported.
 if (typeof effectiveDshVersion === 'function') return effectiveDshVersion(settings)
 return String(settings?.resolvedDshVersion || settings?.dshVersion || '')
 }
 
-// T: one stage vocabulary for every surface. Each branch names the field it
-// trusted, so the UI never invents progress from a missing value. Explicit
-// stop/disconnect and a running workspace both beat a stale connState.
 function panelPresence(host, workspaces) {
 if (!host) return { stage: 'unconnected', label: t('panel.presence.unconnected'), tone: 'idle', online: false, source: 'no-host' }
 if (host.updating) return { stage: 'deploying', label: t('panel.presence.deploying'), tone: 'progress', online: false, source: 'host.updating' }
@@ -6061,8 +6106,6 @@ return { stage: 'connected', label: t('panel.presence.connected'), tone: 'succes
 if (connState === 'error' || connState === 'unreachable' || connState === 'disconnected') {
 return { stage: 'disconnected', label: t('panel.presence.disconnected'), tone: 'error', online: false, failed: true, source: 'host.connState' }
 }
-// Older payloads only carried workspace status; use it as an explicit
-// fallback rather than showing "unknown" next to a running project.
 if (related.some((workspace) => workspace.status?.state === 'running')) {
 return { stage: 'running', label: t('panel.presence.running'), tone: 'success', online: true, source: 'workspace.status' }
 }
@@ -6075,15 +6118,10 @@ return { stage: 'disconnected', label: t('panel.presence.disconnected'), tone: '
 return { stage: 'unconnected', label: t('panel.presence.unconnected'), tone: 'idle', online: false, source: 'none' }
 }
 
-// T: named alias used by the lifecycle contract and future surfaces; the
-// legacy widgets keep reading panelPresence's tone/label/online directly.
 function connectionStageOf(host, workspaces) {
 return panelPresence(host, workspaces)
 }
 
-// V: the browser is the only source of visibility truth. `visible` is true
-// only when the panel is mounted and both the window and document say the
-// page is on screen; the host never extends polling past that evidence.
 function visibilityPayload(input) {
 const value = input || {}
 const mounted = Boolean(value.mounted)
@@ -6122,8 +6160,6 @@ const label = needsUpdate
 return { deployed, wanted, needsUpdate, label, tone: needsUpdate ? 'warn' : 'idle' }
 }
 
-// One attention entry per device, taking its most severe problem; the list
-// page shows the first four and expands the rest on demand (spec B.5).
 function panelAttentionForHost(host, workspaces, expectedVersion) {
 if (!host) return null
 const related = (workspaces || []).filter((workspace) => workspace.hostId === host.id)
@@ -6173,9 +6209,6 @@ const PANEL_ATTENTION_WEIGHT = { error: 0, progress: 1, warn: 2 }
 function panelAttentionItems(snapshot) {
 const data = panelDataOf(snapshot)
 const expectedVersion = panelExpectedVersion(data.settings)
-// C5: group the workspace list once by hostId instead of letting each
-// attention check filter the whole list (that was O(H×W)). The grouped
-// slice is passed to the same pure helper, so the rows are unchanged.
 const index = new Map()
 for (const workspace of data.workspaces || []) {
 const list = index.get(workspace.hostId)
@@ -6194,14 +6227,9 @@ return String(left.hostName).localeCompare(String(right.hostName))
 })
 }
 
-// The list page sorts by "needs attention first" by default; ties always fall
-// back to the device name so the order is stable between polls.
 function panelSortHosts(snapshot, sort = 'attention') {
 const data = panelDataOf(snapshot)
 const expectedVersion = panelExpectedVersion(data.settings)
-// C5: one group-by replaced three whole-list filters per device. The
-// per-host slice feeds the same pure state helpers, so the row fields and
-// the order below are byte-identical to the old O(3×H×W) version.
 const index = new Map()
 for (const workspace of data.workspaces || []) {
 const list = index.get(workspace.hostId)
@@ -6250,7 +6278,6 @@ return (workspaces || []).some((workspace) => workspace.hostId === host.id
 && `${workspace.name || ''} ${workspace.remotePath || ''}`.toLocaleLowerCase().includes(needle))
 }
 
-// ── singleton store ────────────────────────────────────────────────────
 const panelStore = (() => {
 const listeners = new Set()
 let snapshot = { status: 'idle', data: null, error: null, fetchedAt: 0 }
@@ -6268,19 +6295,11 @@ let lastNavigationAt = 0
 let pollTimer = null
 let pollRetain = 0
 let visibilityBound = false
-// C10: `getState()` used to allocate a fresh object on every call, so
-// every store emit (including a poll that only replaced the snapshot)
-// looked like a UI change to `usePanelUiState` and re-rendered the panel.
-// Keep one object and rebuild it only when `setUi` really changes a field.
 let uiState = { ...ui }
-// 0.6.0 W1: identify this browser window in visibility reports so the
-// Host can merge several windows' mounted/visible evidence instead of the
-// last report winning. Random per window, never persisted or reused.
 const clientId = (() => {
 try {
 if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
 } catch {
-// fall through to the Math.random form
 }
 return `win-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 })()
@@ -6290,7 +6309,6 @@ for (const listener of [...listeners]) {
 try {
 listener()
 } catch {
-// A broken subscriber must not starve the others.
 }
 }
 }
@@ -6337,8 +6355,6 @@ const onVisibility = () => {
 reportVisibility()
 if (pollRetain <= 0) return
 if (typeof document !== 'undefined' && document.hidden) {
-// Hidden: stop the poll *and* the visibility heartbeat, so the Host's
-// per-window entry expires by itself and background polling stops.
 clearPoll()
 clearHeartbeat()
 return
@@ -6357,18 +6373,11 @@ visibilityBound = false
 document.removeEventListener('visibilitychange', onVisibility)
 }
 
-// The server cannot see the browser tab. Report only evidence it can act
-// on; a duplicate report (same mounted/visible pair) is dropped locally so
-// a burst of visibility events never becomes a request burst. `force` is
-// for the 30 s heartbeat below, which must refresh the Host's timestamp
-// even when nothing changed.
 let lastVisibilityReport = ''
 const reportVisibility = (options = {}) => {
 const documentVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
 const windowVisible = typeof window === 'undefined' || !window.document?.hidden
 const payload = visibilityPayload({ mounted: pollRetain > 0, documentVisible, windowVisible })
-// W1: which window this evidence came from. An older Host ignores the
-// extra field; an older client simply omits it.
 payload.clientId = clientId
 const key = `${payload.mounted}:${payload.visible}`
 if (!options.force && key === lastVisibilityReport) return
@@ -6376,16 +6385,9 @@ lastVisibilityReport = key
 try {
 void api('POST', '/ssh-remote/runtime/visibility', payload).catch(() => {})
 } catch {
-// Visibility is telemetry for the poller; it must never break the UI.
 }
 }
 
-// P1: a visible panel has to keep refreshing its Host-side report, or the
-// 60 s per-window TTL expires and the background poller stops while the
-// window is still on screen. The heartbeat is one small request every
-// PANEL_VISIBILITY_HEARTBEAT_MS and only runs while the surface is mounted
-// and the page visible; hide and teardown clear it, so a hidden or closed
-// window stops reporting and the Host prunes it as before.
 let heartbeatTimer = null
 const clearHeartbeat = () => {
 if (heartbeatTimer !== null) {
@@ -6406,10 +6408,6 @@ armHeartbeat()
 }, PANEL_VISIBILITY_HEARTBEAT_MS)
 }
 
-// Release one poll retain through a closure rather than a bare sibling
-// method name: the cleanup returned by `startPolling()` may run detached
-// from the store object, and `stopPolling` is only a shorthand method name
-// (not a binding). Calling it bare used to throw `ReferenceError:
 const releasePoll = () => {
 pollRetain = Math.max(0, pollRetain - 1)
 if (pollRetain === 0) {
@@ -10730,6 +10728,9 @@ onClick: () => reconnectReport.reset()
 Object.assign(DICT.zh, {
 'terminal.title': '终端',
 'terminal.connecting': '正在连接终端…',
+'terminal.engineLoading': '正在加载终端引擎…',
+'terminal.engineFailed': '终端引擎加载失败',
+'terminal.engineHint': '检查网络后重试；若一直失败，请升级 DeepSeek Harness',
 'terminal.dead': '远端进程已结束（exit {code}）',
 'terminal.deadUnknown': '远端进程已结束',
 'terminal.closed': '会话已结束',
@@ -10751,6 +10752,9 @@ Object.assign(DICT.zh, {
 Object.assign(DICT.en, {
 'terminal.title': 'Terminal',
 'terminal.connecting': 'Connecting terminal…',
+'terminal.engineLoading': 'Loading terminal engine…',
+'terminal.engineFailed': 'Terminal engine failed to load',
+'terminal.engineHint': 'Check the network and retry; if it keeps failing, upgrade DeepSeek Harness',
 'terminal.dead': 'Remote process ended (exit {code})',
 'terminal.deadUnknown': 'Remote process ended',
 'terminal.closed': 'Session ended',
@@ -12554,6 +12558,8 @@ return status?.exitCode === null || status?.exitCode === undefined
 if (kind === 'closed') return t('terminal.closed')
 if (kind === 'lost') return t('terminal.lost')
 if (kind === 'reconnecting' || kind === 'restoring') return t('terminal.reconnecting')
+if (kind === 'engine') return t('terminal.engineLoading')
+if (kind === 'engineFailed') return t('terminal.engineFailed')
 if (kind === 'queued') return t('terminal.waiting')
 if (kind === 'limit') return t('terminal.limit')
 if (kind === 'offline') return t('terminal.offline')
@@ -12637,6 +12643,7 @@ runtimeRef.current.tabId = String(props?.tabId || '')
 runtimeRef.current.tabActions = props?.tabActions || null
 const [status, setStatus] = useState({ kind: 'connecting' })
 const [menu, setMenu] = useState(null)
+const [engineEpoch, setEngineEpoch] = useState(0)
 
 useEffect(() => {
 const host = hostRef.current
@@ -12669,6 +12676,29 @@ timers.add(id)
 return id
 }
 const setLiveStatus = (next) => { if (alive) setStatus(next) }
+
+const engine = terminalVendorReady()
+if (!engine) {
+setStatus({ kind: 'engine' })
+let cancelled = false
+runtimeRef.current.retry = () => { if (!cancelled) setEngineEpoch((value) => value + 1) }
+void loadTerminalVendor()
+.then(() => {
+if (cancelled || !alive) return
+setEngineEpoch((value) => value + 1)
+})
+.catch((error) => {
+if (cancelled || !alive) return
+console.warn('[dsh-ssh-remote] terminal engine failed to load', error)
+setLiveStatus({ kind: 'engineFailed', detail: terminalErrorText(error), hint: t('terminal.engineHint') })
+})
+return () => {
+cancelled = true
+alive = false
+runtimeRef.current.retry = null
+}
+}
+
 const currentGeometry = () => ({
 cols: Math.max(2, Number(term?.cols) || 0),
 rows: Math.max(2, Number(term?.rows) || 0)
@@ -12870,15 +12900,7 @@ if (term) { try { term.reset() } catch { /* disposed */ } }
 void createSession()
 }
 
-let vendor = null
-try {
-vendor = loadTerminalVendor()
-} catch (error) {
-console.warn('[dsh-ssh-remote] terminal engine failed to load', error)
-setLiveStatus({ kind: 'failed', detail: terminalErrorText(error), retry: false })
-return () => { alive = false }
-}
-const { XTerm, FitAddon } = vendor
+const { XTerm, FitAddon } = engine
 
 const settings = terminalFontSettings(host)
 term = new XTerm({
@@ -13016,7 +13038,7 @@ try { dataSubscription?.dispose?.() } catch { /* disposed with the terminal */ }
 if (term) { try { term.dispose() } catch { /* already disposed */ } }
 term = null
 }
-}, [address])
+}, [address, engineEpoch])
 
 useEffect(() => {
 const delegate = runtimeRef.current.delegate
@@ -13063,7 +13085,7 @@ onClick: handler
 }
 if (statusKind === 'dead' || statusKind === 'closed' || statusKind === 'lost') {
 addAction(t('terminal.reopen'), () => runtimeRef.current.reopen?.())
-} else if (statusKind === 'reconnecting') {
+} else if (statusKind === 'reconnecting' || statusKind === 'engineFailed') {
 addAction(t('terminal.retryNow'), () => runtimeRef.current.retry?.())
 } else if (statusKind === 'offline' || statusKind === 'failed') {
 if (status.retry !== false) addAction(t('terminal.reopen'), () => runtimeRef.current.reopen?.())
@@ -16966,7 +16988,7 @@ return false
 
 function quickSignatureOf(values) {
 return values
-.map((value) => (value === undefined || value === null ? '' : String(value)))
+.map((value) => quickSignatureValue(value))
 .join('\u0001')
 }
 
@@ -17108,7 +17130,7 @@ const listRef = useRef(null)
 const [snapshot, setSnapshot] = useState(quickCurrentSnapshot)
 const [query, setQuery] = useState('')
 const [activeId, setActiveId] = useState('')
-const [forwardRows, setForwardRows] = useState([])
+const [forwardRows, setForwardRows] = useState(quickInitialForwardRows)
 const [recentIds, setRecentIds] = useState(quickReadRecent)
 const [retrying, setRetrying] = useState(false)
 const dataRef = useRef({ hosts: [], workspaces: [] })
@@ -17490,6 +17512,39 @@ h('span', { className: 'sshR-quick-hint' }, t('quick.hint'))
 )
 )
 )
+}
+
+function quickSignatureValue(value, stack) {
+if (value === undefined || value === null) return ''
+if (typeof value === 'string') return JSON.stringify(value)
+if (typeof value !== 'object') return String(value)
+const seen = Array.isArray(stack) ? stack : []
+if (seen.includes(value)) return '[circular]'
+seen.push(value)
+let text
+if (Array.isArray(value)) {
+text = '[' + value.map((entry) => quickSignatureValue(entry, seen)).join(',') + ']'
+} else {
+const pairs = Object.keys(value).sort()
+.map((key) => JSON.stringify(key) + ':' + quickSignatureValue(value[key], seen))
+text = '{' + pairs.join(',') + '}'
+}
+seen.pop()
+return text
+}
+
+function quickCachedForwards(hosts) {
+const list = Array.isArray(hosts) ? hosts.filter((host) => host && host.id) : []
+const key = quickForwardsHostKey(list)
+if (!key) return []
+const cache = quickForwardsCache
+if (!cache || cache.pending || cache.key !== key) return []
+if (!Array.isArray(cache.rows) || !cache.rows.length) return []
+return quickForwardsCacheHit(cache, key, Date.now(), QUICK_FORWARDS_TTL_MS) ? cache.rows : []
+}
+
+function quickInitialForwardRows() {
+return quickCachedForwards(quickSnapshotData(quickCurrentSnapshot()).hosts)
 }
 
 function installQuickConnectShortcut(ctx) {

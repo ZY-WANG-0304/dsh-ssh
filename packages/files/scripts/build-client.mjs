@@ -29,6 +29,9 @@
 // carries CSS custom-property definitions, or any selector class is referenced.
 // `@keyframes` always stay, and a multi-line `@media` block survives only while
 // one of its rules does. The trim is deterministic and reported in the build log.
+// W4 B1 (0.6.0): the decision is made per *rule*, not per line -- a selector list
+// may span lines (and carry comments), so a whole rule is kept or dropped with its
+// prelude. See `trimPayload`/`trimCssLines` below.
 //
 // Run it from anywhere; it resolves its own paths.
 //
@@ -41,6 +44,7 @@
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 import { stripCodeIndent, stripWholeLineComments } from '../../../scripts/build-client.mjs'
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -119,33 +123,96 @@ function extractTemplate(source, symbol, name) {
   return { start, open: start + marker.length - 1, close, payload: source.slice(start + marker.length, close) }
 }
 
-/** CSS 行分类：规则一行一条；31 里有一个多行 @media 块（头 + 规则 + '}'）。 */
-function cssLineKind(line) {
-  const text = line.trim()
-  if (!text) return 'blank'
-  if (text.startsWith('/*') || text.startsWith('*') || text.endsWith('*/')) return 'comment'
-  if (/^@(?:media|supports)/u.test(text)) return text.includes('{') && text.includes('}') ? 'at-inline' : 'at-open'
-  if (/^@keyframes/u.test(text)) return 'keyframes'
-  if (text === '}' || text === '};') return 'at-close'
-  if (text.includes('{')) return 'rule'
-  return 'other'
+// ── F-01：规则级 CSS 裁剪（W4 B1 修复） ─────────────────────────────────
+//
+// CSS 不是「一行一条规则」：选择器列表可以跨行，注释可以出现在选择器列表
+// 中间，规则体也可以跨行。第一版按行判定（含 `{` 的行才算一条规则），在多行
+// 选择器列表上把「带 `{` 的最后一行」当整条规则删掉，前面的选择器续行却留在
+// 产物里——它们会和下一条规则拼成一条「合法」选择器列表，把声明静默应用到
+// 本不该命中的表面（W4A B1）。现在先把块注释与字符串掩码成空格，再按花括号
+// 配平把样式切成一条条语句，对整条规则做一次保留判定：保留就整组字节原样
+// 输出，删除就整组删除（含选择器续行）。选择器列表中间夹的注释跟随所属规则
+// 输出、不单独删除，因此不会留下悬挂选择器，也不会破坏 prelude 的合法性。
+
+/**
+ * 样式判定用的掩码器：块注释与字符串内容掩成空格，只留结构字符。
+ * 跨行注释状态由同一个实例延续，所以按行 map 一遍即可拿到与原文逐行对齐的
+ * 结构文本。只用于判定，写进产物的永远是原始行。
+ */
+function createCssMasker() {
+  let inComment = false
+  return (line) => {
+    let masked = ''
+    let at = 0
+    while (at < line.length) {
+      if (inComment) {
+        const end = line.indexOf('*/', at)
+        if (end < 0) {
+          masked += ' '.repeat(line.length - at)
+          break
+        }
+        masked += ' '.repeat(end + 2 - at)
+        at = end + 2
+        inComment = false
+        continue
+      }
+      const char = line[at]
+      if (char === '/' && line[at + 1] === '*') { inComment = true; at += 2; continue }
+      if (char === '\\') { masked += '  '; at += 2; continue }
+      if (char === '"' || char === "'") {
+        let end = at + 1
+        while (end < line.length) {
+          if (line[end] === '\\') { end += 2; continue }
+          if (line[end] === char) { end += 1; break }
+          end += 1
+        }
+        masked += ' '.repeat(Math.min(end, line.length) - at)
+        at = Math.min(end, line.length)
+        continue
+      }
+      masked += char
+      at += 1
+    }
+    return masked
+  }
 }
 
-/** 保留判定；被丢的规则必须能证明「选择器里没有任何本包引用的类」。 */
-function keepRule(line, evidence) {
-  const selector = line.slice(0, line.indexOf('{'))
+/** 从 `start` 行起收集一条语句（一条规则或一个 at-rule 块），返回其最后一行。 */
+function gatherCssStatement(maskedLines, start, name) {
+  let depth = 0
+  let opened = false
+  for (let at = start; at < maskedLines.length; at += 1) {
+    const masked = maskedLines[at]
+    for (let pos = 0; pos < masked.length; pos += 1) {
+      const char = masked[pos]
+      if (char === '{') { opened = true; depth += 1; continue }
+      if (char === '}') {
+        depth -= 1
+        if (depth < 0) throw new Error(`${name}: CSS has an unmatched } on line ${at + 1}`)
+        if (opened && depth === 0) return { end: at, opened, leftover: masked.slice(pos + 1).trim() !== '' }
+        continue
+      }
+      if (!opened && depth === 0 && char === ';') {
+        return { end: at, opened: false, leftover: masked.slice(pos + 1).trim() !== '' }
+      }
+    }
+  }
+  throw new Error(`${name}: CSS statement starting on line ${start + 1} is not closed`)
+}
+
+/** 保留判定：选择器（可跨行）里没有本包证据的类才允许整条删除。 */
+function keepRule(selector, ruleText, evidence) {
   const classes = [...selector.matchAll(RULE_CLASS)].map((match) => match[1])
-  // 没有本插件前缀类的选择器（:root、宿主类、元素选择器）无法证明死规则，保留。
+  // 没有本插件前缀类的选择器（:root、宿主类、元素选择器、at-rule 头）无法证明死规则，保留。
   if (classes.length === 0) return true
   if (classes.every((candidate) => RESERVED_CLASSES.has(candidate))) return true
-  if (CUSTOM_PROPERTY.test(line)) return true
+  if (CUSTOM_PROPERTY.test(ruleText)) return true
   if (classes.some((candidate) => evidence.has(candidate))) return true
-  // 走到这里，选择器里全是本包不产生的插件类：整条规则永远匹配不到，可删
-  // （同一选择器里的其它类救不活它，因为本包永远不会渲染这些插件类）。
+  // 走到这里，整条规则的每个插件类都不在本包产物里：永远匹配不到，可删。
   return false
 }
 
-/** 一行式 @media/@keyframes：整行保留或整行丢弃。 */
+/** 一行式 @media/@keyframes：整行保留或整行丢弃（容器内一律保守保留）。 */
 function keepInlineRule(line, evidence) {
   const classes = [...line.matchAll(RULE_CLASS)].map((match) => match[1])
   if (/^@keyframes/u.test(line.trim())) return true
@@ -154,55 +221,109 @@ function keepInlineRule(line, evidence) {
   return classes.some((candidate) => RESERVED_CLASSES.has(candidate) || evidence.has(candidate))
 }
 
-/** 裁剪一个已复制的样式分片的模板 payload（只删整行，字节原样保留）。 */
-function trimPayload(payload, evidence, name) {
-  const lines = payload.split('\n')
+/** 逐条语句裁剪一段样式行（payload 顶层，或一个 @media 块体）。 */
+function trimCssLines(lines, maskedLines, evidence, name, { insideContainer = false } = {}) {
   const out = []
-  let container = null
-  let droppedRules = 0
-  let droppedContainers = 0
-  for (const line of lines) {
-    const kind = cssLineKind(line)
-    if (kind === 'at-open') {
-      if (container) throw new Error(`${name}: nested multi-line @media block is not supported`)
-      container = { header: line, body: [], kept: false }
+  const stats = { droppedRules: 0, droppedContainers: 0, keptRules: 0 }
+  let next = 0
+  while (next < lines.length) {
+    // 空行与注释行（含跨行注释的中间行）原样保留，不属于任何一条规则的 prelude 起点。
+    if (maskedLines[next].trim() === '') {
+      out.push(lines[next])
+      next += 1
       continue
     }
-    if (container) {
-      if (kind === 'at-close') {
-        if (container.kept) out.push(container.header, ...container.body, line)
-        else droppedContainers += 1
-        container = null
+    const start = next
+    const statement = gatherCssStatement(maskedLines, start, name)
+    const statementLines = lines.slice(start, statement.end + 1)
+    const maskedText = maskedLines.slice(start, statement.end + 1).join('\n')
+    const head = maskedText.trimStart()
+    next = statement.end + 1
+
+    // 无花括号的语句（@import 一类）或同一行里还有第二条语句：没有干净的
+    // 规则级边界，整段原样保留（保守方向，只会少删、不会拆坏）。
+    if (!statement.opened || statement.leftover) {
+      if (statement.opened || head.startsWith('@')) {
+        out.push(...statementLines)
+        stats.keptRules += 1
         continue
       }
-      if (kind === 'rule') {
-        if (keepRule(line, evidence)) { container.kept = true; container.body.push(line) }
-        else droppedRules += 1
+      throw new Error(`${name}: CSS declaration without a block on line ${start + 1}`)
+    }
+
+    if (head.startsWith('@keyframes') || (head.startsWith('@') && !/^@(?:media|supports)\b/u.test(head))) {
+      // 关键帧与其他 at-rule：过去也是整条保留，内容不参与裁剪。
+      out.push(...statementLines)
+      stats.keptRules += 1
+      continue
+    }
+
+    if (/^@(?:media|supports)\b/u.test(head)) {
+      // 单行式 @media：沿用原来的整行判定；块内的单行 at-rule 保守保留。
+      if (statement.end === start) {
+        if (insideContainer || keepInlineRule(lines[start], evidence)) out.push(lines[start])
+        else stats.droppedRules += 1
         continue
       }
-      container.body.push(line)
+      // 多行 @media/@supports 块：头行、规则体、收尾行必须各自独立成行，
+      // 否则退化为整段保留（结构不清楚时不做删除决定）。
+      const openAt = maskedText.indexOf('{')
+      const headerLine = maskedText.slice(0, openAt).split('\n').length - 1
+      const headerMasked = maskedLines[start + headerLine]
+      const closeMasked = maskedLines[statement.end].trim()
+      const headerSplit = headerMasked.indexOf('{')
+      const headIsOpen = headerSplit >= 0 && headerMasked.slice(headerSplit + 1).trim() === ''
+      if (!headIsOpen || closeMasked !== '}') {
+        out.push(...statementLines)
+        stats.keptRules += 1
+        continue
+      }
+      const bodyLines = lines.slice(start + headerLine + 1, statement.end)
+      const bodyMasked = maskedLines.slice(start + headerLine + 1, statement.end)
+      const inner = trimCssLines(bodyLines, bodyMasked, evidence, name, { insideContainer: true })
+      stats.droppedRules += inner.droppedRules
+      stats.droppedContainers += inner.droppedContainers
+      if (inner.keptRules === 0) {
+        stats.droppedContainers += 1
+        continue
+      }
+      out.push(...lines.slice(start, start + headerLine + 1), ...inner.lines, lines[statement.end])
+      stats.keptRules += inner.keptRules
       continue
     }
-    if (kind === 'rule') {
-      if (keepRule(line, evidence)) out.push(line)
-      else droppedRules += 1
-      continue
+
+    // 普通规则：prelude 全部行（含夹在中间的注释行）一起判定、一起输出/删除。
+    const selector = maskedText.slice(0, maskedText.indexOf('{'))
+    if (selector.trim() === '') throw new Error(`${name}: CSS rule with an empty selector on line ${start + 1}`)
+    if (selector.trimEnd().endsWith(',')) {
+      throw new Error(`${name}: CSS selector list ends with a comma before its block on line ${start + 1}`)
     }
-    if (kind === 'at-inline') {
-      if (keepInlineRule(line, evidence)) out.push(line)
-      else droppedRules += 1
-      continue
+    if (keepRule(selector, maskedText, evidence)) {
+      out.push(...statementLines)
+      stats.keptRules += 1
+    } else {
+      stats.droppedRules += 1
     }
-    // @keyframes / 注释 / 空行原样保留（顺序与上下文都保持）。
-    out.push(line)
   }
-  if (container) throw new Error(`${name}: multi-line @media block was not closed`)
-  const trimmed = out.join('\n')
+  return { lines: out, ...stats }
+}
+
+/**
+ * 裁剪一个已复制的样式分片的模板 payload（只按规则删整行，保留行字节原样）。
+ * 返回裁剪后的 payload 与删除统计；结构异常（未闭合语句、游离 `}`、空选择器）
+ * 一律抛错，构建失败而不是写出一份可疑样式表。
+ */
+export function trimPayload(payload, evidence, name) {
+  const lines = payload.split('\n')
+  const mask = createCssMasker()
+  const maskedLines = lines.map((line) => mask(line))
+  const result = trimCssLines(lines, maskedLines, evidence, name)
+  const trimmed = result.lines.join('\n')
   const count = (text, char) => text.split(char).length - 1
   // 只删整行平衡规则，花括号数必须守恒（注释里没有花括号，源分片已核）。
   if (count(trimmed, '{') !== count(trimmed, '}')) throw new Error(`${name}: trimmed CSS is unbalanced`)
   if (trimmed.length === 0 || trimmed.length >= payload.length) throw new Error(`${name}: trim removed nothing`)
-  return { payload: trimmed, droppedRules, droppedContainers }
+  return { payload: trimmed, droppedRules: result.droppedRules, droppedContainers: result.droppedContainers }
 }
 
 /** 裁剪一个样式分片源码（包装成和源码同样的 `const SYMBOL = ` 模板）。 */
@@ -261,6 +382,15 @@ function build({ output = outputFile, log = true, dir = partsDir } = {}) {
     return result.endsWith('\n') || chunk.startsWith('\n') ? result + chunk : `${result}\n${chunk}`
   }, '')
   if (!bundle.includes(`id: '${packageId}'`)) throw new Error(`files client loader id ${packageId} was not found`)
+  // 写盘前解析守卫（W4 B4）：每个变换都可能改到浏览器必须能解析的文本。像根
+  // 构建一样先在 vm 里把成品当 classic script 解析一次，扫描器的 bug 在构建期
+  // 报错并指出真实行号，而不是把坏包留到加载时才炸。
+  const outputName = path.relative(root, output)
+  try {
+    new vm.Script(bundle, { filename: outputName })
+  } catch (error) {
+    throw new Error(`${outputName} does not parse after the build transforms:\n  ${error.message}`)
+  }
   writeFileSync(output, bundle, 'utf8')
   if (log) {
     for (const entry of stylesTrim) {

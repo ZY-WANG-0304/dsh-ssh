@@ -3,10 +3,14 @@
 // 0.6.0 split-package bundle gates (audit F-11 + F-01, package-artifact-freshness
 // remainder):
 //   1. the three committed `packages/<name>/client.js` bundles are under hard
-//      per-package caps, and the aggregate cap the `client` package mirrors cannot
-//      drift from `scripts/verify.mjs`;
+//      per-package caps, the three caps are literal budgets pinned in this file,
+//      and the aggregate cap the `client` package uses is a separate reviewed
+//      budget from the (tightened) root `lib/client.js` cap in
+//      `scripts/verify.mjs` -- the C7/F-02 chunk split made them intentionally
+//      different, because the aggregate copy still inlines the terminal vendor;
 //   2. a fixture bundle over its cap fails the gate (a cap that cannot go red is
-//      not a gate), and a missing artifact is a failure, not a zero-byte pass;
+//      not a gate), raising any pinned cap by one byte turns the pin red, and a
+//      missing artifact is a failure, not a zero-byte pass;
 //   3. every committed package bundle equals a fresh build of its parts, a
 //      fixture build that writes other bytes is reported stale with the rebuild
 //      command, and editing a real files source part without rebuilding changes
@@ -46,7 +50,52 @@ after(() => {
   for (const dir of tempRoots) rmSync(dir, { recursive: true, force: true })
 })
 
-// ── 1. caps: real baseline and the drift guard ─────────────────────────────
+// ── 0. reviewed budget literals ────────────────────────────────────────────
+
+// The reviewed per-bundle budgets, in bytes. Only the aggregate `client` cap
+// used to be pinned (indirectly, through verify.mjs BUNDLE_LIMIT); raising the
+// files/terminal caps to let a grown bundle pass stayed green (w4a-tests FG-4).
+// Raising any of these is a budget change in review: update this table and
+// scripts/verify-package-budgets.mjs in the same commit, and justify it there.
+const PINNED_PACKAGE_BUDGETS = Object.freeze({
+  files: 196_608, // 192 KiB
+  terminal: 376_832, // 368 KiB
+  client: 1_258_291 // 1.2 MiB, the aggregate cap
+})
+
+/** Returns one problem per cap that drifted from PINNED_PACKAGE_BUDGETS. */
+function budgetPinProblems(budgets, pinned = PINNED_PACKAGE_BUDGETS) {
+  const problems = []
+  for (const [name, expected] of Object.entries(pinned)) {
+    const actual = typeof budgets?.[name] === 'number' ? budgets[name] : String(budgets?.[name])
+    if (actual !== expected) {
+      problems.push(`${name} bundle cap is ${actual}, pinned ${expected}; a cap change is a budget change`)
+    }
+  }
+  return problems
+}
+
+// ── 1. caps: pinned literals, real baseline and the drift guard ────────────
+
+test('all three package caps are pinned literal budgets', () => {
+  assert.deepEqual(budgetPinProblems(PACKAGE_BUNDLE_BUDGETS), [])
+  // No fourth package may appear without its own pinned cap (and no pinned
+  // package may disappear from the gate table).
+  assert.deepEqual(Object.keys(PACKAGE_BUNDLE_BUDGETS).sort(), Object.keys(PINNED_PACKAGE_BUDGETS).sort())
+  // Compare the numbers themselves, not just two references to the same object.
+  assert.deepEqual({ ...PACKAGE_BUNDLE_BUDGETS }, { ...PINNED_PACKAGE_BUDGETS })
+})
+
+test('raising any pinned package cap by one byte turns the pin red (parameterised reverse fixture)', () => {
+  for (const name of Object.keys(PINNED_PACKAGE_BUDGETS)) {
+    const raised = { ...PINNED_PACKAGE_BUDGETS, [name]: PINNED_PACKAGE_BUDGETS[name] + 1 }
+    assert.deepEqual(
+      budgetPinProblems(raised),
+      [`${name} bundle cap is ${PINNED_PACKAGE_BUDGETS[name] + 1}, pinned ${PINNED_PACKAGE_BUDGETS[name]}; a cap change is a budget change`],
+      `raising ${name} by one byte must be detected`
+    )
+  }
+})
 
 test('real package bundles are committed and under their hard caps', () => {
   const result = checkPackageBundles({ root: ROOT })
@@ -96,11 +145,21 @@ test('a missing package bundle fails instead of passing as zero bytes', () => {
   assert.match(result.problems[0], /packages\/files\/client\.js is missing/u)
 })
 
-test('the client cap mirrors verify.mjs BUNDLE_LIMIT and verify runs both package gates', () => {
+test('the aggregate package cap is its own reviewed budget, no longer the root bundle cap', () => {
   const verifySource = readFileSync(join(ROOT, 'scripts', 'verify.mjs'), 'utf8')
   const match = /const BUNDLE_LIMIT = ([\d_]+)/u.exec(verifySource)
   assert.ok(match, 'scripts/verify.mjs must keep a single BUNDLE_LIMIT constant')
-  assert.equal(PACKAGE_BUNDLE_BUDGETS.client, Number(match[1].replace(/_/gu, '')))
+  const rootBundleLimit = Number(match[1].replace(/_/gu, ''))
+  // Before the C7/F-02 chunk split both caps were the same number: the aggregate
+  // copy mirrored the root bundle cap. The split moved the terminal vendor out of
+  // the first-screen bundle, so the root cap was tightened to 1,000,000 B
+  // (root-approved W4 budget change, pinned in test/gate-client-chunk.test.mjs)
+  // while the aggregate copy still inlines those bytes eagerly and keeps
+  // 1,258,291 B. Pin the intentional divergence so a later "cleanup" cannot
+  // silently re-couple (and thus re-inflate) the root cap.
+  assert.equal(rootBundleLimit, 1_000_000)
+  assert.equal(PACKAGE_BUNDLE_BUDGETS.client, 1_258_291)
+  assert.ok(rootBundleLimit < PACKAGE_BUNDLE_BUDGETS.client, 'the aggregate copy carries the eager vendor bytes')
   assert.match(verifySource, /checkPackageFreshness\(\{ root \}\)/u)
   assert.match(verifySource, /checkPackageBundles\(\{ root \}\)/u)
 })

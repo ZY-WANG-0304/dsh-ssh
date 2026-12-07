@@ -46,7 +46,7 @@ The `...` menu on a device row and the menu on the device detail page offer: edi
 
 ![New connection](docs/demo-new-connection.png)
 
-One entry point for SSH, WSL and Docker, with import from `~/.ssh/config`. The address is checked before it is saved: resolution, port, and login all get an answer up front. The first connection shows the host fingerprint and remembers it once confirmed. No WSL entry on macOS.
+One entry point for SSH, WSL and Docker, with import from `~/.ssh/config`. The address is checked before it is saved: resolution, port, and login all get an answer up front. The first connection shows the host key fingerprint and remembers it once confirmed. No WSL entry on macOS.
 
 ### Create a workspace
 
@@ -86,7 +86,7 @@ The answer is generated remotely and appears locally word by word, as smooth as 
 - **Quick connect**: opened from the search icon in the sidebar title row; it searches devices, workspaces, forwards and common commands, and remembers recent picks. The command is `sshRemote.quickConnect` in the command palette and **ships with no default keybinding** (bind it in the DSH shortcut settings if you want one).
 - **Import and multiple routes**: search, preview and multi-select from `~/.ssh/config`; one device can keep several address/account routes and fail over in order.
 - **Native integration**: sidebar title, hover, copy and aria all carry the remote path; the workspace menu is a native menu, and native rename and delete still work.
-- **Errors and diagnostics**: connection failures carry a stage and a next action; diagnostics read environment, runtime, service, fingerprint and the last 40 lines of the remote service log without writing anything; the device page can also expand **recent logs**, the on-host event ring the plugin keeps (up to 20 lines, redacted).
+- **Errors and diagnostics**: connection failures carry a stage and a next action; diagnostics read environment, runtime, service, host key fingerprint and the last 40 lines of the remote service log without writing anything; the device page can also expand **recent logs**, the on-host event ring the plugin keeps (up to 20 lines, redacted).
 - **Stability (beta.2)**: the bridge has a single reader and a sequence watermark; a killed process settles an open turn within a second; a transport drop no longer fails the turn; polling stops while the page is hidden.
 
 ---
@@ -96,7 +96,7 @@ The answer is generated remotely and appears locally word by word, as smooth as 
 | | |
 |---|---|
 | Targets | SSH (password / private key / ssh-agent), WSL distributions on Windows, local Docker containers |
-| Add a device | Connection wizard: test before save, fingerprint confirmation, SSH config import |
+| Add a device | Connection wizard: test before save, host key fingerprint confirmation, SSH config import |
 | Create a workspace | One form: name, device, folder; native dialog locally, embedded browser remotely |
 | Native integration | Remote workspaces projected into the native sidebar with "device · directory" title, native hover / copy / menu / rename |
 | Conversations | Streaming from the remote side, thinking, tool calls, cancel; closing the local app does not stop it |
@@ -104,7 +104,7 @@ The answer is generated remotely and appears locally word by word, as smooth as 
 | Files | Browse, preview (256 KiB), upload and download, text edit (up to 10 MB); SSH devices can open in the local editor |
 | Port forwarding | `-L` / `-R`, loopback only, autostart, remote listener re-confirmed after a reconnect |
 | Status | Uptime, load, memory, disk, round-trip latency; service state (PID and HTTP code) on the diagnostics page |
-| Diagnostics | One page per device: environment checks, runtime, service, fingerprint, last 40 log lines, copyable |
+| Diagnostics | One page per device: environment checks, runtime, service, host key fingerprint, last 40 log lines, copyable |
 | Deployment | Installs Node and dsh, syncs model credentials, registers a systemd (or setsid) service |
 | Platforms | No WSL entry on macOS |
 
@@ -148,10 +148,10 @@ Uninstall: `node bin/uninstall.mjs --profile desktop` (`dsh-ssh-uninstall` for t
 
 ## First five minutes
 
-1. **Add a device**: Settings → Remote devices → New connection. Address, user, authentication, then "Test connection" — only a passing target is saved, and the fingerprint is confirmed once.
+1. **Add a device**: Settings → Remote devices → New connection. Address, user, authentication, then "Test connection" — only a passing target is saved, and the host key fingerprint is confirmed once.
 2. **Create a workspace**: New workspace on the main screen → device → folder → confirm trust. The first one installs dsh on that machine (Node download + npm install, usually a minute or two); later workspaces reuse it.
 3. **Chat**: click the remote workspace in the sidebar. Answers stream from the remote side; closing the window does not stop them.
-4. **When something is off**: open the device detail page → `...` → Run diagnostics. One page shows environment, service, fingerprint and logs, copyable as a report.
+4. **When something is off**: open the device detail page → `...` → Run diagnostics. One page shows environment, service, host key fingerprint and logs, copyable as a report.
 
 The "SSH Remote" panel manages devices only; workspaces are created in the main window. While the device list is still empty, a three-step card explains the flow and can be dismissed for good.
 
@@ -159,7 +159,7 @@ The "SSH Remote" panel manages devices only; workspaces are created in the main 
 
 - The remote target needs Linux and password, private-key or ssh-agent login. Windows is not supported as an SSH target; use its WSL distribution or a container instead.
 - The remote Node must satisfy the local dsh's `engines` requirement (current dsh builds ask for 24.9+; when the local version cannot be read, 24.9 is used). If it is older, the plugin can install a portable Node; the host also needs npm registry access, or use "download locally and upload".
-- The host fingerprint is remembered after the first confirmation; a changed fingerprint refuses to connect.
+- The host key fingerprint is remembered after the first confirmation; a changed host key fingerprint refuses to connect.
 
 ### WSL devices (Windows only)
 
@@ -177,17 +177,19 @@ The "SSH Remote" panel manages devices only; workspaces are created in the main 
 
 ## Diagnostics, logs and troubleshooting
 
-**Diagnostics page**: Settings → Remote devices → open a device → `...` → Run diagnostics. The report is read-only: it runs the same environment checks as the wizard and lists the runtime version, service state (with PID and HTTP code), host fingerprint and the last 40 service log lines, with a next action and a copy button. Those log lines come from the remote service; check them for tokens or internal addresses before pasting into a public issue.
+**Diagnostics page**: Settings → Remote devices → open a device → `...` → Run diagnostics. The report is read-only: it runs the same environment checks as the wizard and lists the runtime version, service state (with PID and HTTP code), host key fingerprint and the last 40 service log lines, with a next action and a copy button. Those log lines come from the remote service; check them for tokens or internal addresses before pasting into a public issue.
 
-**Error codes**: every failure response carries `code`, `error`, `hint` and `retryable`; connection failures also carry `stage` and `action`. The full table is [docs/errors.md](docs/errors.md) (generated from `lib/errors.js`; refresh with `npm run docs:errors`). Common ones:
+**Error codes**: failure responses normally carry `code`, `error`, `hint` and `retryable` (connection failures also carry `stage` and `action`); the few plain-text 404s required by spec E.2 (missing file, expired edit session) deliberately carry no `code`. The full table is [docs/errors.md](docs/errors.md) (generated from `lib/errors.js`; refresh with `npm run docs:errors`). Common ones:
 
 | Code | Meaning | Next step |
 |---|---|---|
 | `remote-authentication-failed` | Wrong user, password or key | Re-enter it; check that sshd allows this login method |
-| `remote-host-key-changed` | Host key differs from the recorded one | Confirm the machine was reinstalled, then update the fingerprint |
-| `runtime-unsupported-platform` | The remote is not Linux | Use a Linux host, WSL or Docker |
-| `runtime-registry-unreachable` | The host cannot reach the npm registry | Change the mirror, or use download-locally-then-upload |
-| `terminal-offline` | The terminal could not open a channel | Confirm the device is online and reconnect |
+| `remote-host-key-changed` | Host key fingerprint differs from the recorded one | Confirm the machine was reinstalled, then update the host key fingerprint |
+| `remote-host-not-found` | The hostname cannot be resolved | Check the spelling, or use the IP address directly |
+| `preflight-failed` | The remote preflight did not pass (system, disk, home directory or npm registry) | Work through the failed checks in diagnostics; for the registry, switch to "download locally and upload" |
+| `terminal-offline` | The terminal could not open a remote channel | Confirm the device is online and reconnect |
+
+The old `runtime-*` deployment codes are superseded by the structured checks behind `preflight-failed`; [docs/errors.md](docs/errors.md) remains the full list.
 
 **Logs**:
 
@@ -214,6 +216,9 @@ Preferably in the system credential store (Windows Credential Manager / macOS Ke
 **Does the remote dsh expose itself to the LAN?**
 No. The remote dsh listens on `127.0.0.1`; cross-machine access goes through SSH, and the plugin's port forwards bind loopback addresses only, never an external interface.
 
+**The SSH Remote panel returns nothing / 403 when the DSH panel is reached through a custom domain or reverse proxy?**
+The plugin checks the Host of every request locally: `localhost`, `127.0.0.1`, `[::1]` and any IP literal (such as `192.168.1.5`) are accepted, other domain names get a 403 by default — reads included, because this is the DNS-rebinding fence. When you serve the panel through a domain or proxy, declare the trusted host explicitly: the plugin option `trustedHosts`, the `DSH_SSH_TRUSTED_HOSTS` environment variable (comma-separated bare `host` or `host:port`), or `dsh web --trusted-host <name>` when starting DSH; the three are merged. The desktop app and `127.0.0.1`/`localhost` access are unaffected.
+
 **Does deleting a workspace delete remote code?**
 No. Deletion clears the local projection and the remote service; the workspace folder stays untouched.
 
@@ -236,7 +241,8 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 - Devices and settings live in the local `$DSH_HOME/ssh-remote/state.json` (0600 on POSIX; the user profile ACL on Windows) and are never written to the remote;
 - SSH passwords and key passphrases go to the system credential store first; `state.json` keeps only the `auth.secretBackend` marker. Without a usable store it falls back to a 0600 `state.json` and the self-check warns;
 - The remote dsh listens on `127.0.0.1` only and is not exposed;
-- The first connection records the host fingerprint; a later change refuses to connect;
+- The local panel API checks the Host of every request (loopback and IP literals are trusted by default, other domain names get 403 as a DNS-rebinding fence); custom-domain / reverse-proxy deployments must declare `trustedHosts` (see the FAQ);
+- The first connection records the host key fingerprint; a later change refuses to connect;
 - Local model credentials are synced to the remote workspace with 0600 permissions by default; this can be turned off in settings;
 - The plugin itself collects no usage data, reports no telemetry, and contacts no network beyond the devices you configure.
 
@@ -261,13 +267,15 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 ```bash
 git clone https://github.com/longguanhong0755/dsh-ssh
 cd dsh-ssh
-npm run check     # repository-wide syntax gate, faster than verify
+npm run check     # repository-wide syntax gate (split packages and test/gate-*.test.mjs included), faster than verify
 npm test          # unit and regression tests, plain node:test, no framework
-npm run verify    # what CI runs: 10 gates (syntax, error table, styles, bundle/package freshness + budgets, fire-and-forget, timers, tests, tarball)
+npm run verify    # what CI runs: 10 gates (syntax, error table, styles, two client artifacts + package freshness/budgets, fire-and-forget, timers, tests with anti-fake-green floors, tarball)
 npm run e2e:fake  # hermetic fake-SSH end-to-end, 15 scenarios, no real host
 ```
 
 The UI is split into part files under `lib/client/` that are concatenated in filename order into `lib/client.js` (a classic script, no bundler). After editing any part, run `npm run build:client` before committing; `npm run verify` fails and restores the file when the bundle is stale. The first line of every part is always `// part: <name> -- <what it owns>`.
+
+The terminal xterm vendor is not in the first-screen bundle: the build moves the vendor bodies claimed by `05-vendor-xterm.js` into a separate chunk `lib/client.xterm.js` (about 292 KB next to the 843 KB bundle) that is downloaded the first time a terminal tab opens. Total bytes are essentially unchanged; what is saved is downloading/parsing those ~290 KB on every startup, and users who never open a terminal never fetch the chunk at all. If the chunk fails to load, the terminal view shows "load failed + retry" and the rest of the plugin keeps working. The aggregate `packages/client` build still inlines xterm as a compatibility form (it keeps working and makes no chunk request).
 
 The repository also contains the split plugin packages under `packages/` (core, terminal, files). Their Host/Client sources live in the package directories and each generated `client.js` is rebuilt by the package-local build script and has a size cap; `npm run verify` rebuilds every package bundle into a temp directory and byte-compares it.
 

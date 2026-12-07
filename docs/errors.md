@@ -2,9 +2,11 @@
 
 Generated from `lib/errors.js` — run `npm run docs:errors` after changing the catalog.
 
-Every failed API response carries `code`, `error`, `hint` and `retryable`. The
-wizard and the diagnostics page show `hint` under the failure, so a red line
-always comes with the next action.
+Failure responses normally carry `code`, `error`, `hint` and `retryable`; the
+plain-text 404s required by spec E.2 (`file-missing`, `edit-not-found`)
+deliberately carry only `ok:false` and `error`, with no `code`. The wizard and
+the diagnostics page show `hint` under the failure, so a red line always comes
+with the next action.
 
 ## 中文
 
@@ -16,13 +18,13 @@ always comes with the next action.
 | `editor-unavailable` | 找不到设置里的本机编辑器。到设置里重新选一个可执行文件，或清空这一项改用系统默认程序。 | 是 |
 | `file-binary` | 这是二进制文件（含 NUL 字节），不能当文本编辑。需要改就先下载，改完再上传。 | 否 |
 | `file-is-directory` | 这个路径是目录，不能当文件打开。进入目录后选择里面的文件。 | 否 |
-| `file-missing` | 文件不存在或不可读。刷新目录，确认路径没有写错、文件也没被移走或删除。 | 否 |
+| `file-missing` | 文件或目录不存在或不可读。确认路径没有写错，并检查读取权限。 | 否 |
 | `file-remote-changed` | 保存前发现远端文件已被改过。重新打开或对比差异，确认要覆盖再保存。 | 是 |
 | `file-too-large` | 文件超过编辑上限。改用下载，或在远端终端里处理这个文件。 | 否 |
 | `forward-bind-failed` | 本机监听端口被占用。关掉占用它的程序，或让插件换一个空闲的本地端口。 | 是 |
 | `forward-remote-denied` | 远端 sshd 不允许端口转发（AllowTcpForwarding 关闭），或该端口在这个用户下不可绑定。在服务器上放开转发，或换一个端口。 | 否 |
 | `known-host-not-found` | 这条主机密钥记录已经不存在（可能刚被删除或已过期），刷新列表即可。 | 否 |
-| `preflight-failed` | 按上面的检查项处理后再试：换 Linux 目标、清理磁盘、确认主目录可写，或改用「本地下载后上传」。 | 是 |
+| `preflight-failed` | 按上面的检查项处理后再试：换 Linux 目标、清理磁盘、确认主目录可写，或改用「本机下载后上传」。 | 是 |
 | `proxy-hop-denied` | 跳板上的 sshd 不允许转发（AllowTcpForwarding 关闭，或该地址被拒）。在跳板上放开转发，或把这条线路改成直连。 | 否 |
 | `proxy-hop-failed` | 跳板设备没连上，或它没能转发到目标。先测跳板设备的连接；跳板能连、目标仍打不开，就在跳板上确认目标地址和端口可达。 | 是 |
 | `proxy-hop-loop` | 跳板链路形成环或超过 3 跳。把其中一条线路改成直连，或换一个不在同一条链路里的跳板。 | 否 |
@@ -43,7 +45,7 @@ always comes with the next action.
 | `runtime-node-engine` | 远端 Node 版本低于这个 dsh 版本的要求。允许插件安装便携 Node，或先升级远端 Node。 | 是 |
 | `runtime-permission` | 远端目录不可写。确认登录用户对主目录有写权限。 | 否 |
 | `runtime-port-in-use` | 目标端口已被占用。删掉这个项目后重新创建，插件会换一个空闲端口。 | 是 |
-| `runtime-registry-unreachable` | 远端访问不了 npm 镜像。把安装方式改成「本地下载后上传」，或换一个镜像地址。 | 是 |
+| `runtime-registry-unreachable` | 远端访问不了 npm 镜像。把安装方式改成「本机下载后上传」，或换一个镜像地址。 | 是 |
 | `runtime-sudo-required` | 安装系统服务需要 root 或 sudo。换用 root 账号，或让插件退回 setsid 方式运行。 | 是 |
 | `runtime-unsupported-platform` | 远端服务依赖 Linux 的 systemd/setsid；请使用 Linux 主机、WSL 或 Docker。 | 否 |
 | `runtime-version-invalid` | dsh 版本号格式不对。版本号要写成「主版本.次版本.修订号」，例如 0.6.0 或 0.6.0-beta.1，不能带路径、空格或换行。 | 否 |
@@ -76,7 +78,7 @@ always comes with the next action.
 | `editor-unavailable` | The configured local editor cannot be found. Pick a valid executable in settings, or clear it to use the system default. | Yes |
 | `file-binary` | This is a binary file (contains NUL bytes) and cannot be edited as text. Download it, edit locally, then upload it back. | No |
 | `file-is-directory` | That path is a folder, not a file. Open the folder and pick a file inside it. | No |
-| `file-missing` | The file does not exist or cannot be read. Refresh the folder and check the path, or that the file was not moved or deleted. | No |
+| `file-missing` | The file or folder does not exist or cannot be read. Check the path is right and that you have read permission. | No |
 | `file-remote-changed` | The remote file changed since it was opened. Reopen it or review the diff before overwriting it. | Yes |
 | `file-too-large` | The file is larger than the editor limit. Download it, or work on it from a remote shell. | No |
 | `forward-bind-failed` | The local listen port is taken. Free it, or let the plugin pick another free local port. | Yes |

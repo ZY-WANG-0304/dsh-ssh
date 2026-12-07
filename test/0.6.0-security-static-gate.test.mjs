@@ -19,6 +19,17 @@
 //
 // 于是「新增路由默认被测」：新模块会被自动拉进扫描（不在豁免表里就必须干净），
 // 既有模块新增的失败分支也自动纳入；只有明确登记过的旧残留可以存在。
+//
+// 0.6.0 Wave 4B F-08（门禁检测盲区）：审计用本文件自己的检测函数做探针，实测
+// 三种写法会漏检，而它们都是路由里最常见的正确/错误形状：
+//   - 多行失败体：`sendJson(res, 400, {` 后 `error:` 单独一行。旧规则只在
+//     `sendJson(` 同一行找 `error:`，多行对象（路由里最常见）直接漏掉；
+//   - 全大写别名：`const E = errorText(error)` 后 `error: E`。旧规则把「全大写
+//     标识符」一律当静态常量放行，别名也混了过去（现支持传递别名与静态别名）；
+//   - `error.message` 写日志：旧规则只认 `errorText(` 关键词，`${error.message}`
+//     这种同样会带本机路径的写法不触发。
+// 三类现在都有 planted 用例（必须红）与 clean 对照（必须绿），见「detector is
+// not vacuous」用例；用旧检测器跑同样的 planted 用例全部漏检（报告有实测输出）。
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -45,18 +56,103 @@ function routeRegistry() {
 }
 
 const WRAPPER = /^(?:redactText|failureMessage|publicFailure|redactError|sendRedactedError)\(/u
+/** Any of the masking wrappers, wherever it appears in the expression. */
+const MASK_CALL = /\b(?:redactText|failureMessage|publicFailure|redactError)\s*\(/u
 /** Module-level static copy constant, e.g. `NPM_REGISTRY_INVALID`. */
 const STATIC_CONSTANT = /^(?:[A-Z][A-Z0-9_]{2,})(?:[,}\s]|$)/u
 /** `input.error` / `body.error`: the request echoing its own field, not a producer. */
 const ECHOED_INPUT = /^(?:input|body|payload|value)\??\.\w+/u
+/** A value that still mentions the raw producer error (`error:` as an object key is copy). */
+const PRODUCER = /\b(?:error|errorText)\b(?!\s*:)/u
+
+/**
+ * `const X = <value>` / `let` / `var` bindings of a module, first write wins.
+ * Route modules use plain bindings for every alias, so this is enough to tell a
+ * producer alias from static copy.
+ */
+function bindings(source) {
+  const found = new Map()
+  const matcher = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^\n;]+)/gu
+  let match
+  while ((match = matcher.exec(source)) !== null) {
+    if (!found.has(match[1])) found.set(match[1], match[2].trim())
+  }
+  return found
+}
+
+/**
+ * F-08 blind spot #2: an ALL-CAPS name is not automatically static copy.
+ * `const E = errorText(error)` followed by `error: E` used to pass because
+ * `STATIC_CONSTANT` exempted every uppercase identifier. Here every binding
+ * whose value still mentions the producer error is unsafe — transitively, so a
+ * two-step alias (`const A = errorText(error); const E = A`) cannot hide.
+ * A value that goes through a mask wrapper stays safe.
+ */
+function unsafeAliases(source, found = bindings(source)) {
+  const unsafe = new Set()
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const [name, value] of found) {
+      if (unsafe.has(name) || MASK_CALL.test(value)) continue
+      const fromProducer = PRODUCER.test(value)
+      const fromUnsafe = [...unsafe].some((other) => new RegExp(`\\b${other}\\b`, 'u').test(value))
+      if (fromProducer || fromUnsafe) {
+        unsafe.add(name)
+        changed = true
+      }
+    }
+  }
+  return unsafe
+}
 
 /** `const alias = failureMessage(...)` / `= redactText(...)` makes `error: alias` safe. */
 function safeAliases(source) {
   const aliases = new Set()
-  const matcher = /const (\w+) = (?:failureMessage|redactText)\(/gu
+  const matcher = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:redactText|failureMessage|publicFailure|redactError)\(/gu
   let match
   while ((match = matcher.exec(source)) !== null) aliases.add(match[1])
   return aliases
+}
+
+/** A quoted literal (no interpolation) or `new Error('literal copy')`. */
+function isStaticLiteral(value) {
+  if (/^'[^']*'$/u.test(value) || /^"[^"]*"$/u.test(value)) return true
+  if (/^`[^`]*`$/u.test(value)) return !/\$\{/u.test(value)
+  return /^new Error\(\s*(?:'[^']*'|"[^"]*")/u.test(value)
+}
+
+/**
+ * Names bound to plain copy (`const message = '远端文件已变化'`). Multi-line
+ * `sendJson` bodies commonly forward a local copy constant; treating only the
+ * wrapper results as safe would flag that correct shape.
+ */
+function staticAliases(source, found = bindings(source)) {
+  const statics = new Set()
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const [name, value] of found) {
+      if (statics.has(name)) continue
+      const literal = isStaticLiteral(value)
+      const aliasOfStatic = [...statics].some((other) => value === other)
+      if (literal || aliasOfStatic) {
+        statics.add(name)
+        changed = true
+      }
+    }
+  }
+  return statics
+}
+
+/** Everything the detector knows about a module's bound names. */
+function nameContext(source) {
+  const found = bindings(source)
+  return {
+    safe: safeAliases(source),
+    unsafe: unsafeAliases(source, found),
+    static: staticAliases(source, found)
+  }
 }
 
 /**
@@ -64,9 +160,13 @@ function safeAliases(source) {
  * Deliberately conservative: anything that still mentions the producer error
  * (`error`, `errorText(error)`, a template interpolation of it) must be wrapped.
  */
-function expressionSafe(tail, aliases) {
+function expressionSafe(tail, names) {
   const expr = String(tail || '').trim()
   if (!expr) return true
+  const leading = expr.match(/^([A-Za-z_$][\w$]*)\s*(?:[,}]|$)/u)
+  // F-08 blind spot #2: the unsafe-alias answer wins over every "looks static"
+  // pattern below, ALL-CAPS included.
+  if (leading && names.unsafe.has(leading[1])) return false
   if (WRAPPER.test(expr)) return true
   if (STATIC_CONSTANT.test(expr)) return true
   if (ECHOED_INPUT.test(expr)) return true
@@ -82,14 +182,53 @@ function expressionSafe(tail, aliases) {
     const interpolations = [...expr.matchAll(/\$\{([^}]*)\}/gu)].map((match) => match[1])
     return interpolations.every((inner) => !/\b(?:error|errorText)\b/u.test(inner))
   }
-  // A bare identifier is only safe when the file proved it already masked.
-  const identifier = expr.match(/^([A-Za-z_$][\w$]*)\s*(?:[,}]|$)/u)
-  if (identifier) {
-    return aliases.has(identifier[1]) || STATIC_CONSTANT.test(identifier[1]) || ECHOED_INPUT.test(identifier[1])
+  // A bare identifier is only safe when the file proved it already masked or
+  // that it is plain copy (a static local constant is not a producer).
+  if (leading) {
+    return names.safe.has(leading[1]) || names.static.has(leading[1])
+      || STATIC_CONSTANT.test(leading[1]) || ECHOED_INPUT.test(leading[1])
   }
   // Anything else (call, optional chain, concatenation) is safe only if a mask
   // wrapper appears inside; `sendRedactedError` handles its own error object.
-  return /(?:redactText|failureMessage|sendRedactedError)\(/u.test(expr)
+  return MASK_CALL.test(expr) || /sendRedactedError\s*\(/u.test(expr)
+}
+
+/** `(` minus `)` on one line, ignoring string/template quotes and `//` comments. */
+function parenDelta(line) {
+  let depth = 0
+  let quote = ''
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]
+    if (quote) {
+      if (char === '\\') index += 1
+      else if (char === quote) quote = ''
+      continue
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char
+      continue
+    }
+    if (char === '/' && line[index + 1] === '/') break
+    if (char === '(') depth += 1
+    else if (char === ')') depth -= 1
+  }
+  return depth
+}
+
+/**
+ * F-08 blind spot #1: the `sendJson(...)` object literal is usually written
+ * across several lines. Return the lines that belong to the call (the first
+ * balanced `(...)` group) so the `error:` field can be found on its own line.
+ */
+function callRegion(lines, startIndex) {
+  const region = []
+  let depth = 0
+  for (let index = startIndex; index < Math.min(lines.length, startIndex + 12); index += 1) {
+    region.push(lines[index])
+    depth += parenDelta(lines[index])
+    if (depth <= 0) break
+  }
+  return region
 }
 
 /**
@@ -98,9 +237,10 @@ function expressionSafe(tail, aliases) {
  */
 function scanModule(relative, source) {
   const findings = []
-  const aliases = safeAliases(source)
+  const names = nameContext(source)
   const lines = source.split('\n')
   const add = (index, line) => findings.push({ file: relative, line: index + 1, text: line.trim() })
+  const lineOffset = (text, offset) => text.slice(0, offset).split('\n').length - 1
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]
@@ -109,9 +249,19 @@ function scanModule(relative, source) {
     // A. sendJson(res, status, { ok: false, error: <expr> }): the user-visible
     // failure body. `sendPlainJson` is the code-free sibling (E.2) that skips
     // `enrichFailure`; its body must stay static copy, so it is scanned the same.
+    // F-08 blind spot #1: the object literal usually spans several lines, so the
+    // `error:` field is looked up in the whole `sendJson(...)` region, not just
+    // this line (the old rule only checked the call line).
     if (/send(?:Plain)?Json\(/u.test(line)) {
-      const at = line.indexOf('error:')
-      if (at >= 0 && !expressionSafe(line.slice(at + 'error:'.length), aliases)) add(index, line)
+      const text = callRegion(lines, index).join('\n')
+      const at = text.indexOf('error:', text.search(/send(?:Plain)?Json\(/u))
+      if (at >= 0) {
+        const tail = text.slice(at + 'error:'.length, at + 240)
+        if (!expressionSafe(tail, names)) {
+          const offset = index + lineOffset(text, at)
+          add(offset, lines[offset])
+        }
+      }
     }
 
     // B. sendError(res, status, <error>): support.js describes the raw error.
@@ -120,7 +270,7 @@ function scanModule(relative, source) {
       const firstArg = call.match(/^sendError\(\s*res\s*,\s*[^,]+,\s*([^,)]+)/u)
       if (firstArg) {
         const expr = firstArg[1].trim()
-        const safe = expressionSafe(expr, aliases)
+        const safe = expressionSafe(expr, names)
           || /^(?:codedError|missingError|notFoundError|missingFileError|editorMissingError)\b/u.test(expr)
         if (!safe) {
           // `sendError(res, status, {` continues on the next lines: the object
@@ -144,9 +294,13 @@ function scanModule(relative, source) {
       add(index, line)
     }
 
-    // D. log('warn', `... ${errorText(error)}`) without the mask (console channel,
-    // still "this machine's layout" on a screen a user may screenshot).
-    if (/\blog\b/u.test(line) && /errorText\(/u.test(line) && !/redactText\(/u.test(line)) {
+    // D. log('warn', `... ${errorText(error)}` / `${error.message}`) without the
+    // mask (console channel, still "this machine's layout" on a screen a user
+    // may screenshot). F-08 blind spot #3: `error.message` leaks the same text
+    // as `errorText(error)`, but the old rule only looked for the latter.
+    if (/\blog\b/u.test(line)
+      && /(?:errorText\(|\berror(?:\?\.|\.)message\b)/u.test(line)
+      && !/redactText\(/u.test(line)) {
       add(index, line)
     }
 
@@ -275,7 +429,6 @@ test('SEC-09 static gate: every user-visible failure sink is redacted or explici
 })
 
 test('SEC-09 static gate: the detector is not vacuous (plants are caught)', () => {
-  const aliases = new Set(['masked'])
   const planted = [
     "return sendJson(res, 400, { ok: false, error: errorText(error) })",
     "return sendPlainJson(res, 404, { ok: false, error: errorText(error) })",
@@ -288,7 +441,48 @@ test('SEC-09 static gate: the detector is not vacuous (plants are caught)', () =
   for (const line of planted) {
     assert.equal(scanModule('lib/routes/planted.js', line).length >= 1, true, `plant must be flagged: ${line}`)
   }
-  assert.equal(expressionSafe(aliases.size ? 'masked' : 'masked', aliases), true)
+
+  // F-08: the three shapes the old detector provably missed. Each one is a
+  // complete snippet (multi-line plants are scanned as the file they are).
+  const blindSpots = [
+    {
+      label: 'multi-line sendJson failure body',
+      source: 'return sendJson(res, 400, {\n  ok: false,\n  error: errorText(error)\n})'
+    },
+    {
+      label: 'multi-line sendPlainJson failure body',
+      source: 'return sendPlainJson(res, 404, {\n  ok: false,\n  error: errorText(error)\n})'
+    },
+    {
+      label: 'ALL-CAPS alias of the raw producer',
+      source: "const ERR_TEXT = errorText(error)\nreturn sendJson(res, 400, { ok: false, error: ERR_TEXT })"
+    },
+    {
+      label: 'transitive ALL-CAPS alias of the raw producer',
+      source: 'const RAW_TEXT = errorText(error)\nconst ERR_TEXT = RAW_TEXT\nreturn sendJson(res, 400, { ok: false, error: ERR_TEXT })'
+    },
+    {
+      label: 'log line interpolating error.message',
+      source: "log('warn', `read failed: ${error.message}`)"
+    },
+    {
+      label: 'log line interpolating error?.message',
+      source: "log('warn', `read failed: ${error?.message}`)"
+    }
+  ]
+  for (const { label, source } of blindSpots) {
+    assert.equal(
+      scanModule('lib/routes/planted.js', source).length >= 1,
+      true,
+      `F-08 blind spot must be flagged: ${label}`
+    )
+  }
+
+  // The safe-alias path is itself proven, not just implied by STATIC_CONSTANT.
+  assert.equal(
+    expressionSafe('masked', nameContext('const masked = redactText(errorText(error), store)')),
+    true
+  )
   // And the wrapped forms are not flagged.
   const clean = [
     'return sendJson(res, 400, { ok: false, error: redactText(errorText(error), store) })',
@@ -301,6 +495,33 @@ test('SEC-09 static gate: the detector is not vacuous (plants are caught)', () =
   ]
   for (const line of clean) {
     assert.deepEqual(scanModule('lib/routes/clean.js', line), [], `clean line must pass: ${line}`)
+  }
+
+  // The multi-line / alias rules must not over-flag the correct equivalents.
+  const cleanBlocks = [
+    {
+      label: 'multi-line sendJson with a masked error',
+      source: 'return sendJson(res, 400, {\n  ok: false,\n  error: redactText(errorText(error), store)\n})'
+    },
+    {
+      label: 'multi-line sendJson forwarding a static copy constant',
+      source: "const message = '远端文件已变化，未覆盖'\nreturn sendJson(res, 409, {\n  ok: false,\n  error: message\n})"
+    },
+    {
+      label: 'lowercase alias of a mask wrapper',
+      source: 'const masked = redactText(errorText(error), store)\nreturn sendJson(res, 400, { ok: false, error: masked })'
+    },
+    {
+      label: 'object built first with a masked error, then sent',
+      source: 'const failure = {\n  ok: false,\n  error: redactText(errorText(error), store)\n}\nreturn sendJson(res, 400, failure)'
+    },
+    {
+      label: 'log line interpolating error.message through redactText',
+      source: "log('warn', redactText(`read failed: ${error.message}`, store))"
+    }
+  ]
+  for (const { label, source } of cleanBlocks) {
+    assert.deepEqual(scanModule('lib/routes/clean.js', source), [], `clean block must pass: ${label}`)
   }
 })
 

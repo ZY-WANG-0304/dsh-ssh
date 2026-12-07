@@ -14,8 +14,9 @@
 //   * parts are plain text slices: no reformatting, no newline translation, no
 //     banner, no trailing newline added;
 //   * whole-line comments are dropped from non-vendor parts (bundle budget; see
-//     stripWholeLineComments) -- code bytes are untouched and template payloads
-//     are kept byte-for-byte;
+//     stripWholeLineComments) by a regex-aware scanner -- code bytes are
+//     untouched, template payloads are kept byte-for-byte, and a part the scan
+//     cannot prove is kept intact instead of guessed at (build() logs it);
 //   * leading indentation is dropped from code lines of non-vendor, non-styles
 //     parts (bundle budget; see stripCodeIndent) -- a part whose scanner finds a
 //     literal spanning several lines is left untouched byte-for-byte, so
@@ -31,15 +32,20 @@
 //     by evaluating the sheet in a vm before the build accepts it;
 //   * the assembled bundle is parsed (vm.Script) before it is written, so a
 //     transform bug fails the build instead of shipping an unparseable client;
-//   * vendored UMD bodies are inlined as memoized lazy factories, so a 289 KB
-//     library is only compiled/executed when its part first calls it, not when
-//     the bundle loads (see vendorJs / renderLazyVendor);
-//   * the run is deterministic and idempotent (same input -> same bytes).
+//   * a vendored UMD body marked with `// @vendor:` is inlined as a memoized
+//     lazy factory (see vendorJs / renderLazyVendor) unless a preceding
+//     `// @vendor-chunk: <file>` marker claims it: those bodies are written to a
+//     separate package-local chunk next to the bundle (C7/F-02, see
+//     renderVendorChunk) and the bundle carries none of their bytes. The client
+//     module system serves the chunk on demand, so the ~290 KB terminal vendor is
+//     downloaded only when a terminal opens;
+//   * the run is deterministic and idempotent (same input -> same bytes, same
+//     chunk bytes).
 //
-// The pure helpers (stripWholeLineComments, stripCodeIndent,
-// stripJsCommentsAndBlankLines, renderLazyVendor) are exported for the build
-// tests and do nothing on import; `build()` only runs when this file is executed
-// directly. `build({ output })` writes somewhere else than the committed
+// The pure helpers (stripWholeLineComments, stripWholeLineCommentsDetailed,
+// stripCodeIndent, stripJsCommentsAndBlankLines, renderLazyVendor) are exported
+// for the build tests and do nothing on import; `build()` only runs when this
+// file is executed directly. `build({ output })` writes somewhere else than the
 // `lib/client.js`, so a test can rebuild and byte-compare without touching the
 // tracked artifact.
 //
@@ -60,6 +66,15 @@
 //     the first terminal tab open). The aggregate `packages/client` twin still
 //     inlines the same markers eagerly (a plain module object), so callers that
 //     share these parts must accept either shape (`typeof binding === 'function'`).
+//   * `// @vendor-chunk: <file name>` makes the following `// @vendor:` markers
+//     in that part build a chunk file instead of inlining them. The chunk is
+//     written next to the bundle (`lib/client.<name>.js`) and registers through
+//     `window.__ModuleLoader__.load({ id, chunk, factory })`, the package-local
+//     chunk contract of @deepseek-ai/dsh-client-modules: the host serves it at
+//     `/plugins/<package>/<file>?rev=<bundle rev>` and `require.async()` fetches
+//     it on demand. `packages/client`'s own build script does not know the marker
+//     (it reads the same parts), so the twin keeps inlining those bodies eagerly;
+//     the part's loader accepts both shapes.
 //   * `// @vendor-css: <package> <subpath>` marks a part that holds a
 //     `String.raw` placeholder; the build substitutes the CSS file's text into
 //     it (escaping the three sequences a raw template literal treats specially)
@@ -79,8 +94,14 @@ const outFile = path.join(root, 'lib', 'client.js')
 const packageFile = path.join(root, 'package.json')
 const HEADER = /^\/\/ part:\s*\S/u
 const VENDOR_JS = /^(\s*)\/\/ @vendor: (\S+) (\S+)(?: as ([A-Za-z_$][\w$]*))?\s*$/u
+const VENDOR_CHUNK = /^(\s*)\/\/ @vendor-chunk: (\S+)\s*$/u
 const VENDOR_CSS = /^(\s*)\/\/ @vendor-css: (\S+) (\S+)\s*$/u
 const CSS_PLACEHOLDER = '__XTERM_CSS_BODY__'
+const CHUNK_FILE = /^client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js$/u
+// Shared with 05-vendor-xterm.js (TERMINAL_VENDOR_GLOBAL): the chunk parks its
+// exports here for the plain-script fallback, because an older shell's `load()`
+// has no way to hand a chunk's exports back to the caller.
+const TERMINAL_VENDOR_GLOBAL = '__dshSshTerminalVendor'
 
 const manifest = JSON.parse(readFileSync(packageFile, 'utf8'))
 
@@ -164,28 +185,83 @@ function rawTemplateBody(text) {
 /**
  * Drops whole-line comments from one non-vendor part (bundle size budget).
  *
- * lib/client.js has a hard byte cap (spec appendix A#16, 1.2 MiB) and the source
- * comments cost more than the remaining headroom. Nothing else changes: only a
- * line whose first non-space characters are `//` is removed, and only when the
- * scanner is in ordinary code at that point. The scanner tracks template
- * literals (including nested `${}` expressions), quoted strings and block
- * comments, so a `//` line that is really payload -- CSS/SVG/text inside a
- * backtick string -- is kept byte-for-byte. Vendor parts are skipped: their
- * bytes are generated below and their license notices must survive. The scan
- * must end in code, which also catches a truncated part.
+ * lib/client.js has a hard byte cap (spec appendix A#16) and the source comments
+ * cost more than the remaining headroom. A line is dropped only when its first
+ * non-space bytes are `//` and the scanner is in ordinary code at that line
+ * start: the same `//` inside a template payload (CSS/HTML/text) is data, so it
+ * is kept byte-for-byte.
+ *
+ * The scanner is regex-aware (Wave-4B fix for audit B2): it tracks quoted
+ * strings, template literals with nested `${}` substitutions, line/block
+ * comments and regular expression literals, including escapes and `[...]`
+ * classes, so a backtick or quote inside a regex can no longer flip the template
+ * parity and make a payload line look like a code comment. Regex vs division
+ * uses the same "can an expression start right after the previous token?"
+ * heuristic as the other passes in this file -- no full parser is needed for
+ * that judgement.
+ *
+ * The failure direction is always "keep bytes", never "edit payload". A part is
+ * returned byte-for-byte (and reported in `skipped`, which build() logs and
+ * counts in `budget.wholeLineSkipped`) when the scan cannot prove a line is
+ * code:
+ *   * a raw line break turns up inside a single/double-quoted string or a
+ *     regular expression literal -- invalid JS or a scanner misread, so no line
+ *     of that part may be dropped;
+ *   * the independent literal-span scanner (`findTemplateLiterals`, also used by
+ *     the CSS pass) disagrees: a line about to be dropped starts inside a
+ *     template literal's payload. That oracle is only consulted for parts
+ *     without `${...}` substitutions -- it does not model a regular expression
+ *     inside a substitution, so its spans are not trustworthy there;
+ *   * the part uses dynamic code construction (`eval(...)` / `Function(...)`),
+ *     where literal spans cannot be proven statically.
+ * A literal still open at the end of the part is broken/truncated source, so
+ * that still throws (the build must abort instead of shipping it), exactly as it
+ * did before the regex-aware rewrite.
+ *
+ * The transform is idempotent (re-parsing its output finds nothing left to
+ * drop); build() asserts that on every part it edits.
  */
-export function stripWholeLineComments(source, name) {
+
+/** A line whose first non-space characters are `//`; only dropped in code mode. */
+function wholeLineCommentDroppable(line) {
+  return line.trimStart().startsWith('//')
+}
+
+/**
+ * Scans one part and collects every whole-line `//` comment it can prove.
+ *
+ * @returns {{
+ *   kept: string[] | null, dropped: { line: number, start: number }[],
+ *   skipped: string | null, dynamicCode: boolean, sawSubstitution: boolean
+ * }} `kept` is null when the part must be returned byte-for-byte for `skipped`.
+ */
+function scanWholeLineComments(source, name) {
   const exprStack = []
-  let mode = 'code' // code | single | double | template | block | line
+  /** @type {'code'|'single'|'double'|'template'|'regex'|'block'|'line'} */
+  let mode = 'code'
+  let regexClass = false
+  let lastToken = ''
+  let dynamicCode = false
+  let sawSubstitution = false
+  let lineNumber = 1
+  let offset = 0
   const kept = []
-  let dropped = 0
+  const dropped = []
+
+  /** The scan cannot prove a line's context: keep every byte of the part. */
+  const unprovable = (why) => ({ kept: null, dropped, skipped: `line ${lineNumber}: ${why}` })
+
   for (const line of source.split('\n')) {
-    if (mode === 'code' && line.trimStart().startsWith('//')) {
-      dropped += line.length + 1
+    const lineStart = offset
+    offset += line.length + 1
+    if (mode === 'code' && wholeLineCommentDroppable(line)) {
+      dropped.push({ line: lineNumber, start: lineStart })
+      lineNumber += 1
       continue
     }
     kept.push(line)
     let at = 0
+    let continued = false
     while (at < line.length) {
       const char = line[at]
       if (mode === 'line') break
@@ -195,23 +271,85 @@ export function stripWholeLineComments(source, name) {
         continue
       }
       if (mode === 'single' || mode === 'double') {
-        if (char === '\\') { at += 2; continue }
-        if ((mode === 'single' && char === "'") || (mode === 'double' && char === '"')) mode = 'code'
+        if (char === '\\') {
+          // A trailing backslash continues a string on the next line; that is
+          // valid JS, so the literal simply stays open across the line break.
+          if (at + 1 >= line.length) { continued = true; break }
+          at += 2
+          continue
+        }
+        if ((mode === 'single' && char === "'") || (mode === 'double' && char === '"')) {
+          mode = 'code'
+          lastToken = '<value>'
+        }
         at += 1
         continue
       }
       if (mode === 'template') {
-        if (char === '\\') { at += 2; continue }
-        if (char === '`') { mode = 'code'; at += 1; continue }
-        if (char === '$' && line[at + 1] === '{') { exprStack.push(1); mode = 'code'; at += 2; continue }
+        if (char === '\\') {
+          if (at + 1 >= line.length) { continued = true; break }
+          at += 2
+          continue
+        }
+        if (char === '`') { mode = 'code'; lastToken = '<value>'; at += 1; continue }
+        if (char === '$' && line[at + 1] === '{') {
+          exprStack.push(1)
+          sawSubstitution = true
+          mode = 'code'
+          // A substitution starts an expression: a `/` on its first token can
+          // only be a regex literal, never a division (`${ /re/.test(x) }`).
+          lastToken = ''
+          at += 2
+          continue
+        }
+        at += 1
+        continue
+      }
+      if (mode === 'regex') {
+        if (char === '\\') {
+          // A regex literal cannot contain a raw line break, not even escaped.
+          if (at + 1 >= line.length) return unprovable('a regular expression literal runs past a line break')
+          at += 2
+          continue
+        }
+        if (char === '[') { regexClass = true; at += 1; continue }
+        if (char === ']') { regexClass = false; at += 1; continue }
+        if (char === '/' && !regexClass) { mode = 'code'; lastToken = '<value>'; at += 1; continue }
+        at += 1
+        continue
+      }
+
+      // Ordinary code.
+      if (char === ' ' || char === '\t' || char === '\r') { at += 1; continue }
+      if (char === '/' && line[at + 1] === '/') { mode = 'line'; break }
+      if (char === '/' && line[at + 1] === '*') { mode = 'block'; at += 2; continue }
+      if (char === '/') {
+        if (regexCanStart(lastToken)) { mode = 'regex'; regexClass = false; at += 1; continue }
+        lastToken = '/'
         at += 1
         continue
       }
       if (char === "'") { mode = 'single'; at += 1; continue }
       if (char === '"') { mode = 'double'; at += 1; continue }
       if (char === '`') { mode = 'template'; at += 1; continue }
-      if (char === '/' && line[at + 1] === '/') { mode = 'line'; break }
-      if (char === '/' && line[at + 1] === '*') { mode = 'block'; at += 2; continue }
+      if (char === '=' && line[at + 1] === '>') { lastToken = '=>'; at += 2; continue }
+      if (/[A-Za-z_$]/u.test(char)) {
+        let end = at + 1
+        while (end < line.length && /[A-Za-z0-9_$]/u.test(line[end])) end += 1
+        lastToken = line.slice(at, end)
+        // Dynamic code construction: the source of a literal built at runtime
+        // cannot be classified by a static scan, so the part is kept intact.
+        if (lastToken === 'eval' || lastToken === 'Function') dynamicCode = true
+        at = end
+        continue
+      }
+      if (/[0-9]/u.test(char)) {
+        let end = at + 1
+        while (end < line.length && /[0-9A-Za-z_.]/u.test(line[end])) end += 1
+        lastToken = '<value>'
+        at = end
+        continue
+      }
       if (exprStack.length > 0) {
         if (char === '{') exprStack[exprStack.length - 1] += 1
         else if (char === '}') {
@@ -219,14 +357,95 @@ export function stripWholeLineComments(source, name) {
           else exprStack[exprStack.length - 1] -= 1
         }
       }
+      lastToken = char
       at += 1
     }
-    if (mode === 'line') mode = 'code'
+    if (mode === 'line') {
+      // The `//` comment ends at the line break; the next line is code again.
+      mode = 'code'
+    } else if (!continued && (mode === 'single' || mode === 'double' || mode === 'regex')) {
+      const kind =
+        mode === 'single' ? 'single-quoted string' : mode === 'double' ? 'double-quoted string' : 'regular expression literal'
+      return unprovable(`a ${kind} runs past a line break`)
+    }
+    lineNumber += 1
   }
+
   if (mode !== 'code' || exprStack.length > 0) {
     throw new Error(`lib/client/${name}: comment strip ended in "${mode}" with template expression depth ${exprStack.length}`)
   }
-  return kept.join('\n')
+  return { kept, dropped, skipped: null, dynamicCode, sawSubstitution }
+}
+
+/**
+ * Cross-checks every whole-line drop against the independent literal-span
+ * scanner (`findTemplateLiterals`, also used by the CSS pass). Returns a skip
+ * reason when the two scans disagree, else null.
+ *
+ * Only called for parts without `${...}` substitutions: findTemplateLiterals
+ * does not model a regular expression inside a substitution (a `//` inside the
+ * regex gets read as a line comment), so its spans are only trustworthy when
+ * the part has no substitutions at all. Templates with substitutions are
+ * anyway not usable as proof, because their span also covers code, where a `//`
+ * line is a real comment.
+ */
+function wholeLineDropUnproven(source, name, dropped) {
+  if (dropped.length === 0) return null
+  let literals
+  try {
+    literals = findTemplateLiterals(source, name)
+  } catch (error) {
+    return `the literal-span scanner cannot classify this part (${error.message})`
+  }
+  for (const span of dropped) {
+    for (const literal of literals) {
+      if (literal.substitution) continue
+      if (literal.open < span.start && span.start < literal.close) {
+        return `line ${span.line}: the dropped line starts inside a template literal payload (scanner disagreement)`
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Whole-line comment stripping with accounting, for the root build.
+ *
+ * `skipped` is a reason string when the part is returned byte-for-byte
+ * unchanged; the build logs and counts those parts.
+ *
+ * @returns {{ text: string, removedBytes: number, removedLines: number, skipped: string | null }}
+ */
+export function stripWholeLineCommentsDetailed(source, name) {
+  const scan = scanWholeLineComments(source, name)
+  if (scan.kept === null) {
+    return { text: source, removedBytes: 0, removedLines: 0, skipped: scan.skipped }
+  }
+  if (scan.dynamicCode) {
+    return {
+      text: source,
+      removedBytes: 0,
+      removedLines: 0,
+      skipped: 'dynamic code construction (eval/Function) makes literal spans unprovable'
+    }
+  }
+  const unproven = scan.sawSubstitution ? null : wholeLineDropUnproven(source, name, scan.dropped)
+  if (unproven) return { text: source, removedBytes: 0, removedLines: 0, skipped: unproven }
+  const text = scan.kept.join('\n')
+  return {
+    text,
+    removedBytes: Buffer.byteLength(source) - Buffer.byteLength(text),
+    removedLines: scan.dropped.length,
+    skipped: null
+  }
+}
+
+/**
+ * String-returning wrapper: what the split-package builds import. The signature
+ * is unchanged, so they inherit the regex-aware scanner without a code change.
+ */
+export function stripWholeLineComments(source, name) {
+  return stripWholeLineCommentsDetailed(source, name).text
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,14 +1320,71 @@ export function renderLazyVendor(body, { indent = '', binding = '__vendorLazy' }
   ].join('\n')
 }
 
+/** The bytes of a vendored file that go into generated code (no map comment, LF). */
+function cleanVendorBody(text) {
+  return text.replace(/^\/\/# sourceMappingURL=.*$/gmu, '').replace(/\r\n/gu, '\n').trimEnd()
+}
+
+/**
+ * Renders one `lib/client.<name>.js` chunk: a classic script that registers its
+ * factory with the DSH client module system and exposes the materialized UMD
+ * modules to a shell that has no `require.async` (plain script-tag fallback).
+ *
+ * The UMD bodies are evaluated once, when the chunk script arrives; that is the
+ * first terminal open, exactly when the bytes are needed. The factory returns the
+ * same object, so `require.async()` and the global read yield one shape:
+ * `{ __vendorXterm: <xterm module>, __vendorFit: <fit module> }`.
+ *
+ * Registration is wrapped in try/catch because an older shell's `load()` knows no
+ * `chunk` field: it treats the chunk as a duplicate registration of the owning
+ * package and throws. The global fallback is assigned *before* that call, so the
+ * script-tag path keeps working there.
+ */
+function renderVendorChunk(group, ownerId) {
+  const lines = [
+    `// ${group.fileName} -- generated by scripts/build-client.mjs; do not edit by hand.`,
+    `// Vendored UMD bodies for ${ownerId}@${manifest.version}, served on demand by the`,
+    `// DSH client module system and loaded by 05-vendor-xterm.js on the first`,
+    `// terminal open. Not part of lib/client.js: the first-screen bundle carries none`,
+    `// of these bytes.`,
+    'const exported = {}',
+    ''
+  ]
+  for (const entry of group.entries) {
+    lines.push(
+      `// vendored ${entry.pkg}@${entry.version} (${entry.subpath}) -- MIT, see THIRD_PARTY_NOTICES.md`,
+      `exported[${JSON.stringify(entry.binding)}] = (() => {`,
+      '  var module = { exports: {} }',
+      '  var exports = module.exports',
+      '  var self = globalThis',
+      ...cleanVendorBody(entry.body).split('\n').map((line) => (line === '' ? '' : `  ${line}`)),
+      '  return module.exports',
+      '})()',
+      ''
+    )
+  }
+  lines.push(
+    `globalThis[${JSON.stringify(TERMINAL_VENDOR_GLOBAL)}] = exported`,
+    'try {',
+    '  window.__ModuleLoader__.load({',
+    `    id: ${JSON.stringify(ownerId)},`,
+    `    chunk: ${JSON.stringify(group.fileName)},`,
+    '    factory: () => exported',
+    '  })',
+    '} catch (error) {',
+    '  // A shell without the package-local chunk contract: the fallback global above',
+    '  // and the plain-script loader in 05-vendor-xterm.js take over.',
+    '}',
+    ''
+  )
+  return lines.join('\n')
+}
+
 function vendorJs(partName, marker) {
   const [, indent, pkg, subpath, explicit] = marker
   const binding = explicit || derivedBinding(pkg, subpath)
   const { version, text } = readVendored(partName, pkg, subpath)
-  const body = text
-    .replace(/^\/\/# sourceMappingURL=.*$/gmu, '')
-    .replace(/\r\n/gu, '\n')
-    .trimEnd()
+  const body = cleanVendorBody(text)
   const notice = [
     `${indent}// vendored ${pkg}@${version} (${subpath}) -- MIT, see THIRD_PARTY_NOTICES.md`,
     `${indent}// lazy: the body below is compiled and evaluated on the first call to ${binding}(), not at client load`
@@ -1134,7 +1410,7 @@ function vendorJs(partName, marker) {
  * pins the CSS pass against it (`budget.cssBytes`) and against the measured
  * difference of two builds of the same tree.
  *
- * @returns {{ output: string, bytes: number, budget: object }}
+ * @returns {{ output: string, bytes: number, budget: object, chunks: object[], chunk: object | null }}
  */
 export function build({ output = outFile, log = true, stripComments = true, stripCssComments = true } = {}) {
   const parts = readdirSync(partsDir, { withFileTypes: true })
@@ -1146,6 +1422,7 @@ export function build({ output = outFile, log = true, stripComments = true, stri
 
   const vendored = []
   const bindings = new Map()
+  const vendorChunks = new Map()
   const chunks = []
   const budget = {
     bytes: 0,
@@ -1154,6 +1431,10 @@ export function build({ output = outFile, log = true, stripComments = true, stri
     commentBytes: 0,
     commentParts: 0,
     commentSkipped: [],
+    wholeLineBytes: 0,
+    wholeLineLines: 0,
+    wholeLineParts: 0,
+    wholeLineSkipped: [],
     cssBytes: 0,
     cssComments: 0,
     cssTemplates: 0,
@@ -1184,14 +1465,43 @@ export function build({ output = outFile, log = true, stripComments = true, stri
     let source = eol === -1 ? '' : text.slice(eol + 1)
     let vendoredPart = false
 
-    // 1. Inline every `// @vendor:` marker with the package's UMD body. Markers
-    //    are whole lines, so split/join keeps every other byte untouched.
+    // 1. Resolve every vendor marker. `// @vendor:` becomes an inline memoized
+    //    lazy factory, unless a `// @vendor-chunk:` marker earlier in the same
+    //    part claimed the following bodies for a separate chunk file. Markers are
+    //    whole lines, so split/join keeps every other byte untouched.
     let cssMarker = null
+    let chunkTarget = null
     source = source
       .split('\n')
       .map((line) => {
+        const chunk = VENDOR_CHUNK.exec(line)
+        if (chunk) {
+          const [, , fileName] = chunk
+          if (!CHUNK_FILE.test(fileName)) {
+            throw new Error(`lib/client/${name}: "// @vendor-chunk: ${fileName}" is not a client.<name>.js chunk file name`)
+          }
+          if (vendorChunks.has(fileName)) {
+            throw new Error(
+              `lib/client/${name}: chunk ${fileName} is already built from lib/client/${vendorChunks.get(fileName).part}`
+            )
+          }
+          chunkTarget = { fileName, part: name, entries: [] }
+          vendorChunks.set(fileName, chunkTarget)
+          return ''
+        }
         const marker = VENDOR_JS.exec(line)
         if (marker) {
+          if (chunkTarget) {
+            const [, , pkg, subpath, explicit] = marker
+            const binding = explicit || derivedBinding(pkg, subpath)
+            if (bindings.has(binding)) {
+              throw new Error(`lib/client/${name}: vendored binding ${binding} is declared twice`)
+            }
+            bindings.set(binding, pkg)
+            const { version, text } = readVendored(name, pkg, subpath)
+            chunkTarget.entries.push({ binding, pkg, version, subpath, body: text })
+            return ''
+          }
           const replaced = vendorJs(name, marker)
           if (bindings.has(replaced.binding)) {
             throw new Error(
@@ -1237,15 +1547,14 @@ export function build({ output = outFile, log = true, stripComments = true, stri
       )
     }
 
-    // 3. Bundle budget: strip comment-only lines from hand-written parts. Vendor
-    //    parts carry generated/third-party text and are left alone.
-    if (!vendoredPart) source = stripWholeLineComments(source, name)
-
-    // 3b. Bundle budget: strip CSS block comments and blank lines out of the
-    //     stylesheet templates. Vendor sheets are skipped above (their license
-    //     notices must survive), and the pass only edits a template it can prove
-    //     is a static CSS sheet; it verifies every edit in a vm and aborts the
-    //     build on a mismatch.
+    // 3. Bundle budget: strip CSS block comments and blank lines out of the
+    //    stylesheet templates. Vendor sheets are skipped above (their license
+    //    notices must survive), and the pass only edits a template it can prove
+    //    is a static CSS sheet; it verifies every edit in a vm and aborts the
+    //    build on a mismatch. This runs before the whole-line JS comment pass:
+    //    compactCssPart's literal-span scanner does not model a regex inside a
+    //    `${...}` substitution, and removing whole-line comments first can move
+    //    where it (mis)reads a template, so it must see the part as written.
     if (stripCssComments && !vendoredPart) {
       const compacted = compactCssPart(source, name)
       if (compacted.templates > 0) {
@@ -1258,7 +1567,28 @@ export function build({ output = outFile, log = true, stripComments = true, stri
       budget.cssSubstitutions += compacted.substitutions
     }
 
-    // 4. Bundle budget: drop the indentation of code lines. Styles parts are pure
+    // 4. Bundle budget: strip comment-only lines from hand-written parts. Vendor
+    //    parts carry generated/third-party text and are left alone. The scanner is
+    //    regex-aware and proves every drop; a part it cannot classify is kept
+    //    byte-for-byte and reported below, never silently edited.
+    if (!vendoredPart) {
+      const wholeLines = stripWholeLineCommentsDetailed(source, name)
+      if (wholeLines.skipped) {
+        budget.wholeLineSkipped.push({ name, skipped: wholeLines.skipped })
+      } else if (wholeLines.removedLines > 0) {
+        source = wholeLines.text
+        budget.wholeLineBytes += wholeLines.removedBytes
+        budget.wholeLineLines += wholeLines.removedLines
+        budget.wholeLineParts += 1
+        // Determinism check: the pass removes every whole-line comment, so a
+        // second run must find nothing left to drop.
+        if (stripWholeLineComments(source, name) !== source) {
+          throw new Error(`lib/client/${name}: whole-line comment strip is not idempotent`)
+        }
+      }
+    }
+
+    // 5. Bundle budget: drop the indentation of code lines. Styles parts are pure
     //    payload (CSS inside multi-line templates) and are skipped outright, and
     //    any other part whose scanner finds a line-spanning literal is skipped
     //    whole by stripCodeIndent. Both keep their bytes verbatim.
@@ -1273,8 +1603,8 @@ export function build({ output = outFile, log = true, stripComments = true, stri
         throw new Error(`lib/client/${name}: indentation strip is not idempotent`)
       }
 
-      // 5. Bundle budget: drop block comments, trailing comments, trailing
-      //    whitespace and blank lines. Same scanner gate as step 4; a part with a
+      // 6. Bundle budget: drop block comments, trailing comments, trailing
+      //    whitespace and blank lines. Same scanner gate as step 5; a part with a
       //    line-spanning literal is kept byte-for-byte.
       if (stripComments) {
         const cleaned = stripJsCommentsAndBlankLines(source, name)
@@ -1305,6 +1635,28 @@ export function build({ output = outFile, log = true, stripComments = true, stri
   }
   writeFileSync(output, body, 'utf8')
 
+  // Package-local chunks (`// @vendor-chunk:`) are written next to the bundle:
+  // the DSH chunk route resolves a chunk file as a sibling of the package's
+  // `exports["./client"]` path, and reuses the bundle revision as its cache key.
+  // Each chunk is parsed too, so a broken chunk fails here like a broken bundle.
+  const chunkArtifacts = []
+  for (const group of vendorChunks.values()) {
+    if (group.entries.length === 0) {
+      throw new Error(
+        `lib/client/${group.part}: "// @vendor-chunk: ${group.fileName}" has no following "// @vendor:" marker`
+      )
+    }
+    const code = renderVendorChunk(group, manifest.name)
+    const chunkOutput = path.join(path.dirname(output), group.fileName)
+    try {
+      new vm.Script(code, { filename: group.fileName })
+    } catch (error) {
+      throw new Error(`${group.fileName} does not parse after generation:\n  ${error.message}`)
+    }
+    writeFileSync(chunkOutput, code, 'utf8')
+    chunkArtifacts.push({ output: chunkOutput, bytes: Buffer.byteLength(code) })
+  }
+
   const lineCount = body === '' ? 0 : body.split('\n').length - (body.endsWith('\n') ? 1 : 0)
   const js = vendored.filter((entry) => !entry.css)
   const styles = vendored.filter((entry) => entry.css)
@@ -1318,6 +1670,14 @@ export function build({ output = outFile, log = true, stripComments = true, stri
       `built ${outputName} from ${parts.length} parts (${lineCount} lines, ${Math.round(Buffer.byteLength(body) / 1024)} KiB)`
     )
     if (details.length) console.log(`vendored: ${details.join(', ')}`)
+    for (const artifact of chunkArtifacts) {
+      const chunkName = path.relative(root, artifact.output).split(path.sep).join('/')
+      console.log(`built ${chunkName} (${Math.round(artifact.bytes / 1024)} KiB, loaded on demand, not in lib/client.js)`)
+    }
+    for (const group of vendorChunks.values()) {
+      const names = group.entries.map((entry) => `${entry.pkg}@${entry.version}`)
+      console.log(`chunk ${group.fileName}: ${names.join(', ')}`)
+    }
 
     const skipped = budget.parts.filter((entry) => entry.skipped)
     for (const entry of budget.parts) {
@@ -1328,6 +1688,9 @@ export function build({ output = outFile, log = true, stripComments = true, stri
     }
     for (const entry of budget.commentSkipped) {
       console.log(`bundle budget: kept lib/client/${entry.name} comments intact (${entry.skipped})`)
+    }
+    for (const entry of budget.wholeLineSkipped) {
+      console.log(`bundle budget: kept lib/client/${entry.name} whole-line comments intact (${entry.skipped})`)
     }
     console.log(
       `bundle budget: stripped ${budget.bytes} B of indentation across ${budget.lines} line(s) ` +
@@ -1344,8 +1707,21 @@ export function build({ output = outFile, log = true, stripComments = true, stri
     if (budget.cssSubstitutions > 0) {
       console.log(`bundle budget: kept ${budget.cssSubstitutions} CSS template(s) with \${...} substitutions intact`)
     }
+    console.log(
+      `bundle budget: stripped ${budget.wholeLineBytes} B of whole-line comments in ${budget.wholeLineParts} part(s); ` +
+        `${budget.wholeLineSkipped.length} part(s) kept intact`
+    )
   }
-  return { output, bytes: Buffer.byteLength(body), budget }
+  return {
+    output,
+    bytes: Buffer.byteLength(body),
+    budget,
+    // `chunks` carries every generated package-local chunk (C7/F-02); `chunk` is
+    // the terminal vendor one, so a test can assert both artifacts without
+    // depending on the directory listing order.
+    chunks: chunkArtifacts,
+    chunk: chunkArtifacts[0] ?? null
+  }
 }
 
 // `npm run build:client` executes this file; importing it (the fixture test) has

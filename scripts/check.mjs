@@ -22,6 +22,13 @@
 // their `client/` directories are header-checked the same way and the generated
 // `packages/*/client.js` is checked by their package test/build gates.
 //
+// `test/gate-*.test.mjs` is not shipped code, but those files *are* the gate
+// machinery: a syntax error there turns `npm run verify` red only once the slow
+// suite starts. They are parsed here as a small extra list (`gateTestFiles()`)
+// so the cheap syntax gate notices first, and the rest of `test/` stays out of
+// this walk (the suite itself is the parse check for it, and adding ~200 files
+// to the per-file `node --check` pool would noticeably slow the gate).
+//
 // Parts are not only unparsable alone, their first line is also stripped at
 // build time (`// part: <name> -- <concern>`, AGENTS.md §2). A missing or
 // misspelled header therefore leaves the bundle byte-identical and no other
@@ -46,6 +53,7 @@ export const SCAN_ROOTS = ['lib', 'bin', 'scripts', 'packages']
 const PART_HEADER = /^\/\/ part: \S+ -- .+/u
 const GENERATED_PACKAGE_BUNDLE = /^packages\/[^/]+\/client\.js$/u
 const VENDOR_DIR = 'vendor'
+const GATE_TEST_FILE = /^gate-[^/]+\.test\.mjs$/u
 // Node startup + AV scanning dominates a single-file `--check`; a small bounded
 // pool is the sweet spot (more only adds scheduler noise on a low-core CI runner).
 const MAX_CONCURRENCY = 8
@@ -78,6 +86,20 @@ export function partDirs(root = repoRoot) {
     }
   }
   return dirs
+}
+
+/**
+ * The gate tests (`test/gate-*.test.mjs`) that are part of the gate machinery.
+ * Parsed by this check so a broken gate test fails the cheap syntax gate; the
+ * rest of `test/` is covered by the suite's own module load.
+ */
+export function gateTestFiles(root = repoRoot) {
+  const entries = readDir(join(root, 'test'))
+  if (!entries) return []
+  return entries
+    .filter((entry) => entry.isFile() && GATE_TEST_FILE.test(entry.name))
+    .map((entry) => join(root, 'test', entry.name))
+    .sort((a, b) => relPath(root, a).localeCompare(relPath(root, b), 'en'))
 }
 
 function checkPartHeaders(dir, root) {
@@ -133,6 +155,11 @@ export function collectFiles(root = repoRoot, dirs = SCAN_ROOTS) {
     }
   }
   for (const dir of dirs) walk(join(root, dir))
+  // Gate tests are appended outside the scanned roots: they are not shipped, but
+  // they are gate machinery and must parse at this cheap stage too.
+  for (const gateTest of gateTestFiles(root)) {
+    if (!files.includes(gateTest)) files.push(gateTest)
+  }
   return files.sort((a, b) => relPath(root, a).localeCompare(relPath(root, b), 'en'))
 }
 

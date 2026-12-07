@@ -47,7 +47,7 @@
 
 ![新建连接](docs/demo-new-connection.png)
 
-SSH / WSL / Docker 三类统一入口，支持从 `~/.ssh/config` 导入。填地址时先体检再保存：主机能不能解析、端口开不开、账号能不能登录，一次说清楚；首次连接显示主机指纹，确认后记住。macOS 上不出现 WSL 入口。
+SSH / WSL / Docker 三类统一入口，支持从 `~/.ssh/config` 导入。填地址时先体检再保存：地址能不能解析、端口开不开、账号能不能登录，一次说清楚；首次连接显示主机密钥指纹，确认后记住。macOS 上不出现 WSL 入口。
 
 ### 创建工作区
 
@@ -75,7 +75,7 @@ SSH / WSL / Docker 三类统一入口，支持从 `~/.ssh/config` 导入。填�
 
 ![流式远程会话](docs/demo-streaming.png)
 
-回答在远端生成、本地逐字出现，和本地会话一样顺滑。agent 进程、工具调用和文件读写都发生在远程设备上。
+回答在远端生成、本机逐字出现，和本机会话一样顺滑。agent 进程、工具调用和文件读写都发生在远程设备上。
 
 ---
 
@@ -100,12 +100,12 @@ SSH / WSL / Docker 三类统一入口，支持从 `~/.ssh/config` 导入。填�
 | 添加设备 | 新建连接向导：先测试再保存、指纹确认、一键导入 SSH config |
 | 创建工作区 | 主界面一个表单：工作区名、设备、文件夹；本机弹系统对话框，远程用内嵌浏览器 |
 | 原生集成 | 远程工作区投影到原生侧栏，标题「设备 · 目录」，原生悬浮 / 复制 / 菜单 / 重命名 |
-| 会话 | 远端流式返回，支持思考、工具调用、取消；关闭本地不中断 |
+| 会话 | 远端流式返回，支持思考、工具调用、取消；关闭本机不中断 |
 | 终端 | 工作区内的真 PTY，vim 可用；断线重连保留屏幕，刷新页面恢复 |
 | 文件 | 浏览、预览（256 KiB）、上传下载、文本编辑（10 MB 以内）；SSH 设备可用本机编辑器打开 |
 | 端口转发 | `-L` / `-R`，仅回环地址，自动启动，断线后重新确认远端监听 |
 | 状态 | 运行时长、负载、内存、磁盘、往返延迟；服务状态在诊断页（含 PID 与 HTTP 码） |
-| 诊断 | 一台设备一页：环境检查、运行时、服务状态、主机指纹、最近 40 行日志，可复制成报告 |
+| 诊断 | 一台设备一页：环境检查、运行时、服务状态、主机密钥指纹、最近 40 行日志，可复制成报告 |
 | 部署 | 自动安装 Node 与 dsh、同步模型凭证、注册 systemd（或 setsid）服务 |
 | 平台 | macOS 上不提供 WSL |
 
@@ -160,7 +160,7 @@ dsh-ssh-install --profile desktop
 
 - 远端需要 Linux，能用密码、私钥或 ssh-agent 登录；不支持 Windows 作为 SSH 远端，请用它的 WSL 发行版或容器。
 - 远端的 Node 要满足本机 dsh 的 `engines` 要求（当前 dsh 构建是 24.9 起；读不到本机版本信息时也按 24.9 判断）。低于要求时可以允许插件装一份便携 Node；远端还需要能访问 npm 镜像，或改用「本机下载后上传」。
-- 主机指纹首次确认后记住，之后变化会拒绝连接。
+- 主机密钥指纹首次确认后记住，之后变化会拒绝连接。
 
 ### WSL 设备（仅 Windows）
 
@@ -178,17 +178,19 @@ dsh-ssh-install --profile desktop
 
 ## 诊断、日志与排查
 
-**诊断页**：设置 → 远程设备 → 点开一台设备 → `...` → 运行诊断。报告是只读的，跑一遍和向导相同的环境检查，列出运行时版本、服务状态（含 PID、HTTP 码）、主机指纹和最近 40 行服务日志；出问题时直接给下一步动作，可一键复制。日志来自远端服务，贴到公开 issue 前先检查里面有没有令牌或内网地址。
+**诊断页**：设置 → 远程设备 → 点开一台设备 → `...` → 运行诊断。报告是只读的，跑一遍和向导相同的环境检查，列出运行时版本、服务状态（含 PID、HTTP 码）、主机密钥指纹和最近 40 行服务日志；出问题时直接给下一步动作，可一键复制。日志来自远端服务，贴到公开 issue 前先检查里面有没有令牌或内网地址。
 
-**错误码**：每个失败响应都带 `code`、`error`、`hint`、`retryable`，连接类还带 `stage` 与 `action`。完整对照表见 [docs/errors.md](docs/errors.md)（由 `lib/errors.js` 生成，`npm run docs:errors` 更新）。常见几种：
+**错误码**：失败响应通常带 `code`、`error`、`hint`、`retryable`，连接类还带 `stage` 与 `action`；少数按规格 E.2 返回纯文本的 404（文件不存在、编辑会话失效）保持不带 `code`。完整对照表见 [docs/errors.md](docs/errors.md)（由 `lib/errors.js` 生成，`npm run docs:errors` 更新）。常见几种：
 
 | 错误码 | 含义 | 下一步 |
 |---|---|---|
 | `remote-authentication-failed` | 用户名、密码或私钥不对 | 重新输入；确认 sshd 允许这种登录方式 |
-| `remote-host-key-changed` | 主机密钥和上次记录不一致 | 确认机器确实重装过，再更新指纹 |
-| `runtime-unsupported-platform` | 远端不是 Linux | 改用 Linux 主机、WSL 或 Docker |
-| `runtime-registry-unreachable` | 远端访问不了 npm 镜像 | 换镜像，或改「本机下载后上传」 |
+| `remote-host-key-changed` | 主机密钥指纹和上次记录不一致 | 确认机器确实重装过，再更新指纹 |
+| `remote-host-not-found` | 主机名解析失败 | 检查拼写，或直接填 IP 地址 |
+| `preflight-failed` | 远端预检没通过（系统、磁盘、主目录或 npm 镜像） | 按诊断里的检查项逐条处理；镜像问题可改用「本机下载后上传」 |
 | `terminal-offline` | 终端没能打开远端通道 | 确认设备在线后重新连接 |
+
+旧版本里的 `runtime-*` 部署失败码已由 `preflight-failed` 的结构化检查项取代，完整清单仍以 [docs/errors.md](docs/errors.md) 为准。
 
 **日志**：
 
@@ -215,6 +217,9 @@ dsh-ssh-install --profile desktop
 **远端 dsh 会暴露到局域网吗？**
 不会。远端只监听 `127.0.0.1`，跨机访问走 SSH；插件的端口转发也只绑回环地址，不监听对外网卡。
 
+**用自定义域名或反向代理访问 DSH 面板时，「SSH 远程」读不出数据 / 返回 403？**
+插件会在本机校验每个请求的 Host 归属：`localhost`、`127.0.0.1`、`[::1]` 和任意 IP 字面量（如 `192.168.1.5`）直接放行，其它域名默认 403——这是为了挡住 DNS 重绑定攻击，读接口也一样。用域名或反代访问时，显式声明受信任的 host：插件选项 `trustedHosts`、环境变量 `DSH_SSH_TRUSTED_HOSTS`（逗号分隔的裸 `host` 或 `host:port`），或启动 DSH 时加 `dsh web --trusted-host <域名>`，三处会合并。桌面 App 与 `127.0.0.1`/`localhost` 访问不受影响。
+
 **删除工作区会删掉远端代码吗？**
 不会。删除只清本机的投影和远端服务，工作区目录原样保留。
 
@@ -237,7 +242,8 @@ dsh-ssh-install --profile desktop
 - 设备与设置保存在本机 `$DSH_HOME/ssh-remote/state.json`（POSIX 上 0600；Windows 依赖用户配置目录的 ACL），不写入远程；
 - SSH 密码与私钥口令优先存进系统凭据库，`state.json` 只留 `auth.secretBackend` 标记；系统凭据库不可用时退回 0600 的 `state.json`，健康自检会告警；
 - 远程 dsh 只监听 `127.0.0.1`，不对外暴露；
-- 首次连接记录主机指纹，之后指纹变化会拒绝连接；
+- 本机面板 API 对每个请求校验 Host 归属（默认只信任回环地址与 IP 字面量，其它域名 403，防 DNS 重绑定）；用域名/反代访问时需显式声明 `trustedHosts`（见常见问题）；
+- 首次连接记录主机密钥指纹，之后指纹变化会拒绝连接；
 - 默认把本机模型凭证以 0600 同步到远程工作区，可在设置里关闭；
 - 插件自身不收集使用数据、不上报遥测，也不主动访问你配置的设备以外的网络。
 
@@ -249,7 +255,7 @@ dsh-ssh-install --profile desktop
 - 不支持 Windows 作为 SSH 远端；WSL 仅在 Windows 本机可见；
 - 登录方式有密码、私钥（含口令）和 ssh-agent 三种。ssh-agent 用的是**本机 DSH 进程环境里的** `SSH_AUTH_SOCK`（Windows 上是 `\\.\pipe\openssh-ssh-agent` 这类命名管道）：插件只借用 agent 里已加载的私钥签名，不读取、不保存私钥或口令。`SSH_AUTH_SOCK` 没设置时不会退化成密码重试，而是直接报 `ssh-agent-unavailable` 并提示先启动 agent 再 `ssh-add`。**不支持 agent 转发（`-A`）**，agent 只用于本机到远端这一跳的认证；
 - 每个会话首轮要付一次远端 runner 的冷启动（4–5 秒）；空闲时会预热下一轮，追问基本即时。热 runner 占远端约 200 MB 内存，默认只保留最近 2 个工作区，其余走冷启动；
-- 本地不镜像远程文件，agent 与工具都在目标环境执行；
+- 本机不镜像远程文件，agent 与工具都在目标环境执行；
 - 文本编辑上限 10 MB，预览上限 256 KiB，超过只能下载；本机编辑器只对 SSH 设备开放；
 - 终端需要远端是 POSIX shell 环境，`-R` 转发需要 sshd 允许 `AllowTcpForwarding`；
 - 端口转发只绑定回环地址，不监听 `0.0.0.0`；
@@ -262,13 +268,15 @@ dsh-ssh-install --profile desktop
 ```bash
 git clone https://github.com/longguanhong0755/dsh-ssh
 cd dsh-ssh
-npm run check     # 全仓语法门禁（含拆分包），比 verify 快
+npm run check     # 全仓语法门禁（含拆分包与 test/gate-*.test.mjs），比 verify 快
 npm test          # 单元与回归测试，只用 node:test，没有测试框架依赖
-npm run verify    # CI 跑的全套 10 道门禁：语法、错误表、样式、客户端与拆分包产物新鲜度/体积、fire-and-forget、定时器清理、测试、打包清单
+npm run verify    # CI 跑的全套 10 道门禁：语法、错误表、样式、客户端两产物与拆分包产物新鲜度/体积、fire-and-forget、定时器清理、测试（含测试数/断言的防假绿下限）、打包清单
 npm run e2e:fake  # 假 SSH/loopback 端到端（15 场景，不需要真机）
 ```
 
 界面代码拆在 `lib/client/` 下的若干 part 文件里，按文件名顺序拼成 `lib/client.js`（classic script，不用打包器）。改了任一部分先 `npm run build:client` 再提交，`npm run verify` 会在产物过期时失败并还原文件。每个 part 的第一行固定为 `// part: <name> -- <这段负责什么>`。
+
+终端的 xterm vendor 不放在首屏包里：构建期把 `05-vendor-xterm.js` 标记的 vendor 正文写进独立分块 `lib/client.xterm.js`（约 292 KB，另有主包 843 KB），第一次打开终端 tab 才按需下载。总字节基本不变，省的是「每次启动都下载/解析这 29 万字节」——从不用终端的用户这一块完全不下载；加载失败时终端视图会给「加载失败 + 重试」，插件其它功能不受影响。聚合包 `packages/client` 构建仍内联 xterm（兼容形态：继续可用、不发分块请求）。
 
 仓库同时带 `packages/` 下的拆分插件包（core、terminal、files）：它们的 Host/Client 源码在各自目录，产物 `client.js` 由包内构建脚本生成并有体积上限，改包内源码后按该包 README 的命令重建；`npm run verify` 会把每个包产物重建到临时目录逐字节比对。
 

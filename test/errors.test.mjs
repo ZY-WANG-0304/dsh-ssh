@@ -394,18 +394,19 @@ test('三个文件码：能按消息归类、保留显式码、挂上各自提�
   }
 })
 
-test('安装方式的提示叫「本地下载后上传」，与设置里的选项同名', () => {
-  // i18n-08: the hints named the flow「本机下载后上传」while the settings label
-  // (10-i18n-zh.js, frozen) says「本地下载后上传」; a user searching the option
-  // must find the same words in the error hint.
+test('安装方式的提示叫「本机下载后上传」，与设置里的选项同名', () => {
+  // 0.6.0 term decision: the UI body calls this machine「本机」, so the settings
+  // label (10-i18n-zh.js) and the two error hints must share that wording —
+  // 「本地」is kept only for internal/path description. A user searching the
+  // option must find the same words in the error hint.
   const zh = readFileSync(join(HERE, '..', 'lib', 'client', '10-i18n-zh.js'), 'utf8')
   const label = /'z\.assetInstallMode\.local-download-upload': '([^']+)'/u.exec(zh)
   assert.ok(label, 'the settings label exists')
-  assert.equal(label[1], '本地下载后上传', 'the frozen label is the reference wording')
+  assert.equal(label[1], '本机下载后上传', 'the settings label is the reference wording')
   for (const code of ['preflight-failed', 'runtime-registry-unreachable']) {
     const entry = ERROR_CATALOG[code]
     assert.match(entry.hint, new RegExp(label[1], 'u'), `${code} zh hint uses the same wording`)
-    assert.doesNotMatch(entry.hint, /本机下载后上传/u, `${code} zh hint must not use the old wording`)
+    assert.doesNotMatch(entry.hint, /本地下载后上传/u, `${code} zh hint must not use the old wording`)
     assert.match(entry.hintEn, /download[^.]*local|local[^.]*download/iu, `${code} en hint names the local-download flow`)
   }
 })

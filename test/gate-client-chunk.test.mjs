@@ -1,0 +1,243 @@
+// `node --test test/gate-client-chunk.test.mjs`
+//
+// 0.6.0 Wave 4 C7/F-02 gate: the terminal vendor ships as an on-demand chunk.
+//
+// Before this wave `scripts/verify.mjs` compared only `lib/client.js` against a
+// fresh build. `lib/client.xterm.js` is a second committed build artifact (the
+// ~292 KB xterm chunk the first-screen bundle no longer carries), so it needs
+// the same two properties the bundle already had -- plus pinned budgets:
+//   1. freshness: the chunk must equal a fresh `scripts/build-client.mjs` build
+//      byte for byte. A hand-edited, forgotten or stale chunk is a red gate whose
+//      message carries the rebuild command; `checkClientArtifactFreshness()` is
+//      the exact predicate verify.mjs runs, so the red paths below exercise the
+//      shipped check instead of a copy of it;
+//   2. size: the root bundle cap is 1,000,000 B and the chunk cap is 320,000 B.
+//      Both are pinned literals: the bundle cap was tightened from 1,258,291 B
+//      in the root-approved W4 budget change (the vendor bytes left it), and the
+//      chunk got its own cap. Raising either is a budget change in review, never
+//      a one-line "make verify green" edit;
+//   3. wiring: verify.mjs must run both checks before the split-package gates
+//      and the slow suite, so a stale or oversized chunk fails fast.
+//
+// The real chunk is rebuilt into a temp dir; the tracked artifacts are never
+// written by this file.
+import assert from 'node:assert/strict'
+import { after, test } from 'node:test'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { build } from '../scripts/build-client.mjs'
+import {
+  BUNDLE_LIMIT,
+  CHUNK_LIMIT,
+  checkClientArtifactFreshness,
+  checkClientArtifactSizes
+} from '../scripts/verify.mjs'
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const BUNDLE = join(ROOT, 'lib', 'client.js')
+const CHUNK = join(ROOT, 'lib', 'client.xterm.js')
+const VERIFY_SOURCE = readFileSync(join(ROOT, 'scripts', 'verify.mjs'), 'utf8')
+const sha = (buffer) => createHash('sha256').update(buffer).digest('hex')
+const tempRoots = []
+after(() => {
+  for (const dir of tempRoots) rmSync(dir, { recursive: true, force: true })
+})
+function tempDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempRoots.push(dir)
+  return dir
+}
+
+// ── 0. reviewed budget literals ────────────────────────────────────────────
+
+// The root-approved W4 budget: the first-screen bundle cap tightened from
+// 1,258,291 B because the ~290 KB terminal vendor moved out of it, and a first
+// cap for the on-demand chunk. Measured at the change: bundle 843,375 B
+// (156,625 B / 15.7% headroom), chunk 292,054 B (27,946 B / 8.7% headroom).
+const PINNED_CAPS = Object.freeze({
+  bundle: 1_000_000, // ~976.6 KiB
+  chunk: 320_000 // 312.5 KiB
+})
+
+/** One problem per cap that drifted from PINNED_CAPS. */
+function capPinProblems(caps, pinned = PINNED_CAPS) {
+  const problems = []
+  for (const [field, expected] of Object.entries(pinned)) {
+    const actual = typeof caps?.[field] === 'number' ? caps[field] : String(caps?.[field])
+    if (actual !== expected) problems.push(`${field} cap is ${actual}, pinned ${expected}; a cap change is a budget change`)
+  }
+  return problems
+}
+
+/** Reads the `const <name> = <n>` literal out of scripts/verify.mjs. */
+function readVerifyCap(name) {
+  const match = new RegExp(`const ${name} = ([\\d_]+)`, 'u').exec(VERIFY_SOURCE)
+  assert.ok(match, `scripts/verify.mjs must keep a single ${name} constant`)
+  return Number(match[1].replace(/_/gu, ''))
+}
+
+// ── 1. caps: pinned literals and the drift guard ───────────────────────────
+
+test('the client artifact caps are pinned reviewed literals', () => {
+  assert.deepEqual(capPinProblems({ bundle: BUNDLE_LIMIT, chunk: CHUNK_LIMIT }), [])
+  // Read the literals out of the script too: the exported constants are what the
+  // gate runs with, the source literals are what a reviewer sees in the diff.
+  assert.equal(readVerifyCap('BUNDLE_LIMIT'), PINNED_CAPS.bundle)
+  assert.equal(readVerifyCap('CHUNK_LIMIT'), PINNED_CAPS.chunk)
+  // Two artifacts, two budgets: the chunk can never be a place to hide bundle
+  // bytes past the bundle cap.
+  assert.ok(PINNED_CAPS.chunk < PINNED_CAPS.bundle)
+})
+
+test('raising either pinned cap by one byte turns the pin red (parameterised reverse fixture)', () => {
+  for (const field of Object.keys(PINNED_CAPS)) {
+    const raised = { ...PINNED_CAPS, [field]: PINNED_CAPS[field] + 1 }
+    assert.deepEqual(
+      capPinProblems(raised),
+      [`${field} cap is ${PINNED_CAPS[field] + 1}, pinned ${PINNED_CAPS[field]}; a cap change is a budget change`],
+      `raising the ${field} cap by one byte must be detected`
+    )
+  }
+})
+
+// ── 2. the real artifacts: fresh, byte-identical and under cap ─────────────
+
+test('the committed chunk exists and equals a fresh build of the client parts', () => {
+  assert.ok(existsSync(CHUNK), 'lib/client.xterm.js is missing: run `npm run build:client` and commit the chunk')
+  const dir = tempDir('dsh-gate-client-chunk-')
+  const fresh = build({ output: join(dir, 'client.js'), log: false })
+  assert.ok(fresh.chunk, 'the client build must emit the on-demand terminal chunk')
+  assert.equal(fresh.chunk.output, join(dir, 'client.xterm.js'), 'the chunk is written next to the bundle')
+  assert.equal(fresh.chunk.bytes, readFileSync(fresh.chunk.output).length, 'the build byte count drifted from the file')
+
+  const committedChunk = readFileSync(CHUNK)
+  const rebuiltChunk = readFileSync(fresh.chunk.output)
+  assert.ok(committedChunk.length > 250_000, `committed chunk is suspiciously small: ${committedChunk.length} B`)
+  assert.equal(sha(rebuiltChunk), sha(committedChunk), 'lib/client.xterm.js is stale: run `npm run build:client`')
+
+  // The exact predicate verify.mjs runs: both committed artifacts vs the rebuild.
+  const freshness = checkClientArtifactFreshness({
+    committed: { bundle: readFileSync(BUNDLE), chunk: committedChunk },
+    rebuilt: { bundle: readFileSync(fresh.output), chunk: rebuiltChunk }
+  })
+  assert.deepEqual(freshness.problems, [], 'verify.mjs would report the committed client artifacts as stale')
+})
+
+test('the real client artifacts are committed and under their caps', () => {
+  assert.ok(existsSync(BUNDLE), 'lib/client.js is missing: the first-screen bundle is a committed artifact')
+  const sizes = checkClientArtifactSizes({
+    bundleBytes: readFileSync(BUNDLE).length,
+    chunkBytes: readFileSync(CHUNK).length
+  })
+  assert.deepEqual(sizes.problems, [])
+  assert.deepEqual(sizes.results.map((entry) => entry.artifact), ['lib/client.js', 'lib/client.xterm.js'])
+  for (const entry of sizes.results) {
+    assert.ok(entry.bytes > 10_000, `${entry.artifact}: suspiciously small (${entry.bytes} B)`)
+    assert.ok(entry.bytes <= entry.limit, `${entry.artifact}: ${entry.bytes} B over ${entry.limit} B`)
+    assert.ok(entry.headroom > 0, `${entry.artifact}: cap ${entry.limit} leaves no headroom`)
+  }
+  // The chunk is the artifact this gate exists for: it must actually carry the
+  // vendor bytes (an empty/truncated chunk would pass a 320,000 B ceiling).
+  const chunk = sizes.results.find((entry) => entry.artifact === 'lib/client.xterm.js')
+  assert.ok(chunk.bytes > 250_000, `chunk is ${chunk.bytes} B -- did the vendor bodies stop being emitted?`)
+})
+
+// ── 3. red paths: stale chunk, oversized artifact ──────────────────────────
+
+test('a stale chunk is a red gate naming the rebuild command (and so is a stale bundle)', () => {
+  const green = checkClientArtifactFreshness({
+    committed: { bundle: 'bundle-bytes', chunk: 'chunk-bytes' },
+    rebuilt: { bundle: 'bundle-bytes', chunk: 'chunk-bytes' }
+  })
+  assert.equal(green.ok, true)
+  assert.deepEqual(green.problems, [])
+
+  const staleChunk = checkClientArtifactFreshness({
+    committed: { bundle: 'bundle-bytes', chunk: 'old chunk bytes' },
+    rebuilt: { bundle: 'bundle-bytes', chunk: 'new chunk bytes' }
+  })
+  assert.equal(staleChunk.ok, false)
+  assert.deepEqual(staleChunk.problems, [
+    'lib/client.xterm.js was stale (the build changed it). Run `npm run build:client` and commit the chunk.'
+  ])
+
+  const staleBundle = checkClientArtifactFreshness({
+    committed: { bundle: 'old bundle bytes', chunk: 'chunk-bytes' },
+    rebuilt: { bundle: 'new bundle bytes', chunk: 'chunk-bytes' }
+  })
+  assert.equal(staleBundle.ok, false)
+  assert.deepEqual(staleBundle.problems, [
+    'lib/client.js was stale (the build changed it). Run `npm run build:client` and commit the bundle.'
+  ])
+})
+
+test('a missing committed chunk and a build that stopped emitting it are distinct failures', () => {
+  const missing = checkClientArtifactFreshness({
+    committed: { bundle: 'bundle-bytes', chunk: null },
+    rebuilt: { bundle: 'bundle-bytes', chunk: null }
+  })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.problems.length, 1)
+  assert.match(missing.problems[0], /lib\/client\.xterm\.js is missing/u)
+  assert.match(missing.problems[0], /npm run build:client/u)
+
+  // The committed chunk exists but the build no longer writes one: the marker in
+  // 05-vendor-xterm.js was probably removed while the artifact was left behind.
+  const notEmitted = checkClientArtifactFreshness({
+    committed: { bundle: 'bundle-bytes', chunk: 'chunk-bytes' },
+    rebuilt: { bundle: 'bundle-bytes', chunk: null }
+  })
+  assert.equal(notEmitted.ok, false)
+  assert.equal(notEmitted.problems.length, 1)
+  assert.match(notEmitted.problems[0], /build did not regenerate lib\/client\.xterm\.js/u)
+  assert.match(notEmitted.problems[0], /@vendor-chunk:/u)
+})
+
+test('one byte over either cap fails; exactly at the cap passes', () => {
+  const atCap = checkClientArtifactSizes({
+    bundleBytes: PINNED_CAPS.bundle,
+    chunkBytes: PINNED_CAPS.chunk
+  })
+  assert.equal(atCap.ok, true)
+  assert.deepEqual(atCap.problems, [])
+
+  const over = checkClientArtifactSizes({
+    bundleBytes: PINNED_CAPS.bundle + 1,
+    chunkBytes: PINNED_CAPS.chunk + 1
+  })
+  assert.equal(over.ok, false)
+  assert.deepEqual(over.problems, [
+    `lib/client.js is ${PINNED_CAPS.bundle + 1} B, over the ${PINNED_CAPS.bundle} B cap by 1 B`,
+    `lib/client.xterm.js is ${PINNED_CAPS.chunk + 1} B, over the ${PINNED_CAPS.chunk} B cap by 1 B`
+  ])
+  // The chunk cap alone going red does not need the bundle to fail too.
+  const chunkOnly = checkClientArtifactSizes({ bundleBytes: 1, chunkBytes: PINNED_CAPS.chunk + 1 })
+  assert.deepEqual(chunkOnly.problems, [
+    `lib/client.xterm.js is ${PINNED_CAPS.chunk + 1} B, over the ${PINNED_CAPS.chunk} B cap by 1 B`
+  ])
+})
+
+// ── 4. wiring: verify.mjs runs both checks before the package gates ─────────
+
+test('verify.mjs enforces chunk freshness and both caps before the package gates and the suite', () => {
+  const at = (needle) => {
+    const index = VERIFY_SOURCE.indexOf(needle)
+    assert.ok(index > 0, `scripts/verify.mjs is missing ${needle}`)
+    return index
+  }
+  // Match the call sites, not the exported function declarations.
+  const freshnessAt = at('const freshness = checkClientArtifactFreshness({')
+  const sizesAt = at('const sizes = checkClientArtifactSizes({')
+  const packagesAt = at('const packageFreshness = checkPackageFreshness({ root })')
+  const suiteAt = at('await runTestSuite()')
+  assert.ok(freshnessAt < sizesAt, 'freshness must be checked before the size caps')
+  assert.ok(sizesAt < packagesAt, 'the client artifacts must fail before the split-package builds run')
+  assert.ok(packagesAt < suiteAt, 'the cheap artifact gates must fail before the ~1.5-minute suite')
+  assert.match(VERIFY_SOURCE, /lib\/client\.xterm\.js/u, 'verify.mjs must name the chunk path')
+  // The caps are a reviewed budget, not a knob for making the gate green.
+  assert.match(VERIFY_SOURCE, /Root-approved/u, 'the cap comment must record the root-approved budget change')
+  assert.match(VERIFY_SOURCE, /never a "make verify green" edit/u, 'the cap comment must say caps cannot be raised to pass')
+})

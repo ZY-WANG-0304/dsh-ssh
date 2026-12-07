@@ -1031,6 +1031,7 @@ return String((error && error.message) || error || t('common.unknownError'))
 [data-dsh-ssh-row] :where(button,a,[tabindex]):focus-visible,
 .sshR-terminal :where(button,a,[tabindex]):focus-visible,
 .sshR-quick-overlay :where(button,a,input,[tabindex]):focus-visible,
+.sshR-dialog-overlay :where(button,a,input,select,textarea,[tabindex]):focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 /* The dialog card itself only takes programmatic focus; give it a visible ring. */
 .rem-dialog:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 

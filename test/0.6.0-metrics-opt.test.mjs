@@ -343,7 +343,6 @@ function dictionaries(source) {
 const DEVICE_OPS = readPart('45-device-ops.js')
 const DEVICE_DETAIL = readPart('53-device-detail.js')
 const HOSTS_PANE = readPart('52-hosts-pane.js')
-const { makeT } = dictionaries(DEVICE_OPS)
 
 // ── client: the auto poll shares, the manual refresh forces ───────────────
 
@@ -384,15 +383,36 @@ test('45: the metrics URL puts minAgeMs only when asked to', () => {
   assert.equal(url('a b', { minAgeMs: 8000 }), '/ssh-remote/hosts/metrics?id=a%20b&minAgeMs=8000')
 })
 
-// ── client: localized uptime ──────────────────────────────────────────────
+// ── client: localized uptime (one implementation, in 35) ──────────────────
 
-test('45: the uptime card localizes its unit words (zh/en)', () => {
-  const zhUptime = evaluateHelper(DEVICE_OPS, 'deviceHealthUptime', {
-    t: makeT('zh'),
+// Wave 4B F-04 removed 45's duplicate `deviceHealthUptime` and its duplicate
+// `health.duration*` keys: the single implementation is 35's `fmtUptime` (the
+// same function the 62 ETA uses). These two tests pin the wiring in 45 and run
+// the zh/en behaviour matrix directly against 35, so the localisation contract
+// is locked here even though the function lives in the design-system part.
+const UI_PRIMITIVES = readPart('35-ui-primitives.js')
+const { makeT: makeUiT } = dictionaries(UI_PRIMITIVES)
+
+test('45: the uptime card calls 35 fmtUptime and carries no duplicate formatter/keys', () => {
+  // Wiring: the health card renders the shared localizer, not a local copy.
+  assert.match(DEVICE_OPS, /fmtUptime\(Number\(sample\.uptimeSec\)\)/u)
+  assert.doesNotMatch(DEVICE_OPS, /deviceHealthUptime/u, 'the duplicate formatter must stay gone')
+  assert.doesNotMatch(DEVICE_OPS, /'health\.duration/u, 'the duplicate health.duration* keys must stay gone')
+
+  // 45's own dictionary must not shadow the shared unit keys.
+  const ops = dictionaries(DEVICE_OPS)
+  for (const key of ['health.durationDay', 'health.durationHour', 'health.durationMinute', 'health.durationSecond']) {
+    assert.equal(ops.zh[key], undefined, `45 must not re-add zh ${key}`)
+    assert.equal(ops.en[key], undefined, `45 must not re-add en ${key}`)
+  }
+
+  // Behaviour lock (zh/en) against the single implementation in 35.
+  const zhUptime = evaluateHelper(UI_PRIMITIVES, 'fmtUptime', {
+    t: makeUiT('zh'),
     isEnglishUi: () => false
   })
-  const enUptime = evaluateHelper(DEVICE_OPS, 'deviceHealthUptime', {
-    t: makeT('en'),
+  const enUptime = evaluateHelper(UI_PRIMITIVES, 'fmtUptime', {
+    t: makeUiT('en'),
     isEnglishUi: () => true
   })
 
@@ -410,20 +430,16 @@ test('45: the uptime card localizes its unit words (zh/en)', () => {
   assert.equal(enUptime(45), '45s')
   assert.equal(enUptime(0), '0s')
   assert.equal(enUptime(Number.NaN), '—')
-
-  // The health card renders the localizer, not the hard-coded English formatter.
-  assert.match(DEVICE_OPS, /deviceHealthUptime\(Number\(sample\.uptimeSec\)\)/u)
-  assert.doesNotMatch(DEVICE_OPS, /fmtUptime\(Number\(sample\.uptimeSec\)\)/u)
 })
 
-test('45: the duration keys are paired in zh/en', () => {
-  const { zh, en } = dictionaries(DEVICE_OPS)
-  for (const key of ['health.durationDay', 'health.durationHour', 'health.durationMinute', 'health.durationSecond']) {
+test('35: the shared uptime unit keys are paired in zh/en', () => {
+  const { zh, en } = dictionaries(UI_PRIMITIVES)
+  for (const key of ['common.uptimeDays', 'common.uptimeHours', 'common.uptimeMinutes', 'common.uptimeSeconds']) {
     assert.ok(zh[key], `missing zh key ${key}`)
     assert.ok(en[key], `missing en key ${key}`)
   }
-  assert.equal(zh['health.durationDay'], '{count}天')
-  assert.equal(en['health.durationDay'], '{count}d')
+  assert.equal(zh['common.uptimeDays'], '{count}天')
+  assert.equal(en['common.uptimeDays'], '{count}d')
 })
 
 // ── client: i18n-08 English quotes ────────────────────────────────────────

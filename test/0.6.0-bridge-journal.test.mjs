@@ -148,6 +148,10 @@ test('ST-07: the journal is capped and TTL-expired cursors go; live sessions are
   const disk = await readJournal(root)
   const keys = Object.keys(disk.sessions)
   assert.equal(keys.length, 200, 'the file stays bounded at 200 cursors')
+  // NOTE (w4a-tests FG-3): with 260+ entries the 8-day-old cursor below would
+  // also be dropped by the 200-entry cap, so these lines do NOT prove the TTL
+  // works. The independent <200-entry case right after this test is the one
+  // that locks time-based expiry (it fails if JOURNAL_TTL_MS drifts).
   assert.equal(disk.sessions['s-expired'], undefined, 'a cursor older than the TTL is gone')
   assert.ok(disk.sessions['s-live'], 'a live session is never evicted')
   assert.ok(disk.sessions['s-0'], 'the newest cursors survive')
@@ -158,6 +162,44 @@ test('ST-07: the journal is capped and TTL-expired cursors go; live sessions are
   assert.equal(raw.includes('\n\n'), false, 'the journal is compact JSON now, not pretty-printed')
   // The fake state above is only enough for pruning; dispose() needs a real
   // session shape, and this test is about the file contents.
+  bridge.sessions.clear()
+})
+
+test('ST-07: the 7-day TTL removes an aged cursor when the journal is far below the 200-entry cap', async (t) => {
+  const root = await makeTmp(t)
+  const now = Date.now()
+  // All three projects still exist, so the orphan pass has nothing to do: a
+  // removal here can only come from the time-based TTL.
+  const workspaces = [
+    { id: 'ws-fresh', hostId: 'h1' },
+    { id: 'ws-expired', hostId: 'h1' },
+    { id: 'ws-live', hostId: 'h1' }
+  ]
+  // One fresh cursor is enough to prove the journal still writes. The journal
+  // stays well below JOURNAL_MAX_ENTRIES (200) on purpose: in the cap test above
+  // the aged cursor would also be evicted as "oldest of >200", which is exactly
+  // why a broken TTL could hide behind the cap (w4a-tests FG-3).
+  await seedJournal(root, { 's-fresh': journalEntry('ws-fresh', new Date(now - 5 * 60 * 1000).toISOString()) })
+  const bridge = makeBridge(t, { root, workspaces, hosts: [{ id: 'h1' }] })
+
+  // Added after load so the aged cursor reaches the persist-time prune with a
+  // timestamp older than the 7-day TTL (the load-time prune shares the same
+  // JOURNAL_TTL_MS). The live session's persisted cursor is even older and must
+  // still survive, which keeps the cap's live-session protection out of scope.
+  bridge.journal['s-expired'] = journalEntry('ws-expired', new Date(now - 8 * DAY_MS).toISOString())
+  bridge.sessions.set('s-live', { localSessionId: 's-live', workspace: workspaces[2] })
+  bridge.journal['s-live'] = journalEntry('ws-live', new Date(now - 9 * DAY_MS).toISOString())
+  bridge.persistSync()
+
+  const disk = await readJournal(root)
+  const keys = Object.keys(disk.sessions)
+  assert.ok(keys.length < 200, 'the journal is below the cap, so only the TTL can drop the aged cursor')
+  assert.equal(keys.length, 2, 'exactly the expired cursor goes; the fresh and live ones stay')
+  assert.equal(disk.sessions['s-expired'], undefined, 'a cursor older than the 7-day TTL is removed by time, not by the cap')
+  assert.ok(disk.sessions['s-fresh'], 'a 5-minute-old cursor survives the TTL')
+  assert.ok(disk.sessions['s-live'], 'a live session survives even with a 9-day-old persisted timestamp')
+
+  // See the cap test: this fake state is only enough for pruning, not dispose.
   bridge.sessions.clear()
 })
 

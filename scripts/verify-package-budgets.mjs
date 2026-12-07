@@ -1,5 +1,9 @@
-// Per-package client bundle budgets (audit F-11) and the split-package artifact
-// freshness check used by `scripts/verify.mjs`.
+// Per-package client bundle budgets (audit F-11), the split-package artifact
+// freshness check used by `scripts/verify.mjs`, and the npm-tarball budget
+// predicate. The tarball caps themselves stay in `scripts/verify.mjs` (they are
+// a property of the package, not of a per-package artifact); this module holds
+// the check so `test/gate-tarball-budget.test.mjs` can drive its red paths with
+// fixtures instead of only grepping the script's source.
 //
 // The aggregate `lib/client.js` has a hard cap in verify.mjs; the three split
 // packages ship their own generated bundles and had no budget at all, so a
@@ -32,21 +36,41 @@ function commas(value) {
 }
 
 /**
- * Hard caps for the split-package bundles, in bytes. Measured on the 0.6.0
- * iteration under `iter/0.6.0`:
- *   files    182,925 B after F-01 (the pre-trim verbatim copy was 229,699 B;
- *            wave-2 client edits then moved it to 186,295 B)
- *   terminal 357,458 B (vendored xterm is ~82% of it; no trim surface)
- *   client   1,143,865 B (monolith copy of the aggregate parts)
- * The caps leave 5-10% headroom for normal growth while still failing on an
- * untrimmed stylesheet copy, a vendored dependency leak or a renamed artifact.
- * The `client` cap mirrors `BUNDLE_LIMIT` in scripts/verify.mjs (asserted by
- * test/gate-package-size.test.mjs so the two numbers cannot drift apart).
+ * Hard caps for the split-package bundles, in bytes. Committed-artifact sizes
+ * measured under `iter/0.6.0` after the W4 B1 rule-level stylesheet-trim fix
+ * (2026-12-08); the headroom column is `cap - size`, which is what a normal
+ * client growth spurt can spend:
+ *   files    190,592 B / 196,608 B -> 6,016 B (3.06%) -- the tightest package
+ *            (the pre-trim verbatim copy was 229,699 B; F-01 brought it to
+ *            182,925 B, wave-2 edits to 186,295 B, later wave-2/3 edits to
+ *            190,429 B; W4 B1's rule-level trim fix then restored one line of
+ *            the shared multi-line focus-ring rule: +163 B, 190,429 B ->
+ *            190,592 B)
+ *   terminal 357,458 B / 376,832 B -> 19,374 B (5.14%, vendored xterm is ~82%
+ *            of it; no trim surface)
+ *   client   1,168,073 B / 1,258,291 B -> 90,218 B (7.17%, monolith copy of the
+ *            aggregate parts)
+ * These numbers are a snapshot: the older comment promised "5-10% headroom",
+ * which held for files at 182,925-186,295 B (7.0%-5.2%) but stopped holding once
+ * the bundle reached 190,429 B (3.1%), so headroom is now stated per package
+ * instead. `npm run verify` prints the live headroom, so treat its output as the
+ * source of truth and update this comment when the measured bundle moves. The
+ * caps stay tight so the gate still fails on an untrimmed stylesheet copy, a
+ * vendored dependency leak or a renamed artifact; raising one is a deliberate
+ * budget change in review, never a "make verify green" edit. The `client` cap
+ * (1,258,291 B) is deliberately larger than the root `lib/client.js` cap in
+ * scripts/verify.mjs (`BUNDLE_LIMIT`, 1,000,000 B after the W4 budget change):
+ * the aggregate copy still inlines the terminal vendor, while the C7/F-02 chunk
+ * split moved those bytes out of the root bundle into the on-demand
+ * `lib/client.xterm.js`. The two caps are intentionally different, not drift --
+ * test/gate-package-size.test.mjs pins both literals and asserts the root cap
+ * stays below this one, so a later "cleanup" cannot silently re-couple (and
+ * thus re-inflate) the root cap.
  */
 export const PACKAGE_BUNDLE_BUDGETS = {
-  files: 196_608, // 192 KiB, +10,313 B over the wave-2 size / +13,683 B over the bare F-01 result
-  terminal: 376_832, // 368 KiB, +19,374 B over the measured bundle
-  client: 1_258_291 // 1.2 MiB, the aggregate cap; this package must never exceed it
+  files: 196_608, // 192 KiB; HEAD 190,592 B -> 6,016 B headroom (3.06%), the tightest cap
+  terminal: 376_832, // 368 KiB; HEAD 357,458 B -> 19,374 B headroom (5.14%)
+  client: 1_258_291 // 1.2 MiB, the aggregate cap; HEAD committed copy 1,168,073 B -> 90,218 B headroom
 }
 
 /** The three split-package generated bundles, in report order. */
@@ -92,7 +116,7 @@ export function checkPackageBundles({ root = ROOT, budgets = PACKAGE_BUNDLE_BUDG
   return { ok: problems.length === 0, problems, results }
 }
 
-/** One line per package for the verify log: `files 182,925 B (cap 192,512 B, headroom 9,587 B)`. */
+/** One line per package for the verify log: `files 190,592 B (cap 196,608 B, headroom 6,016 B)`. */
 export function formatPackageBundles(results) {
   return results
     .map((entry) => `${entry.package} ${commas(entry.bytes)} B (cap ${commas(entry.limit)} B, headroom ${commas(entry.headroom)} B)`)
@@ -153,4 +177,37 @@ export function checkPackageFreshness({ root = ROOT, targets = PACKAGE_ARTIFACT_
     }
   }
   return { ok: problems.length === 0, problems, results }
+}
+
+/**
+ * The npm-tarball budget predicate used by `scripts/verify.mjs`.
+ *
+ * The caps themselves stay as literal constants in `scripts/verify.mjs` (they
+ * are a property of the package, not of one per-package artifact), and
+ * `test/gate-tarball-budget.test.mjs` pins those literals: raising one to make
+ * a grown tarball pass turns that gate test red, so the change is visible in
+ * review as a budget change. This predicate returns human-readable problems,
+ * empty when the measured tarball is inside every budget; the caller prefixes
+ * the "grew past its budget" context.
+ *
+ * @param {{ fileCount: number, packedBytes: number, unpackedBytes: number }} measured
+ * @param {{ fileLimit: number, packedLimit: number, unpackedLimit: number }} limits
+ * @returns {string[]}
+ */
+export function checkTarballBudget(measured, limits) {
+  const limitValues = limits ? [limits.fileLimit, limits.packedLimit, limits.unpackedLimit] : []
+  if (!limits || limitValues.some((value) => typeof value !== 'number')) {
+    throw new Error('checkTarballBudget: every tarball limit must be a number')
+  }
+  const problems = []
+  if (measured.fileCount > limits.fileLimit) {
+    problems.push(`${measured.fileCount} files over the ${limits.fileLimit} cap`)
+  }
+  if (measured.packedBytes > limits.packedLimit) {
+    problems.push(`packed ${measured.packedBytes} B over the ${limits.packedLimit} B cap`)
+  }
+  if (measured.unpackedBytes > limits.unpackedLimit) {
+    problems.push(`unpacked ${measured.unpackedBytes} B over the ${limits.unpackedLimit} B cap`)
+  }
+  return problems
 }

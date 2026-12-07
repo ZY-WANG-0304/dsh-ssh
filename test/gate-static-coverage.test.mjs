@@ -262,7 +262,9 @@ test('verify.mjs runs the cheap freshness gates before the test suite', () => {
   const stylesAt = at("run('styles: every class the client builds has a rule'")
   const fireAt = at("run('fire-and-forget: every detached call handles its rejection'")
   const timersAt = at("run('timers: every timer/observer/listener has a disposer'")
-  const testsAt = at("run('test: unit and regression suite'")
+  // The suite step is an awaited export (it parses the TAP trailer for the
+  // test-count floors, see test/gate-test-floors.test.mjs), not a `run()` call.
+  const testsAt = at('await runTestSuite()')
   assert.ok(checkAt < buildAt, 'syntax check first')
   for (const [name, index] of [['build', buildAt], ['styles', stylesAt], ['fire-and-forget', fireAt], ['timers', timersAt]]) {
     assert.ok(index < testsAt, `${name} must fail before the ~1.5-minute suite runs`)

@@ -35,17 +35,20 @@
 //    from the core's 5-field `redactError` DTO (§18.4) and then gains `stage`/
 //    `action` from `lib/errors.js` by code — which is exactly what legacy
 //    `sendError` did through `enrichFailure`, so the bodies stay equivalent.
+//    The seven `/remote/*` and `/local/*` failures legacy answered with a bare
+//    text body keep that exact shape; their text is now redacted through the
+//    same core DTO before it reaches the wire (W4B F-05 / SEC-06).
 // 4. The device record is resolved once per request and only its `kind` is used,
 //    for the one legacy decision that depended on it: whether
 //    `/files/download` may stream raw bytes (SSH) or must answer base64
 //    (WSL/Docker).
 //
-// Two wire-level consequences of the core contract are noted at the route that
-// shows them: `/remote/mkdir` keeps its text-only failure body even though the
+// One wire-level consequence of the core contract is noted at the route that
+// shows it: `/remote/mkdir` keeps its text-only failure body even though the
 // core now throws a coded `file-missing` for an illegal directory name (§18.3),
-// because the route answers with `errorText(error)` and `enrichFailure` cannot
-// classify that Chinese message; and an oversized WSL/Docker download keeps the
-// core's `file-too-large` wording instead of the legacy private one.
+// because the route answers the redacted text-only body and `enrichFailure`
+// cannot classify that Chinese message. An oversized WSL/Docker download keeps
+// the core's `file-too-large` wording instead of the legacy private one.
 
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -103,17 +106,6 @@ function codedError(code, message, hint = '', hintEn = '') {
 
 function methodNotAllowed(res) {
   return sendJson(res, 405, { ok: false, error: 'method not allowed' })
-}
-
-/** Local copy of `lib/util.js` errorText: one useful line, never a stack. */
-function errorText(error) {
-  if (error instanceof Error) return error.message || String(error)
-  if (typeof error === 'string') return error
-  try {
-    return JSON.stringify(error)
-  } catch {
-    return String(error)
-  }
 }
 
 function missingFileError() {
@@ -416,6 +408,18 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
   }
 
   /**
+   * F-05 (0.6.0 Wave 4B): the text-only failure body the ported `/remote/*` and
+   * `/local/*` routes have always answered — no `code`/`hint`, because the port
+   * keeps legacy's shapes and E.2's code-free 404s above stay untouched. The one
+   * difference from the pre-fix port is that the text is redacted first: an fs
+   * error echoes the absolute local path it walked, and SEC-06 (legacy
+   * `sendRedactedError`) exists to keep exactly that off the wire. `paths` are
+   * the strings this very request named, which are what the error would echo.
+   */
+  const sendTextFailure = (res, error, paths = []) =>
+    sendJson(res, 400, { ok: false, error: redact(error, paths).message })
+
+  /**
    * The frozen snapshot, minus anything readable that could name this machine's
    * layout. The manager already promises path-free `error` text, so this is the
    * second belt for a failure that slipped through classification.
@@ -503,7 +507,9 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           })
           return sendJson(res, 200, { ok: true, ...listing })
         } catch (error) {
-          return sendJson(res, 400, { ok: false, error: errorText(error) })
+          // SEC-06 (F-05): mask this machine's layout in the readable half; the
+          // response shape stays the legacy text-only one.
+          return sendTextFailure(res, error)
         }
       }
     },
@@ -531,7 +537,7 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
             binary: read.binary
           })
         } catch (error) {
-          return sendJson(res, 400, { ok: false, error: errorText(error) })
+          return sendTextFailure(res, error)
         }
       }
     },
@@ -547,8 +553,8 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           // §18.3 keeps the legacy order (strip separators, then reject an empty
           // or dotted remainder) but freezes the rejection as `file-missing`,
           // where legacy threw a codeless error. The body is unchanged anyway:
-          // this route answers `errorText(error)`, and `enrichFailure` cannot
-          // classify that Chinese message, so no code is attached.
+          // this route answers the redacted text-only body, and `enrichFailure`
+          // cannot classify that Chinese message, so no code is attached.
           const created = await core.files.makeDirectory({
             hostId: host.id,
             path: String(body?.path || '~'),
@@ -556,7 +562,7 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           })
           return sendJson(res, 200, { ok: true, path: created.path })
         } catch (error) {
-          return sendJson(res, 400, { ok: false, error: errorText(error) })
+          return sendTextFailure(res, error)
         }
       }
     },
@@ -582,13 +588,13 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
                 // The Host has no usable OS chooser; `browse` is a successful
                 // answer to "which picking interaction is available?", so the
                 // client can fall back instead of showing an error.
-                return sendJson(res, 200, { ok: true, kind: 'browse', reason: errorText(error) })
+                return sendJson(res, 200, { ok: true, kind: 'browse', reason: redact(error).message })
               }
             }
           }
           return sendJson(res, 200, { ok: true, kind: 'browse' })
         } catch (error) {
-          return sendJson(res, 400, { ok: false, error: errorText(error) })
+          return sendTextFailure(res, error)
         }
       }
     },
@@ -597,12 +603,17 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
       methods: ['GET'],
       handler: async (req, res) => {
         if (req.method !== 'GET') return methodNotAllowed(res)
+        let requested = ''
         try {
           const url = new URL(req.url, 'http://localhost')
-          const listing = await localListing(url.searchParams.get('path') || '')
+          requested = String(url.searchParams.get('path') || '')
+          const listing = await localListing(requested)
           return sendJson(res, 200, { ok: true, ...listing })
         } catch (error) {
-          return sendJson(res, 400, { ok: false, error: errorText(error) })
+          // SEC-06 (F-05): the fs error echoes the folder it walked, so mask both
+          // the request spelling and its expanded form; the shape stays text-only.
+          const expanded = requested ? expandLocal(requested) : ''
+          return sendTextFailure(res, error, [requested, expanded].filter(Boolean))
         }
       }
     },
@@ -674,16 +685,19 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
       methods: ['POST'],
       handler: async (req, res) => {
         if (req.method !== 'POST') return methodNotAllowed(res)
+        let target = ''
         try {
           const body = await readBody(req)
           const base = expandLocal(String(body?.path || ''))
           const name = String(body?.name || '').trim().replace(/[\\/]+/gu, '')
           if (!name || name === '.' || name === '..') throw new Error('目录名不合法')
-          const target = join(base, name)
+          target = join(base, name)
           await mkdir(target, { recursive: false })
           return sendJson(res, 200, { ok: true, path: target })
         } catch (error) {
-          return sendJson(res, 400, { ok: false, error: errorText(error) })
+          // SEC-06 (F-05): EEXIST/EACCES messages echo the absolute folder they
+          // tried to create; keep the errno reason, mask the path.
+          return sendTextFailure(res, error, target ? [target] : [])
         }
       }
     },
