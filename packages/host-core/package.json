@@ -1,0 +1,54 @@
+{
+  "name": "@looooong/dsh-ssh-core",
+  "version": "0.1.0",
+  "description": "Migrating Host core package for SSH remote workspaces",
+  "license": "MIT",
+  "author": "longguanhong0755",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/longguanhong0755/dsh-ssh.git",
+    "directory": "packages/host-core"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.js",
+    "shared-runtime.js",
+    "route-carriers.js",
+    "provider.js",
+    "facade.js",
+    "route-registry.js",
+    "jobs-route.js",
+    "files-access.js",
+    "sftp-primitives.js",
+    "terminal-access.js",
+    "cordis.patch.yml",
+    "README.md",
+    "scripts/check.mjs",
+    "vendor"
+  ],
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "vendor": "node ../../scripts/vendor-packages.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.5"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "ssh2": "^1.16.0"
+  }
+}

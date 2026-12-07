@@ -8,6 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionBridge } from '../lib/bridge.js'
+import { isSdkPreparationFailure } from '../lib/bridge/compaction.js'
 
 /** Minimal session with the surface/append semantics the bridge relies on. */
 function createSession(id = 'local-session') {
@@ -300,6 +301,61 @@ test('compactBridgedNow sends session/query and mirrors the captured checkpoint'
     assert.equal(state.compacting, false)
     assert.equal(state.remoteCompaction, null)
     assert.equal(state.compactForwarding, false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('SDK preparation failure enters cooldown and the next /compact reports unavailable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-ssh-compact-'))
+  const bridge = createBridge(root)
+  try {
+    const session = createSession()
+    appendSurface(session, [user('first'), assistant([{ type: 'text', text: 'tail' }])])
+    const state = createState(bridge, session)
+    bridge.prepareRemoteCommands = async () => { throw new Error('headless profile setup failed') }
+    await assert.rejects(
+      bridge.forwardRemoteCompact(state, { summary: null, checkpoint: null }),
+      /headless profile setup failed/u
+    )
+    assert.equal(state.sdkFailed, true)
+    assert.ok(state.sdkRetryAt > Date.now())
+
+    const response = await bridge.handleCompactInvocation(state, { agent: state.agent, rawInput: '' }, null)
+    assert.equal(response.kind, 'error')
+    assert.match(response.text, /cooling down/u)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('provider, transient and stale protocol errors do not enter SDK cooldown', async () => {
+  assert.equal(isSdkPreparationFailure(new Error('provider rate limit')), false)
+  assert.equal(isSdkPreparationFailure(new Error('remote compaction timed out')), false)
+  assert.equal(isSdkPreparationFailure(new Error('unknown method: session/query')), false)
+  assert.equal(isSdkPreparationFailure(new Error('protocol version mismatch')), false)
+  assert.equal(isSdkPreparationFailure(new Error('Compaction cancelled.')), false)
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-ssh-compact-'))
+  const bridge = createBridge(root)
+  try {
+    const state = createState(bridge, createSession())
+    bridge.prepareRemoteCommands = async () => {}
+    bridge.bootSdk = async () => ({ ready: true })
+    bridge.startTail = async () => {}
+    bridge.sdkRequest = async () => ({ kind: 'command', execution: { result: { kind: 'error', text: 'provider rate limit' } } })
+    await assert.rejects(
+      bridge.forwardRemoteCompact(state, { summary: null, checkpoint: null }),
+      /provider rate limit/u
+    )
+    assert.notEqual(state.sdkFailed, true)
+
+    bridge.sdkRequest = async () => { throw new Error('unknown method: session/query') }
+    await assert.rejects(
+      bridge.forwardRemoteCompact(state, { summary: null, checkpoint: null }),
+      /cannot forward remote commands/u
+    )
+    assert.notEqual(state.sdkFailed, true)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

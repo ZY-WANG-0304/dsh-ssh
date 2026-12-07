@@ -1,0 +1,5 @@
+# Optional terminal capability. It consumes the shared core service and owns no
+# transport, route, polling, or connection-pool lifecycle of its own.
+- insert:
+    - id: '@looooong/dsh-ssh-terminal'
+      name: '@looooong/dsh-ssh-terminal'

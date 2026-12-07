@@ -80,7 +80,7 @@ export const WHITELIST = [
   // --- one-shot defers that re-check liveness before acting -------------------
   {
     file: 'lib/bridge/compaction.js',
-    line: 393,
+    line: 433,
     reason:
       'one-shot 50ms defer of a queued prompt. The callback re-checks ' +
       'state.running/compacting/closed/disposed and pushes the prompt back onto the queue ' +
@@ -91,7 +91,7 @@ export const WHITELIST = [
     file: 'lib/bridge/sessions.js',
     line: 204,
     reason:
-      'one-shot 50ms defer of a queued turn, same shape as compaction.js:393 -- the callback ' +
+      'one-shot 50ms defer of a queued turn, same shape as compaction.js:433 -- the callback ' +
       'awaits the stale-SDK refresh, re-checks state.running/closed and re-queues when the ' +
       'session is gone. Cannot repeat.' +
       ' (Line moved 180 -> 204 in 0.6.0-W5b without touching this call: the anchor self-heal ' +
@@ -108,9 +108,9 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 528,
+    line: 560,
     reason:
-      'one-shot 50ms fallback next to requestAnimationFrame(once); the once() helper self-guards ' +
+      'one-shot 50ms fallback next to requestAnimationFrame(onFrame), which invokes once(); the once() helper self-guards ' +
       'with an early return, so a stray fire after teardown is a no-op and cannot repeat.'
   },
   {
@@ -154,7 +154,7 @@ export const WHITELIST = [
   // --- listeners on nodes that live and die with the row/button they sit on ---
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 344,
+    line: 361,
     reason:
       'click listener on a <button> created per render inside rowTerminalActionButton() and ' +
       'appended into the DSH row. The node is never retained by this module and no ' +
@@ -163,14 +163,14 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 442,
+    line: 459,
     reason:
-      'same pattern as line 232 for the row "view files" button: fresh node per render, listener ' +
+      'same pattern as line 361 for the row "view files" button: fresh node per render, listener ' +
       'goes with the row DOM, handler holds no disposable resource.'
   },
   {
     file: 'lib/client/86-row-decoration.js',
-    line: 447,
+    line: 464,
     reason:
       'same per-row DOM lifecycle as the view-files button: the new-task listener ' +
       'dies with its detached button and owns no timer, observer or subscription.'

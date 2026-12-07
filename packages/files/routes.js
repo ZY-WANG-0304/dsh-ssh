@@ -1,0 +1,1039 @@
+// Files, editor and transfer routes for the split files capability package:
+// 21 exact endpoints, ported one-for-one from three legacy route modules.
+//
+// Sources (all under `lib/routes/`):
+//   * `files.js`       -> /ssh-remote/remote/{list,read,mkdir}
+//                         /ssh-remote/local/{pick,list,list-files,mkdir}
+//   * `files-extra.js` -> /ssh-remote/files/{stat,preview,download,open-local,
+//                         edit-status,conflict-diff,upload,discard-local,
+//                         stop-edit}
+//   * `transfer.js`    -> /ssh-remote/transfer/{enqueue,status,list,cancel,retry}
+//
+// `/ssh-remote/jobs` is deliberately NOT ported: `docs/core-service-contract.md`
+// §18.10 decision 1 moves the job snapshot to the core, and
+// `packages/host-core/route-registry.js` reserves that path for the core owner.
+// The files package owns the five `/ssh-remote/{files,editor,transfer,remote,
+// local}` prefixes only.
+//
+// Request bodies, status codes and response shapes are the legacy ones, field
+// for field. Every deliberate difference is about *where a dependency comes
+// from*, never about what the wire carries:
+//
+// 1. Remote work goes through the frozen core service (§18) instead of
+//    `store`/`pool`/`manager`: `core.state.getHost(id)` replaces
+//    `store.host(id)`, and `core.files.{listDirectory,readText,stat,readBytes,
+//    openReadStream,makeDirectory}` replace the `RemoteManager`/`TargetPool`
+//    calls. The local half (`/local/*`) still uses `node:fs/promises` directly:
+//    those paths are this machine's, not a remote's, so no core method exists
+//    for them.
+// 2. HTTP helpers come from the neutral `lib/http-routes.js`, never from
+//    `lib/routes/support.js` (which would drag native/local/targets/SSH
+//    concerns into a split feature package). `expandLocal` and `localListing`
+//    are local copies of the two helpers that module owns.
+// 3. `sendRedactedError` is not imported: it must stay in `lib/routes/transfer.js`
+//    for `hosts-extra.js` and `ssh-config-routes.js`. A failure body is built
+//    from the core's 5-field `redactError` DTO (§18.4) and then gains `stage`/
+//    `action` from `lib/errors.js` by code — which is exactly what legacy
+//    `sendError` did through `enrichFailure`, so the bodies stay equivalent.
+// 4. The device record is resolved once per request and only its `kind` is used,
+//    for the one legacy decision that depended on it: whether
+//    `/files/download` may stream raw bytes (SSH) or must answer base64
+//    (WSL/Docker).
+//
+// Two wire-level consequences of the core contract are noted at the route that
+// shows them: `/remote/mkdir` keeps its text-only failure body even though the
+// core now throws a coded `file-missing` for an illegal directory name (§18.3),
+// because the route answers with `errorText(error)` and `enrichFailure` cannot
+// classify that Chinese message; and an oversized WSL/Docker download keeps the
+// core's `file-too-large` wording instead of the legacy private one.
+
+import { mkdir, readdir, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { ERROR_CATALOG, actionForCode, stageForCode } from './vendor/errors.js'
+import { readBody, sendError, sendJson } from './vendor/http-routes.js'
+
+const REMOTE = '/ssh-remote/remote'
+const LOCAL = '/ssh-remote/local'
+const FILES = '/ssh-remote/files'
+const TRANSFER = '/ssh-remote/transfer'
+
+// Base64 over the JSON carrier is the fallback for a transport that cannot
+// stream raw bytes (WSL/Docker, and the Desktop connection carrier). Raw SFTP
+// streaming has no such cap; this only bounds the JSON answer.
+export const DOWNLOAD_FALLBACK_MAX = 25 * 1024 * 1024
+
+// `/remote/read` window, copied from legacy `TargetPool.readFile`: default
+// 256 KiB, clamped into 1 KiB..1 MiB. The core's `readText` clamps the union of
+// both of its call sites, so the route keeps passing these numbers explicitly.
+export const REMOTE_READ_DEFAULT_BYTES = 256 * 1024
+export const REMOTE_READ_MIN_BYTES = 1024
+export const REMOTE_READ_MAX_BYTES = 1024 * 1024
+
+// Preview window (E.2): default 256 KiB, clamped into 1 KiB..256 KiB.
+export const PREVIEW_MAX_BYTES = 256 * 1024
+export const PREVIEW_MIN_BYTES = 1024
+
+/** The two directions `enqueue` accepts; anything else is a request error. */
+const OPS = Object.freeze(['upload', 'download'])
+
+/**
+ * Body keys that would mean "the client is sending file content". Uploads are
+ * paths only, so this is checked before the manager runs: a mistaken client gets
+ * one clear answer instead of a silent upload of nothing.
+ */
+const INLINE_KEYS = Object.freeze(['content', 'contents', 'body', 'data', 'base64', 'buffer', 'text'])
+
+/**
+ * The code for "the task id this request names is not in the queue". Terminal
+ * tasks are swept 10 minutes after they end, so a 404 always means "that
+ * transfer is over and forgotten", and the next step is to enqueue it again.
+ */
+const TASK_GONE = 'transfer-not-found'
+
+// ── shared helpers ───────────────────────────────────────────────────────
+
+function codedError(code, message, hint = '', hintEn = '') {
+  const error = new Error(message || code)
+  error.code = code
+  if (hint) error.hint = hint
+  if (hintEn) error.hintEn = hintEn
+  return error
+}
+
+function methodNotAllowed(res) {
+  return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+}
+
+/** Local copy of `lib/util.js` errorText: one useful line, never a stack. */
+function errorText(error) {
+  if (error instanceof Error) return error.message || String(error)
+  if (typeof error === 'string') return error
+  try {
+    return JSON.stringify(error)
+  } catch {
+    return String(error)
+  }
+}
+
+function missingFileError() {
+  return codedError('file-missing', '文件不存在或不可读')
+}
+
+// `directoryError` has no port-side copy: the core throws `file-is-directory`
+// itself (from `stat`/`readBytes`/`openReadStream` pre-stat), so the only job
+// left here is turning that code into the legacy 400 in `replyFailure`.
+
+function editorMissingError() {
+  return codedError('editor-unavailable', '本机编辑器服务未就绪', '等插件全部启动后再试，或重启 DSH。')
+}
+
+/** SFTP-level failures mean "missing or unreadable"; catalog errors stay actionable. */
+const PLAIN_CODES = new Set(['file-missing', 'file-is-directory', 'edit-not-found'])
+
+function mapMissingError(error) {
+  const code = String(error?.code || '')
+  if (code && (ERROR_CATALOG[code] || PLAIN_CODES.has(code))) throw error
+  throw missingFileError()
+}
+
+function posixName(path) {
+  const parts = String(path || '').split('/').filter(Boolean)
+  return parts.pop() || String(path || '')
+}
+
+function rfc5987(value) {
+  return encodeURIComponent(String(value || 'download')).replace(/['()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)
+}
+
+/** Integer permission bits -> the three-digit octal text the client shows. */
+function modeText(mode) {
+  const value = Number(mode)
+  if (!Number.isFinite(value) || value <= 0) return ''
+  return (value & 0o777).toString(8).padStart(3, '0')
+}
+
+function isoOrNull(ms) {
+  const value = Number(ms)
+  return Number.isFinite(value) && value > 0 ? new Date(value).toISOString() : null
+}
+
+/**
+ * Local copy of `lib/routes/support.js` `expandLocal`: '' and '~' mean the local
+ * home, '~/' and '~\' expand against it, anything else is resolved as given.
+ */
+function expandLocal(input) {
+  const text = String(input || '').trim()
+  if (!text) return homedir()
+  if (text === '~') return homedir()
+  if (text.startsWith('~/') || text.startsWith('~\\')) return join(homedir(), text.slice(2))
+  return resolve(text)
+}
+
+/** Local copy of `lib/routes/support.js` `localListing`: folders only, one level. */
+async function localListing(input) {
+  const target = expandLocal(input)
+  const rows = await readdir(target, { withFileTypes: true })
+  const entries = rows
+    .filter((row) => row.isDirectory())
+    .map((row) => ({
+      name: row.name,
+      path: join(target, row.name),
+      dir: true,
+      hidden: row.name.startsWith('.')
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name))
+  return {
+    path: target,
+    home: homedir(),
+    parent: dirname(target) === target ? null : dirname(target),
+    entries
+  }
+}
+
+/**
+ * Every "that local folder is not usable" answer uses the file panel's existing
+ * code (`file-missing`, thrown for the same family by the preview routes), so
+ * the upload picker adds no code of its own. None of these messages ever spell
+ * the requested path: see the catch block in `/local/list-files`.
+ */
+function listFilesError(message, hint, hintEn) {
+  const error = new Error(message)
+  error.code = 'file-missing'
+  error.hint = hint
+  error.hintEn = hintEn
+  return error
+}
+
+/** The folder itself could not be read: name the reason, never the path. */
+function listFilesOpenError(error) {
+  const code = String(error?.code || '')
+  if (code === 'ENOENT' || code === 'ENOTDIR') {
+    return listFilesError(
+      '这个本机目录不存在或不可读',
+      '确认路径拼写，或从本机文件浏览器重新选择目录。',
+      'Check the spelling, or pick the folder again from the local file browser.'
+    )
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    return listFilesError(
+      '没有权限读取这个本机目录',
+      '换一个有读权限的目录，或在系统里给它授权。',
+      'Choose a folder you can read, or grant this app access to it.'
+    )
+  }
+  return error
+}
+
+/** Preview window: default 256 KiB, clamped into 1 KiB..256 KiB (E.2). */
+function previewLimit(input) {
+  const value = Number(input)
+  if (!Number.isFinite(value) || value <= 0) return PREVIEW_MAX_BYTES
+  return Math.max(PREVIEW_MIN_BYTES, Math.min(Math.floor(value), PREVIEW_MAX_BYTES))
+}
+
+/**
+ * `/remote/read` window, byte-for-byte the legacy `TargetPool.readFile` clamp.
+ * The `||` is deliberate: a missing, empty or non-numeric value falls back to
+ * 256 KiB, while a negative number lands on the 1 KiB floor.
+ */
+function readWindow(input) {
+  return Math.max(REMOTE_READ_MIN_BYTES, Math.min(Number(input) || REMOTE_READ_DEFAULT_BYTES, REMOTE_READ_MAX_BYTES))
+}
+
+/**
+ * Plain answers for the cases E.2 keeps code-free: a missing file is a 404 with
+ * text only, an unknown edit session is a 404, and a directory is a 400. All
+ * other failures keep their catalog code via `sendError`.
+ */
+function replyFailure(res, error) {
+  const code = String(error?.code || '')
+  if (code === 'file-missing') return sendJson(res, 404, { ok: false, error: '文件不存在或不可读' })
+  if (code === 'edit-not-found') return sendJson(res, 404, { ok: false, error: '编辑会话不存在或已结束' })
+  if (code === 'file-is-directory') return sendJson(res, 400, { ok: false, error: error.message || '该路径是目录，不能当作文件打开' })
+  // `outcome` is additive: '' for ordinary failures, 'unknown' when an editor
+  // write may have landed. The client uses it to pick the right wording and to
+  // avoid a blind retry.
+  return sendError(res, 400, error, { outcome: String(error?.outcome || '') })
+}
+
+/** A non-empty list of strings; a lone string is refused (the contract is an array). */
+function stringList(value, label) {
+  if (!Array.isArray(value)) throw new Error(`${label} 必须是字符串数组`)
+  const rows = []
+  for (const row of value) {
+    if (typeof row !== 'string') throw new Error(`${label} 里每一项都必须是字符串`)
+    const text = row.trim()
+    if (text) rows.push(text)
+  }
+  return rows
+}
+
+/**
+ * Upload sources: this machine's absolute paths and nothing else. The manager
+ * stats them as-is (no `~` expansion), so a relative spelling would fail there
+ * as a bare ENOENT and point the user at the wrong fix; it is refused here with
+ * the same code the manager would have used.
+ */
+function absolutePathList(value) {
+  const rows = stringList(value, 'localPaths')
+  for (const path of rows) {
+    if (isAbsolute(path)) continue
+    throw codedError(
+      'transfer-source-missing',
+      '上传只接受本机的绝对路径',
+      '上传源用本机文件浏览器或选择器给出的绝对路径，不要写相对路径或 ~。',
+      'Pass an absolute path from the local file browser or the native picker; relative paths and ~ cannot be uploaded.'
+    )
+  }
+  return rows
+}
+
+function hasContent(value) {
+  if (value === undefined || value === null || value === '') return false
+  if (Array.isArray(value)) return value.length > 0
+  if (typeof value === 'object') return Object.keys(value).length > 0
+  return true
+}
+
+function assertNoInlineContent(body) {
+  const value = body && typeof body === 'object' ? body : {}
+  const rows = [value, ...(Array.isArray(value.files) ? value.files : [])]
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue
+    for (const key of INLINE_KEYS) {
+      if (!hasContent(row[key])) continue
+      throw new Error('上传只接受本机路径，不接受文件内容（字节由 Host 侧流式读取）')
+    }
+  }
+}
+
+/** 404 only for "the record this request names is gone"; every other failure is 400. */
+function statusForError(error) {
+  const code = String(error?.code || '')
+  if (code === 'host-not-found') return 404
+  if (code === TASK_GONE) return 404
+  // A retry of a task that is still moving (or a queue that is full) is a
+  // conflict with the queue's current state, not a bad request: the same request
+  // works once the task ends, so 409 keeps `retry` idempotent for a UI that
+  // retries on click.
+  if (code === 'transfer-busy') return 409
+  return 400
+}
+
+function goneError() {
+  return codedError(
+    TASK_GONE,
+    '传输任务不存在或已过期',
+    '终态任务只保留 10 分钟。需要的话重新入队；还在传的任务刷新列表即可。',
+    'A finished transfer is only kept for 10 minutes. Enqueue it again if you still need it; refresh the list for a task that is still running.'
+  )
+}
+
+// ── route table ──────────────────────────────────────────────────────────
+
+/**
+ * Build the 21 exact route definitions of the files capability.
+ *
+ * @param {object} options
+ * @param {object} options.core     frozen core service (§18); required
+ * @param {object} options.editor   `EditorManager` instance; required
+ * @param {object} options.transfer `TransferManager` instance; required
+ * @param {object} [options.ctx]    Host context, for `directoryPicker`
+ * @param {Function} [options.log]  `(level, message)` sink
+ * @returns {Array<{kind: 'exact', path: string, methods: string[], handler: Function}>}
+ */
+export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} } = {}) {
+  if (!core || typeof core !== 'object') throw new TypeError('Expected the core service for the files routes')
+  for (const method of ['listDirectory', 'readText', 'stat', 'readBytes', 'openReadStream', 'makeDirectory', 'redactError']) {
+    if (typeof core.files?.[method] !== 'function') throw new TypeError(`Expected core.files.${method}`)
+  }
+  if (typeof core.state?.getHost !== 'function') throw new TypeError('Expected core.state.getHost')
+  if (!editor || typeof editor.openLocal !== 'function') throw new TypeError('Expected an EditorManager for the files routes')
+  if (!transfer || typeof transfer.enqueueUpload !== 'function' || typeof transfer.enqueueDownload !== 'function') {
+    throw new TypeError('Expected a TransferManager for the transfer routes')
+  }
+
+  /**
+   * Device lookup for one request. Legacy `store.host(id)` answered `null` for an
+   * unknown id; the core throws on an empty one, so the guard lives here and the
+   * null answer is preserved.
+   */
+  const hostOf = async (id) => {
+    const key = String(id || '')
+    if (!key.trim()) return null
+    return await core.state.getHost(key)
+  }
+
+  /**
+   * The core's 5-field redacted DTO (§18.4). `paths` are the strings this very
+   * request named, which are exactly what an fs error would echo back.
+   */
+  const redact = (error, paths = []) => core.files.redactError(error, { paths })
+
+  /**
+   * One failure body whose readable halves never carry this machine's layout.
+   * Legacy built it with `sendRedactedError` (redactText over message/hint/
+   * hintEn) and let `enrichFailure` derive `stage`/`action` from the code; the
+   * core redacts the same three fields, and the two evidence fields are derived
+   * here the same way.
+   */
+  const sendRedacted = (res, status, error, paths = []) => {
+    const dto = redact(error, paths)
+    const body = {
+      ok: false,
+      error: dto.message,
+      code: dto.code,
+      hint: dto.hint,
+      hintEn: dto.hintEn,
+      retryable: dto.retryable
+    }
+    // Optional by contract: a failure without stage evidence sends no field at
+    // all, so its body stays byte-identical to the legacy one.
+    const stage = stageForCode(dto.code)
+    if (stage) body.stage = stage
+    const action = actionForCode(dto.code)
+    if (action) body.action = action
+    return sendJson(res, status, body)
+  }
+
+  /**
+   * The frozen snapshot, minus anything readable that could name this machine's
+   * layout. The manager already promises path-free `error` text, so this is the
+   * second belt for a failure that slipped through classification.
+   *
+   * The synthetic error carries no code on purpose: the snapshot's `error`
+   * already holds the final code and hints, so `redactError` must only mask the
+   * three text fields and must not re-derive anything from the catalog.
+   */
+  const redactTask = (task, paths = []) => {
+    if (!task || typeof task !== 'object') return task
+    const failure = task.error && typeof task.error === 'object' ? task.error : null
+    if (!failure) return task
+    const clean = redact({ code: '', message: failure.message, hint: failure.hint, hintEn: failure.hintEn }, paths)
+    return {
+      ...task,
+      error: { ...failure, message: clean.message, hint: clean.hint, hintEn: clean.hintEn }
+    }
+  }
+
+  const respond = (res, task, paths = []) => sendJson(res, 200, { ok: true, task: redactTask(task, paths) })
+
+  /** Stream one SSH file straight to a Node response; the caller keeps headers. */
+  const streamDownload = async (res, hostId, remotePath) => {
+    const opened = await core.files.openReadStream({ hostId, path: remotePath })
+    const name = posixName(remotePath)
+    res.statusCode = 200
+    res.setHeader('content-type', 'application/octet-stream')
+    res.setHeader('content-disposition', `attachment; filename*=UTF-8''${rfc5987(name)}`)
+    res.setHeader('cache-control', 'no-store')
+    if (opened.size != null) res.setHeader('content-length', String(opened.size))
+    await new Promise((resolvePromise) => {
+      let settled = false
+      const finish = () => {
+        if (settled) return
+        settled = true
+        opened.close()
+        resolvePromise()
+      }
+      opened.stream.once('error', () => {
+        try {
+          res.destroy?.()
+        } catch {
+          // response already gone
+        }
+        finish()
+      })
+      opened.stream.once('end', finish)
+      res.once?.('close', finish)
+      opened.stream.pipe(res)
+    })
+  }
+
+  /**
+   * The JSON fallback for a transport that cannot stream. `readBytes` is the
+   * core's bounded read: it pre-stats (so a directory is still
+   * `file-is-directory` and a missing path still `file-missing`) and enforces
+   * the same 25 MiB ceiling the legacy reader kept private.
+   */
+  const readDownloadBuffer = async (hostId, remotePath) => {
+    try {
+      const read = await core.files.readBytes({ hostId, path: remotePath, maxBytes: DOWNLOAD_FALLBACK_MAX })
+      return read.buffer
+    } catch (error) {
+      // A raw SFTP failure must not reach the body with its path in it.
+      return mapMissingError(error)
+    }
+  }
+
+  const routes = [
+    // ── /ssh-remote/remote/* — remote browsing (lib/routes/files.js) ──────
+    {
+      path: `${REMOTE}/list`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const host = await hostOf(url.searchParams.get('hostId'))
+          // Legacy wording, kept verbatim: this route has always answered a
+          // missing device as a plain 400 rather than a coded 404.
+          if (!host) throw new Error('host not found')
+          const listing = await core.files.listDirectory({
+            hostId: host.id,
+            path: url.searchParams.get('path') || '~'
+          })
+          return sendJson(res, 200, { ok: true, ...listing })
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, error: errorText(error) })
+        }
+      }
+    },
+    {
+      path: `${REMOTE}/read`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const host = await hostOf(url.searchParams.get('hostId'))
+          if (!host) throw new Error('host not found')
+          const read = await core.files.readText({
+            hostId: host.id,
+            path: url.searchParams.get('path') || '~',
+            maxBytes: readWindow(url.searchParams.get('maxBytes'))
+          })
+          // Exactly the four legacy fields: `readText` also reports `bytes`,
+          // `size` and `mtimeMs`, which this endpoint never promised.
+          return sendJson(res, 200, {
+            ok: true,
+            path: read.path,
+            text: read.text,
+            truncated: read.truncated,
+            binary: read.binary
+          })
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, error: errorText(error) })
+        }
+      }
+    },
+    {
+      path: `${REMOTE}/mkdir`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          const body = await readBody(req)
+          const host = await hostOf(body?.hostId)
+          if (!host) throw new Error('host not found')
+          // §18.3 keeps the legacy order (strip separators, then reject an empty
+          // or dotted remainder) but freezes the rejection as `file-missing`,
+          // where legacy threw a codeless error. The body is unchanged anyway:
+          // this route answers `errorText(error)`, and `enrichFailure` cannot
+          // classify that Chinese message, so no code is attached.
+          const created = await core.files.makeDirectory({
+            hostId: host.id,
+            path: String(body?.path || '~'),
+            name: String(body?.name || '')
+          })
+          return sendJson(res, 200, { ok: true, path: created.path })
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, error: errorText(error) })
+        }
+      }
+    },
+
+    // ── /ssh-remote/local/* — this machine's filesystem (files.js) ────────
+    {
+      path: `${LOCAL}/pick`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          const picker = typeof ctx?.get === 'function' ? ctx.get('directoryPicker') : null
+          if (picker && typeof picker.capability === 'function') {
+            const capability = await picker.capability()
+            if (capability?.kind === 'native' && typeof capability.pick === 'function') {
+              try {
+                // `DirectoryPickerNativeCapability.pick` requires a real
+                // AbortSignal; null throws before the OS dialog can open.
+                const path = await capability.pick(new AbortController().signal)
+                if (path) return sendJson(res, 200, { ok: true, path })
+                return sendJson(res, 200, { ok: true, cancelled: true })
+              } catch (error) {
+                // The Host has no usable OS chooser; `browse` is a successful
+                // answer to "which picking interaction is available?", so the
+                // client can fall back instead of showing an error.
+                return sendJson(res, 200, { ok: true, kind: 'browse', reason: errorText(error) })
+              }
+            }
+          }
+          return sendJson(res, 200, { ok: true, kind: 'browse' })
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, error: errorText(error) })
+        }
+      }
+    },
+    {
+      path: `${LOCAL}/list`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const listing = await localListing(url.searchParams.get('path') || '')
+          return sendJson(res, 200, { ok: true, ...listing })
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, error: errorText(error) })
+        }
+      }
+    },
+    {
+      // The upload panel picks **files** from this machine. `/local/list` walks
+      // folders only, so this sibling lists one folder's plain files — name,
+      // absolute path, size, mtime — and nothing else: no subdirectories, no
+      // recursion, no content. It is the one route whose body may carry this
+      // machine's absolute paths, because those paths are exactly what the user
+      // is about to upload. Failures, hints and logs never do: they leave
+      // through `sendRedacted`.
+      path: `${LOCAL}/list-files`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        let target = ''
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const raw = String(url.searchParams.get('path') || '').trim()
+          if (!raw) {
+            throw listFilesError(
+              '缺少目录路径 path',
+              '先选一个本机目录。',
+              'Pick a local folder first.'
+            )
+          }
+          if (!isAbsolute(raw)) {
+            throw listFilesError(
+              '只能列出本机的绝对路径目录',
+              '用本机文件浏览器或选择器给出的绝对路径。',
+              'Use an absolute path from the local file browser or the native picker.'
+            )
+          }
+          target = resolve(raw)
+          let rows = []
+          try {
+            rows = await readdir(target, { withFileTypes: true })
+          } catch (error) {
+            throw listFilesOpenError(error)
+          }
+          const entries = []
+          for (const row of rows) {
+            if (row.isDirectory()) continue
+            const child = join(target, row.name)
+            // `stat` follows a link, so a symlink to a file is a file here while
+            // a link to a folder stays out (only plain files belong in this
+            // list). A row that vanished between readdir and stat is skipped,
+            // not fatal: one busy folder must not fail the whole picker.
+            const stats = await stat(child).catch(() => null)
+            if (!stats?.isFile()) continue
+            entries.push({
+              name: row.name,
+              path: child,
+              size: Number(stats.size) || 0,
+              mtime: isoOrNull(stats.mtimeMs)
+            })
+          }
+          entries.sort((a, b) => a.name.localeCompare(b.name))
+          return sendJson(res, 200, { ok: true, path: target, entries })
+        } catch (error) {
+          // The requested folder is the very string an fs error echoes, so it is
+          // masked explicitly as well as by the store/home heuristics.
+          return sendRedacted(res, 400, error, target ? [target] : [])
+        }
+      }
+    },
+    {
+      path: `${LOCAL}/mkdir`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          const body = await readBody(req)
+          const base = expandLocal(String(body?.path || ''))
+          const name = String(body?.name || '').trim().replace(/[\\/]+/gu, '')
+          if (!name || name === '.' || name === '..') throw new Error('目录名不合法')
+          const target = join(base, name)
+          await mkdir(target, { recursive: false })
+          return sendJson(res, 200, { ok: true, path: target })
+        } catch (error) {
+          return sendJson(res, 400, { ok: false, error: errorText(error) })
+        }
+      }
+    },
+
+    // ── /ssh-remote/files/* — panel metadata, preview, editor
+    //    (lib/routes/files-extra.js) ────────────────────────────────────────
+    {
+      path: `${FILES}/stat`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const host = await hostOf(url.searchParams.get('hostId'))
+          const remotePath = url.searchParams.get('path') || ''
+          if (!host || !remotePath) throw missingFileError()
+          const info = await core.files.stat({ hostId: host.id, path: remotePath })
+          return sendJson(res, 200, {
+            ok: true,
+            name: posixName(remotePath),
+            // The legacy route echoed the requested spelling, not the resolved
+            // path, so this stays the request's own string.
+            path: remotePath,
+            size: info.size,
+            mtime: isoOrNull(info.mtimeMs),
+            mode: modeText(info.mode),
+            // Additive: the preview hides the editor button for directory paths
+            // before it tries to read one.
+            dir: info.dir === true
+          })
+        } catch (error) {
+          return replyFailure(res, error)
+        }
+      }
+    },
+    {
+      path: `${FILES}/preview`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const host = await hostOf(url.searchParams.get('hostId'))
+          const remotePath = url.searchParams.get('path') || ''
+          if (!host || !remotePath) throw missingFileError()
+          const limit = previewLimit(url.searchParams.get('maxBytes'))
+          const read = await core.files.readText({ hostId: host.id, path: remotePath, maxBytes: limit })
+          return sendJson(res, 200, {
+            ok: true,
+            limit,
+            name: posixName(remotePath),
+            path: remotePath,
+            text: read.text,
+            bytes: read.bytes,
+            size: read.size,
+            mtime: isoOrNull(read.mtimeMs),
+            truncated: read.truncated,
+            binary: read.binary
+          })
+        } catch (error) {
+          return replyFailure(res, error)
+        }
+      }
+    },
+    {
+      path: `${FILES}/download`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          const url = new URL(req.url, 'http://localhost')
+          const host = await hostOf(url.searchParams.get('hostId'))
+          const remotePath = url.searchParams.get('path') || ''
+          if (!host || !remotePath) throw missingFileError()
+          const rawCarrier = typeof res.write === 'function' && typeof res.on === 'function'
+          // Only SSH has a reusable byte channel (§18: WSL/Docker refuse
+          // `openReadStream`), which is the same discriminator legacy used.
+          if (rawCarrier && host.kind === 'ssh') {
+            try {
+              await streamDownload(res, host.id, remotePath)
+            } catch (error) {
+              if (res.headersSent) return
+              throw error
+            }
+            return
+          }
+          const buffer = await readDownloadBuffer(host.id, remotePath)
+          return sendJson(res, 200, {
+            ok: true,
+            name: posixName(remotePath),
+            size: buffer.length,
+            data: buffer.toString('base64')
+          })
+        } catch (error) {
+          return replyFailure(res, error)
+        }
+      }
+    },
+    {
+      path: `${FILES}/open-local`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          if (!editor) throw editorMissingError()
+          const body = await readBody(req)
+          // The route resolves the device first so an unknown one keeps the
+          // legacy `editor-unavailable` wording instead of the manager's
+          // `file-missing`; the manager then resolves it again through core.
+          const host = await hostOf(body?.hostId)
+          if (!host) throw codedError('editor-unavailable', '设备不存在或已删除')
+          const result = await editor.openLocal(host.id, String(body?.path || ''))
+          return sendJson(res, 200, { ok: true, ...result })
+        } catch (error) {
+          return replyFailure(res, error)
+        }
+      }
+    },
+    {
+      path: `${FILES}/edit-status`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          if (!editor) throw editorMissingError()
+          const url = new URL(req.url, 'http://localhost')
+          const data = editor.status(url.searchParams.get('editId') || '')
+          return sendJson(res, 200, { ok: true, ...data })
+        } catch (error) {
+          return replyFailure(res, error)
+        }
+      }
+    },
+    {
+      // Line-level diff for a conflicted session (0.6.0 W5a, B-06). Sits next to
+      // edit-status, shares its failure path, and never invents an error code: a
+      // session that cannot be diffed answers 200 with `available:false`. The
+      // manager formats the two copies it already holds, so this route is
+      // offline and cheap enough to poll next to the status route.
+      path: `${FILES}/conflict-diff`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          if (!editor) throw editorMissingError()
+          const url = new URL(req.url, 'http://localhost')
+          const data = editor.conflictDiff(url.searchParams.get('editId') || '')
+          return sendJson(res, 200, { ok: true, ...data })
+        } catch (error) {
+          return replyFailure(res, error)
+        }
+      }
+    },
+    {
+      path: `${FILES}/upload`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          if (!editor) throw editorMissingError()
+          const body = await readBody(req)
+          const result = await editor.upload(String(body?.editId || ''), body?.force === true)
+          return sendJson(res, 200, { ok: true, ...result })
+        } catch (error) {
+          if (String(error?.code || '') === 'file-remote-changed') {
+            const message = '远端文件已变化，未覆盖'
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'file-remote-changed',
+              error: message,
+              message,
+              localSha256: String(error.localSha256 || ''),
+              localSize: error.localSize ?? null,
+              remoteSha256: String(error.remoteSha256 || ''),
+              remoteMtimeMs: error.remoteMtimeMs ?? null,
+              remoteSize: error.remoteSize ?? null
+            })
+          }
+          return replyFailure(res, error)
+        }
+      }
+    },
+    {
+      // E.5 lists 放弃本地 as a conflict choice but E.2's route table has no verb
+      // for it; this route is the one addition. It replaces the local temp file
+      // with the current remote bytes and resets the baseline.
+      path: `${FILES}/discard-local`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          if (!editor) throw editorMissingError()
+          const body = await readBody(req)
+          const data = await editor.discardLocal(String(body?.editId || ''))
+          return sendJson(res, 200, { ok: true, ...data })
+        } catch (error) {
+          return replyFailure(res, error)
+        }
+      }
+    },
+    {
+      path: `${FILES}/stop-edit`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          if (!editor) throw editorMissingError()
+          const body = await readBody(req)
+          const result = await editor.stop(String(body?.editId || ''))
+          return sendJson(res, 200, { ok: true, stopped: true, ...result })
+        } catch (error) {
+          // A malformed JSON body is a request error, not an editor failure.
+          if (error instanceof SyntaxError) return sendError(res, 400, error)
+          return replyFailure(res, error)
+        }
+      }
+    },
+
+    // ── /ssh-remote/transfer/* — the transfer queue (lib/routes/transfer.js)
+    {
+      path: `${TRANSFER}/enqueue`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        let paths = []
+        try {
+          const body = await readBody(req)
+          const hostId = String(body?.hostId || '').trim()
+          if (!hostId) throw codedError('missing-host-id', '缺少设备 id')
+          const host = await hostOf(hostId)
+          if (!host) throw codedError('host-not-found', '设备不存在或已被删除')
+          const op = String(body?.op || '').trim()
+          if (!OPS.includes(op)) throw new Error('op 只能是 upload 或 download')
+          // An unknown strategy is not a request error: the manager normalizes it
+          // to `rename`. That decision belongs to the manager, so the route only
+          // forwards a string.
+          const conflict = typeof body?.conflict === 'string' ? body.conflict.trim() : ''
+          if (op === 'upload') {
+            assertNoInlineContent(body)
+            const localPaths = absolutePathList(body?.localPaths)
+            paths = localPaths
+            const task = await transfer.enqueueUpload({
+              hostId,
+              localPaths,
+              remoteDir: String(body?.remoteDir || '').trim(),
+              conflict
+            })
+            return respond(res, task, paths)
+          }
+          const remotePaths = stringList(body?.remotePaths, 'remotePaths')
+          const localDir = String(body?.localDir || '').trim()
+          // A remote path is the other machine's layout and stays readable; only
+          // this machine's download folder is masked in a failure.
+          paths = localDir ? [localDir] : []
+          const task = await transfer.enqueueDownload({ hostId, remotePaths, localDir, conflict })
+          return respond(res, task, paths)
+        } catch (error) {
+          // The log line is redacted by construction: it reuses the same masked
+          // message the body carries, so no local path reaches the plugin log.
+          log('warn', `transfer enqueue failed: ${String(error?.code || 'no code')} ${redact(error, paths).message}`)
+          return sendRedacted(res, statusForError(error), error, paths)
+        }
+      }
+    },
+    {
+      path: `${TRANSFER}/status`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          const url = new URL(req.url || '/', 'http://localhost')
+          const id = String(url.searchParams.get('id') || '').trim()
+          if (!id) throw new Error('缺少任务 id')
+          const task = transfer.snapshot(id)
+          if (!task) throw goneError()
+          return respond(res, task)
+        } catch (error) {
+          return sendRedacted(res, statusForError(error), error)
+        }
+      }
+    },
+    {
+      path: `${TRANSFER}/list`,
+      methods: ['GET'],
+      handler: async (req, res) => {
+        if (req.method !== 'GET') return methodNotAllowed(res)
+        try {
+          const url = new URL(req.url || '/', 'http://localhost')
+          // Optional `?hostId=`: the panel shows the whole queue, a per-device
+          // section shows one host. Filtering is presentation, so it stays here
+          // instead of becoming a `list()` argument the manager does not need.
+          const hostId = String(url.searchParams.get('hostId') || '').trim()
+          const tasks = transfer.list()
+          const rows = Array.isArray(tasks) ? tasks : []
+          const picked = hostId ? rows.filter((task) => task?.hostId === hostId) : rows
+          return sendJson(res, 200, {
+            ok: true,
+            tasks: picked.map((task) => redactTask(task))
+          })
+        } catch (error) {
+          return sendRedacted(res, 400, error)
+        }
+      }
+    },
+    {
+      path: `${TRANSFER}/cancel`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          const body = await readBody(req)
+          const id = String(body?.id || '').trim()
+          if (!id) throw new Error('缺少任务 id')
+          const task = transfer.cancel(id)
+          if (!task) throw goneError()
+          return respond(res, task)
+        } catch (error) {
+          return sendRedacted(res, statusForError(error), error)
+        }
+      }
+    },
+    {
+      // W4c-2 retry: `{id}` -> `{ok:true, task:<snapshot of the NEW task>}`, and
+      // the snapshot key is `task` (same as enqueue/status), never `job`.
+      //
+      // The four answers, all decided in `TransferManager.retry()`:
+      //   * 200 + new snapshot — the task failed or was cancelled and still owns
+      //     uncommitted items; the new record resumes each one from its `.part`.
+      //   * 200 + the *original* snapshot — the task is `done` (or has nothing
+      //     left to resume). A no-op, the same shape `cancel` answers a terminal
+      //     task with, so a double click cannot fork a second task.
+      //   * 404 `transfer-not-found` — an unknown or expired id; the one hint
+      //     name is "enqueue it again" (`goneError`, shared with status/cancel).
+      //   * 409 `transfer-busy` — the task is still `queued`/`running` (wait for
+      //     it or cancel it first), or the queue is at `maxTasks`.
+      // A body without `id` stays a 400 request error, as in `cancel`.
+      path: `${TRANSFER}/retry`,
+      methods: ['POST'],
+      handler: async (req, res) => {
+        if (req.method !== 'POST') return methodNotAllowed(res)
+        try {
+          const body = await readBody(req)
+          const id = String(body?.id || '').trim()
+          if (!id) throw new Error('缺少任务 id')
+          const task = await transfer.retry(id)
+          if (!task) throw goneError()
+          return respond(res, task)
+        } catch (error) {
+          return sendRedacted(res, statusForError(error), error)
+        }
+      }
+    }
+  ]
+  return routes.map(({ path, methods, handler }) => ({ kind: 'exact', path, methods, handler }))
+}
+
+/**
+ * Convenience adapter for the split route carrier, matching the other route
+ * modules: `registerFilesRoutes({ ...register, core, editor, transfer, ctx })`.
+ * The declared `methods` are forwarded as the third argument so an extended
+ * `route(path, handler, methods)` keeps the exact GET/POST surface on both
+ * carriers; a two-argument helper still works (handlers answer 405 for a wrong
+ * verb).
+ */
+export function registerFilesRoutes(register = {}) {
+  const routes = createFilesRoutes(register)
+  if (typeof register.route === 'function') {
+    for (const item of routes) register.route(item.path, item.handler, item.methods)
+  }
+  return routes
+}

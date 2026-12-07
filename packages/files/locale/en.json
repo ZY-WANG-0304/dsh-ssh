@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Remote files",
+    "description": "Browses, previews and edits files on a device over SSH: the Host half serves 21 /ssh-remote file routes (remote browsing, local picker, preview/download, and a transfer queue with resume) through the core files API, and a local-editor bridge syncs an edited copy back. Needs the @looooong/dsh-ssh-core service and stays dormant when that service is missing or incompatible. Do not enable it together with the files UI of the aggregate @looooong/dsh-ssh package.",
+    "detail": "docs/DETAIL.md"
+  }
+}

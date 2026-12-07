@@ -37,6 +37,22 @@ function createState(extra = {}) {
   }
 }
 
+test('SDK boot preparation failures cool down the runtime, but stale protocol boot errors do not', async () => {
+  const bridge = createBridge()
+  const state = createState({ running: true })
+  bridge.failTurn = () => { state.calls.push('fail-turn') }
+  bridge.bootSdk = async () => { throw new Error('headless profile setup failed') }
+  assert.equal(await bridge.sdkTurn(state, { text: 'hello' }), false)
+  assert.equal(state.sdkFailed, true)
+  assert.ok(state.sdkRetryAt > Date.now())
+  assert.deepEqual(state.calls, ['kill'])
+
+  const stale = createState({ running: true })
+  bridge.bootSdk = async () => { throw new Error('protocol version mismatch') }
+  assert.equal(await bridge.sdkTurn(stale, { text: 'hello' }), false)
+  assert.notEqual(stale.sdkFailed, true)
+})
+
 test('a prompt refused before it was queued is repaired and delivered once', async () => {
   const bridge = createBridge()
   const state = createState()
@@ -343,6 +359,108 @@ test('a journaled runtime with several owners is replaced', async () => {
   const state = createState({ sdk: { ready: true } })
   await bridge.bootSdk(state)
   assert.deepEqual(state.calls, ['profile', 'launch', 'tail', 'handshake:resume'])
+})
+
+test('SDK boot diagnostics correlate bounded phases without private identifiers', async () => {
+  const logs = []
+  const bridge = createRawBridge()
+  bridge.log = (_level, message) => logs.push(message)
+  bridge.sdkHandshake = async (state, options) => {
+    bridge.sdkDiagnostic(state, 'initialize')
+    if (options?.resume) bridge.sdkDiagnostic(state, 'resume')
+  }
+  const state = createState({ localSessionId: 'private-session', workspace: { id: 'private-workspace', name: 'private-name' } })
+  const sdk = await bridge.bootSdk(state)
+  assert.match(sdk.bootAttempt, /^[a-f0-9]{8}$/u)
+  const diagnosticLines = logs.filter((line) => line.startsWith('bridge: sdk diagnostic '))
+  assert.ok(diagnosticLines.length >= 5)
+  for (const phase of ['profile', 'launch', 'tail', 'initialize', 'resume', 'ready']) {
+    assert.ok(diagnosticLines.some((line) => line.includes(`stage=${phase}`)), `missing ${phase} stage`)
+  }
+  assert.ok(diagnosticLines.every((line) => /pending=\d+ handshakePending=(?:true|false) ownsAttempt=(?:true|false)/u.test(line)))
+  const serialized = diagnosticLines.join('\n')
+  for (const secret of ['private-session', 'private-workspace', 'private-name']) assert.ok(!serialized.includes(secret))
+})
+
+test('sdkCall diagnostics mark handshake pending and report completion count', async () => {
+  const logs = []
+  const bridge = createBridge()
+  bridge.log = (_level, message) => logs.push(message)
+  let finishWrite
+  bridge.sdkWrite = () => new Promise((resolve) => { finishWrite = resolve })
+  const state = createState({ sdk: { bootAttempt: '0123abcd' }, sdkPending: new Map() })
+  const call = bridge.sdkCall(state, 'initialize', {}, 1000)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(logs.some((line) => line.includes('stage=initialize') && line.includes('pending=1 handshakePending=true')))
+  const id = [...state.sdkPending.keys()][0]
+  bridge.consumeFrame(state, { jsonrpc: '2.0', id, result: {} })
+  await call
+  assert.ok(logs.some((line) => line.includes('pending=0 handshakePending=false')))
+  finishWrite?.()
+})
+
+test('a late response remains attributed to its original SDK attempt', async () => {
+  const logs = []
+  const bridge = createBridge()
+  bridge.log = (_level, message) => logs.push(message)
+  let resolveWrite
+  bridge.sdkWrite = () => new Promise((resolve) => { resolveWrite = resolve })
+  const oldSdk = { bootAttempt: 'old0beef' }
+  const state = createState({ sdk: oldSdk, sdkPending: new Map() })
+  const call = bridge.sdkCall(state, 'initialize', {}, 1000)
+  await new Promise((resolve) => setImmediate(resolve))
+  const id = [...state.sdkPending.keys()][0]
+  const currentSdk = { bootAttempt: 'new0beef' }
+  state.sdk = currentSdk
+  bridge.consumeFrame(state, { jsonrpc: '2.0', id, result: {} })
+  await call
+  const late = logs.filter((line) => line.startsWith('bridge: sdk diagnostic ')).at(-1)
+  assert.match(late, /attempt=old0beef/u)
+  assert.match(late, /ownsAttempt=false/u)
+  assert.ok(!late.includes('new0beef'))
+  resolveWrite?.()
+})
+
+test('SDK boot failure keeps its short attempt and last bounded stage', async () => {
+  const logs = []
+  const bridge = createRawBridge({
+    async ensureSdkProfile() { throw new Error('private raw failure') }
+  })
+  bridge.log = (_level, message) => logs.push(message)
+  const state = createState({ sdkPending: new Map() })
+  await assert.rejects(bridge.bootSdk(state), /private raw failure/u)
+  const failure = logs.filter((line) => line.startsWith('bridge: sdk diagnostic ')).at(-1)
+  assert.match(failure, /attempt=[a-f0-9]{8} stage=profile/u)
+  assert.match(failure, /pending=0 handshakePending=false ownsAttempt=true/u)
+  assert.ok(!failure.includes('private raw failure'))
+})
+
+test('killSdk records a static reason and whether it still owns the attempt', async () => {
+  const logs = []
+  const bridge = createRawBridge({
+    async sdkOwnerPids() { return [] },
+    sdkPaths() { return { pidFile: '/private/path/pid', lockFile: '/private/path/lock' } }
+  })
+  bridge.log = (_level, message) => logs.push(message)
+  const sdk = { bootAttempt: '89abcdef', pidFile: '/private/path/pid', lockFile: '/private/path/lock' }
+  const state = createState({ sdk, sdkPending: new Map() })
+  await bridge.killSdk(state, 'model-change')
+  const record = logs.find((line) => line.startsWith('bridge: sdk teardown '))
+  assert.match(record, /reason=model-change/u)
+  assert.match(record, /pending=0 handshakePending=false ownsAttempt=true/u)
+  assert.ok(!record.includes('/private/path'))
+  assert.equal(state.sdk, null)
+
+  const runtimeState = createState({ sdk: { bootAttempt: '7654abcd', pidFile: '/private/path/pid', lockFile: '/private/path/lock' }, sdkPending: new Map() })
+  await bridge.killSdk(runtimeState, 'workspace-runtime-change')
+  const runtimeRecord = logs.filter((line) => line.startsWith('bridge: sdk teardown ')).at(-1)
+  assert.match(runtimeRecord, /attempt=7654abcd reason=workspace-runtime-change/u)
+
+  const profileState = createState({ sdk: { bootAttempt: 'abcd7654', pidFile: '/private/path/pid', lockFile: '/private/path/lock' }, sdkPending: new Map() })
+  await bridge.killSdk(profileState, 'workspace-profile-change')
+  const profileRecord = logs.filter((line) => line.startsWith('bridge: sdk teardown ')).at(-1)
+  assert.match(profileRecord, /attempt=abcd7654 reason=workspace-profile-change/u)
+  assert.doesNotMatch(profileRecord, /reason=cleanup/u)
 })
 
 test('a write into a FIFO nobody reads fails fast instead of hanging', async () => {

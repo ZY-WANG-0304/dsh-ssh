@@ -1,0 +1,4 @@
+# Transitional Host-core bundle. Enable only when the legacy Host row is disabled.
+- insert:
+    - id: '@looooong/dsh-ssh-core'
+      name: '@looooong/dsh-ssh-core'

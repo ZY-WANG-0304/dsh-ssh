@@ -1,19 +1,21 @@
-// Regression coverage for the Desktop carrier adapter.
-//
-// `connectionRoute()` is the only code that survives both carriers (`webServer`
-// in the browser, `connection.fetch` in the desktop app), so it reaches for names
-// that live in other modules: `MAX_BODY_BYTES` from ./routes/support.js and
-// `Readable` from node:stream. That distance is exactly how the `Readable`
-// import went missing when routes.js was split into lib/routes/*: the adapter
-// kept calling `Readable.from` while the import stayed behind. With it missing,
-// every desktop API call rejected and the client only showed a plain HTTP 400.
+// `connectionRoute()` is shared by the Web carrier and Desktop connection API.
+// It depends only on node:stream and the neutral `http-constants.js` module;
+// the body cap is re-exported from legacy `routes/support.js` for compatibility.
 // These tests drive the adapter with real Request objects, so a dangling
 // identifier fails here with its own error instead of a blank 400 in the app.
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { connectionRoute } from '../lib/routes.js'
-import { MAX_BODY_BYTES } from '../lib/routes/support.js'
+import { readFileSync } from 'node:fs'
+import { connectionRoute } from '../lib/connection-route.js'
+import { connectionRoute as legacyConnectionRoute } from '../lib/routes.js'
+import { MAX_BODY_BYTES } from '../lib/http-constants.js'
+import { MAX_BODY_BYTES as legacyMaxBodyBytes } from '../lib/routes/support.js'
+
+test('legacy exports retain the same adapter and body-cap bindings', () => {
+  assert.equal(legacyConnectionRoute, connectionRoute)
+  assert.equal(legacyMaxBodyBytes, MAX_BODY_BYTES)
+})
 
 const PATH = '/ssh-remote/x'
 
@@ -126,4 +128,57 @@ test('the desktop route keeps the /api prefix and the verbs the route declares',
   assert.deepEqual(route.methods, ['DELETE'])
   assert.equal(route.requestBody, 'buffered')
   assert.deepEqual(adapter(async (req, res) => res.end('')).methods, ['GET', 'POST'], 'no declared verbs falls back to the two the plugin uses')
+})
+
+// Split feature routes must be able to answer HTTP requests without dragging in
+// native/local/targets/SSH/route concerns, so the neutral helpers live in their
+// own module. The dependency set is the whole point of the extraction, so it is
+// pinned here rather than left to review.
+const NEUTRAL_HELPERS = 'lib/http-routes.js'
+const ALLOWED_NEUTRAL_DEPS = ['./http-constants.js', './errors.js']
+
+function sourceOf(relative) {
+  return readFileSync(new URL(`../${relative}`, import.meta.url), 'utf8')
+}
+
+function staticSpecifiers(source) {
+  const specifiers = []
+  for (const match of source.matchAll(/\bfrom\s*'([^']+)'/gu)) specifiers.push(match[1])
+  for (const match of source.matchAll(/^\s*import\s*'([^']+)'/gmu)) specifiers.push(match[1])
+  return specifiers
+}
+
+test('lib/http-routes.js depends only on the neutral constants and errors modules', () => {
+  const source = sourceOf(NEUTRAL_HELPERS)
+  assert.deepEqual(
+    [...new Set(staticSpecifiers(source))].sort(),
+    [...ALLOWED_NEUTRAL_DEPS].sort(),
+    'the neutral helper module may only import http-constants.js and errors.js'
+  )
+  assert.doesNotMatch(source, /\bimport\s*\(/u, 'no dynamic import: it would hide a heavy dependency')
+  assert.doesNotMatch(source, /\brequire\s*\(/u, 'this is an ESM module')
+})
+
+test('lib/routes/support.js re-exports the neutral helpers instead of redefining them', () => {
+  const source = sourceOf('lib/routes/support.js')
+  const reExport = source.match(/export\s*\{([^}]*)\}\s*from\s*'\.\.\/http-routes\.js'/u)
+  assert.ok(reExport, 'support.js must re-export the helpers from ../http-routes.js')
+  const names = reExport[1].split(',').map((name) => name.trim()).filter(Boolean)
+  assert.deepEqual(names.sort(), ['MAX_BODY_BYTES', 'readBody', 'sendError', 'sendJson'])
+  assert.doesNotMatch(
+    source,
+    /\b(?:export\s+)?(?:async\s+)?function\s+(?:readBody|sendJson|sendError)\b/u,
+    'the helper bodies moved to http-routes.js; a local copy would silently diverge'
+  )
+})
+
+test('the legacy support.js exports are the same bindings as the neutral module', () => {
+  // Identity, not just equal behaviour: route modules import through support.js,
+  // so both paths must resolve to one implementation.
+  return import('../lib/http-routes.js').then((neutral) => import('../lib/routes/support.js').then((support) => {
+    assert.equal(support.MAX_BODY_BYTES, neutral.MAX_BODY_BYTES)
+    assert.equal(support.readBody, neutral.readBody)
+    assert.equal(support.sendJson, neutral.sendJson)
+    assert.equal(support.sendError, neutral.sendError)
+  }))
 })

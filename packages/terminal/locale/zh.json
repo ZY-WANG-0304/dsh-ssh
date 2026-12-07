@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "远程终端",
+    "description": "在设备上打开远程 shell 会话：Host 半为每个终端持有一个 PTY，右侧栏的终端标签页用内置 xterm 显示画面。依赖 @looooong/dsh-ssh-core 服务；该服务缺失或版本不兼容时保持未启用。不要与 @looooong/dsh-ssh 聚合插件自带的终端界面同时启用。",
+    "detail": "docs/DETAIL.md"
+  }
+}

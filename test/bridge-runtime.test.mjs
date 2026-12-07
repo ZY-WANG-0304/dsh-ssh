@@ -103,10 +103,11 @@ test('a runtime switch retires the old sdk runner before the next boot', async (
     })
     const state = createState(workspace, { sdk: { ready: true, pidFile: '/tmp/pid' } })
     const events = []
-    bridge.killSdk = async (target) => {
-      events.push('kill')
+    bridge.killSdk = async (target, reason) => {
+      events.push(`kill:${reason}`)
       target.sdk = null
     }
+    bridge.log = (_level, message) => events.push(message)
     bridge.bootSdk = async (target) => {
       events.push(`boot:${target.workspace.dshVersion}`)
       target.sdk = { ready: true }
@@ -118,7 +119,7 @@ test('a runtime switch retires the old sdk runner before the next boot', async (
     }
     const returned = await bridge.runRemoteCompact(state)
     assert.equal(returned, null)
-    assert.deepEqual(events, ['kill', 'boot:0.2.2-rc.1', 'call:session/query'])
+    assert.deepEqual(events.filter((event) => event.startsWith('kill:') || event.startsWith('boot:') || event.startsWith('call:')), ['kill:workspace-runtime-change', 'boot:0.2.2-rc.1', 'call:session/query'])
     assert.equal(state.compactForwarding, false)
     assert.equal(state.remoteCompaction, null)
   } finally {

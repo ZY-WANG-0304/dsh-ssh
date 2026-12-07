@@ -1,0 +1,4 @@
+# Standalone Client UI package. Legacy Host services remain in @looooong/dsh-ssh.
+- insert:
+    - id: '@looooong/dsh-ssh-client'
+      name: '@looooong/dsh-ssh-client'

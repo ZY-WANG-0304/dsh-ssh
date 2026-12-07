@@ -1,0 +1,4 @@
+# Optional remote files feature. It consumes the shared core service and owns no transport.
+- insert:
+    - id: '@looooong/dsh-ssh-files'
+      name: '@looooong/dsh-ssh-files'

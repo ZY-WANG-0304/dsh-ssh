@@ -303,6 +303,21 @@ test('the poll loop long-polls foreground tabs and short-polls hidden ones outsi
   assert.match(VIEW, /function terminalFetchJson\(method, path, body, options = \{\}\)/u)
 })
 
+test('the poller subscriber set is iterated as a Set, never with an Array-only method', () => {
+  // `terminalCreatePoller` stores `subscribers: new Set()`. Calling `.some()` on
+  // that Set threw `TypeError: poller.subscribers.some is not a function` on the
+  // very first attach, so no terminal ever got a long poll. Pin both halves: the
+  // container stays a Set and the foreground check spreads it first.
+  assert.match(VIEW, /subscribers: new Set\(\)/u)
+  assert.equal(VIEW.includes('subscribers.some('), false, 'Set.prototype.some does not exist: spread the Set before .some()')
+  const foreground = extractFunction(VIEW, 'terminalPollerForeground')
+  assert.match(foreground, /\[\.\.\.poller\.subscribers\]\.some\(/u)
+  // The built bundle is the thing that ships, so it must carry the same shape.
+  const bundle = readFileSync(join(here, '..', 'lib', 'client.js'), 'utf8')
+  assert.equal(bundle.includes('subscribers.some('), false, 'the built bundle must carry the spread, not the bare Set call')
+  assert.match(bundle, /\[\.\.\.poller\.subscribers\]\.some\(/u)
+})
+
 test('reconnects back off 1s..10s and correct output with a snapshot first', () => {
   assert.match(VIEW, /const TERMINAL_RECONNECT_DELAYS = \[1000, 2000, 4000, 8000, 10000\]/u)
   assert.match(VIEW, /t\('terminal\.reconnecting'\)/u)

@@ -1,6 +1,6 @@
 # dsh-ssh 仓库工作规则（AGENTS.md）
 
-本文件是**永久规则**，适用于本仓库所有 agent、所有版本。当前版本（0.5.0）的详细契约在 `docs/0.5.0-spec.md`（A–Q 章），功能范围以它为准；本文件管“怎么做”，规格管“做什么”。
+本文件是**永久规则**，适用于本仓库所有 agent、所有版本。当前版本（0.5.0）的详细契约在 `docs/0.5.0-spec.md`（A–Q 章），功能范围以它为准；本文件管“怎么做”，规格管“做什么”。多插件拆分边界见 `docs/plugin-architecture.md`。
 
 > 仓库根 = `dsh-ssh-remote/`。workspace 根 = 它的上一级（`D:\deepseek workspace\dsh-ssh`）。命令默认在仓库根执行。
 
@@ -145,3 +145,17 @@ dsh-ssh-remote/
 - 每个任务完成时附：命令与结果、bundle 变化、影响面、未覆盖风险。
 - 最终统一验收按 `docs/0.5.0-spec.md` §W 执行；中途不要求用户分段验收。
 - 不执行 `npm publish`、`git push`、`npm install`；`e2e:*`/`pack:check` 只在集成/发布阶段由 root 派发。
+
+## 12. 多插件架构规则
+
+本仓库必须按一个 monorepo、多套可独立启用 DSH 插件包演进。完整边界和迁移步骤见 `docs/plugin-architecture.md`。
+
+- `@looooong/dsh-ssh` 保留为兼容入口和聚合包；拆分包覆盖完整功能前，不把它改成空壳，不改现有路由前缀、状态文件、远端协议、CLI 命令或已推送 tag。
+- 当前已有迁移占位包为 `packages/host-core`（`@looooong/dsh-ssh-core`）、`packages/client`（`@looooong/dsh-ssh-client`）、`packages/terminal` 和 `packages/files`；它们的 Host 侧与 files 的 Client 半均已落地（见下），但都还没有真实 profile 独立安装/激活验收，因此仍不代表可以替代聚合包。host-core 已改为组合 shared runtime + 最小 v1 facade，不再委托完整 legacy Host apply，并**已同时提供 `terminal` 与 `files` 两个 capability**（`capabilities` 由适配器是否传入决定：传了就是 `{"terminal":true,"files":true}`，没传 files 适配器才是 `{"terminal":true,"files":false}`——`files: false` 是能力缺失时的降级值，不是当前默认值）：terminal 侧是 `terminal-access.js` 私有 PTY 适配器，files 侧是 `files-access.js` 私有适配器 + `sftp-primitives.js`，两者都经 facade 只读透传。core 还**自己持有 `/ssh-remote/jobs`**（`jobs-route.js`，按契约 §18 决策 1 归 core 而非 files），core 自有路由数 = 1。`packages/client` 仍是完整 monolith UI（从根 `lib/client/*.js` 拼出，只换 Loader module id）。三个包（host-core、terminal、files）对根 `lib/` 的依赖已改为包内生成式 `vendor/`：`scripts/vendor-packages.mjs` 从各包显式入口清单求根 `lib/` 的传递闭包，按与 `lib/` 相同的相对布局生成；每个 vendored 文件 = 一行 ASCII banner + 与源文件逐字节相同的正文；改了根 `lib/` 后要在对应包目录跑 `npm run vendor` 重新生成，`test/vendor-freshness.test.mjs` 逐字节校验防漂移；当前共 35 个文件（host-core 29、terminal 3、files 3）。terminal 的 Host 侧（`manager.js` PTY 管理器 + 7 条 `/ssh-remote/terminal` routes，经 `core.routes.register('@looooong/dsh-ssh-terminal', …)` 注册）与 Client 侧（`client/` 10 个分片 → 自包含 `client.js`，唯一 Loader module，右侧栏 tab + xterm 视图 + 轮询调度器）均已迁移。files 的 Host 侧也已迁移、**不再是 dormant no-op**：`editor.js` 是 `lib/editor.js` 的移植、`transfer.js` 是 `lib/transfer.js` 的移植、`routes.js` 是 21 条 `/ssh-remote/{remote,local,files,transfer}` 路由的移植（**不含 `/jobs`**）、`index.js` 是与 terminal 同形的入口（按 capability 接线，以冻结 owner id `@looooong/dsh-ssh-files` 注册）。terminal 与 files 都已带 `locale/en.json`、`locale/zh.json`、`icon.svg`、`docs/DETAIL.md`、`docs/preview.svg` 展示资源与对应 scaffold 测试。files 的 **Client 半也已迁移**：`packages/files/client/` 18 个分片 → 自包含 classic-script `packages/files/client.js`（215,575 B / 4,359 行，唯一 Loader module `@looooong/dsh-ssh-files`），注册 2 个 tab 类型（`ssh-remote-files`/`ssh-remote-file`）与 4 个 sidebar slot（`sidebar.right.pane.tab` 与 `sidebar.right.pane.tab.title` 各 2 个）以及文件 tab 关闭处理器，提供客户端服务 `sshRemoteFiles`（`open`/`parseAddress`/`address`）并导出 `open`，由 `test/files-client-static.test.mjs`（14）与 `test/files-client.test.mjs`（11）覆盖。**保留的真实限制**：① split 模式下 files 还没有 UI 入口——聚合里调用 `openWorkspaceFiles` 的侧栏按钮在 `50-panel-store.js`、`86-row-decoration.js`（属聚合桶，split 不加载），目前只能由宿主调用导出的 `open` / 客户端服务；② 拆分包拿不到后端平台推送，`useBackendPlatform()` 恒返回 `''`，`supportsWsl()` 只能退回浏览器 UA 判断，与聚合不等价；③ files 只搬了 `pollFailure` 链，没搬 W9-2 的全局 unhandled 监听/提示；④ 三个包都没有真实 profile 独立安装/激活验收（结论来自单测、静态门禁与 vm 沙箱）。
+- 目标能力包沿用已有的 core、terminal、files 名称，另规划 devices、workspaces、forwards。`@looooong/dsh-ssh-client` 是迁移期独立 Client 包；其终态职责待 root 决策，当前架构文档只记录占位现状和待定事项。不得把它视为 core Host 或其他 feature package 的替代品。core 提供状态、凭据、SSH/Target、远端运行时和公共错误/API；功能包依赖 core，core 不依赖功能包。
+- 在实现或调整占位包依赖前，先统一 service name、API contract、必需/可选依赖与激活顺序；占位代码中的临时 service key 不构成正式接口。
+- 同一个 profile 只能运行 legacy 单体或 split 组合中的一种。禁止同时激活旧单体和拆分包，以免重复路由、轮询、原生 workspace 投影、Agent hook 或状态写入。
+- 每个独立包必须有自己的 bundle patch、唯一 Loader row、Host 生命周期和 cleanup；有 UI 时还必须有唯一 Client module、locale、图标/详情资源和明确 slot owner。不得依赖另一个包的 Client 词法变量、DOM 或 stylesheet。
+- 跨包协作只能通过显式、最小、可版本化的 Host service/事件/slot contract；不得直接访问其他包的 manager 私有 Map 或 Store 可变字段。服务提供者和消费者的 isolate realm 必须一致，具体运行时 API 在实现前通过 Inspect 或已安装源码核实。
+- 拆包必须先抽 core facade，再落地已有 terminal、files 包，然后迁移 devices；forwards 包可在 core contract 稳定后按独立任务加入，workspaces/bridge 最后迁移。每个阶段保留兼容行为、路由清单、状态 schema 和 disposer 测试。
+- 没有失败复现、API 契约和 root 任务授权时，不得改写 package 结构、构建脚本或客户端分片编号；`lib/client.js` 只能由构建生成，不能手改。

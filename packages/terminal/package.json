@@ -1,0 +1,61 @@
+{
+  "name": "@looooong/dsh-ssh-terminal",
+  "version": "0.1.0",
+  "description": "Optional terminal capability package for the dsh-ssh remote workspace plugin",
+  "license": "MIT",
+  "author": "longguanhong0755",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/longguanhong0755/dsh-ssh.git",
+    "directory": "packages/terminal"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "manager.js",
+    "routes.js",
+    "client.js",
+    "client",
+    "cordis.patch.yml",
+    "README.md",
+    "scripts/build-client.mjs",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "vendor"
+  ],
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "vendor": "node ../../scripts/vendor-packages.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@looooong/dsh-ssh-core": ">=0.1.0 <0.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@looooong/dsh-ssh-core": {
+      "optional": true
+    }
+  }
+}

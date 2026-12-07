@@ -1,0 +1,1 @@
+![The files pane: a file tree on the left with folders and files, and on the right an open file above a transfer queue with two progress bars, one download and one upload, with direction arrows](preview.svg)

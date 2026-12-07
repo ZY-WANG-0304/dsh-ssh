@@ -1,0 +1,1 @@
+![The right-sidebar terminal tab: a sidebar strip with a device list on the left, and on the right a tab row with the terminal tab selected above a dark terminal body showing a shell prompt and command output](preview.svg)
