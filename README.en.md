@@ -86,7 +86,7 @@ The answer is generated remotely and appears locally word by word, as smooth as 
 - **Quick connect**: opened from the search icon in the sidebar title row; it searches devices, workspaces, forwards and common commands, and remembers recent picks. The command is `sshRemote.quickConnect` in the command palette and **ships with no default keybinding** (bind it in the DSH shortcut settings if you want one).
 - **Import and multiple routes**: search, preview and multi-select from `~/.ssh/config`; one device can keep several address/account routes and fail over in order.
 - **Native integration**: sidebar title, hover, copy and aria all carry the remote path; the workspace menu is a native menu, and native rename and delete still work.
-- **Errors and diagnostics**: connection failures carry a stage and a next action; diagnostics read environment, runtime, service, fingerprint and recent logs without writing anything.
+- **Errors and diagnostics**: connection failures carry a stage and a next action; diagnostics read environment, runtime, service, fingerprint and the last 40 lines of the remote service log without writing anything; the device page can also expand **recent logs**, the on-host event ring the plugin keeps (up to 20 lines, redacted).
 - **Stability (beta.2)**: the bridge has a single reader and a sequence watermark; a killed process settles an open turn within a second; a transport drop no longer fails the turn; polling stops while the page is hidden.
 
 ---
@@ -261,13 +261,17 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 ```bash
 git clone https://github.com/longguanhong0755/dsh-ssh
 cd dsh-ssh
+npm run check     # repository-wide syntax gate, faster than verify
 npm test          # unit and regression tests, plain node:test, no framework
-npm run verify    # what CI runs: parse, tests, error table, styles, client bundle, tarball
+npm run verify    # what CI runs: 10 gates (syntax, error table, styles, bundle/package freshness + budgets, fire-and-forget, timers, tests, tarball)
+npm run e2e:fake  # hermetic fake-SSH end-to-end, 15 scenarios, no real host
 ```
 
 The UI is split into part files under `lib/client/` that are concatenated in filename order into `lib/client.js` (a classic script, no bundler). After editing any part, run `npm run build:client` before committing; `npm run verify` fails and restores the file when the bundle is stale. The first line of every part is always `// part: <name> -- <what it owns>`.
 
-Two rules the scripts enforce: a new error code must be regenerated into `docs/errors.md` with `npm run docs:errors`, and a new style class must actually exist in a style part (`npm run styles` catches a changed reference without a changed selector).
+The repository also contains the split plugin packages under `packages/` (core, terminal, files). Their Host/Client sources live in the package directories and each generated `client.js` is rebuilt by the package-local build script and has a size cap; `npm run verify` rebuilds every package bundle into a temp directory and byte-compares it.
+
+Three rules the scripts enforce: a new error code must be regenerated into `docs/errors.md` with `npm run docs:errors`; a new style class must actually exist in a style part (`npm run styles` checks both directions, including dead selectors); and a new UI string must be added in both languages (the i18n parity and client-key coverage tests), without editing the base dictionary shards directly.
 
 ---
 

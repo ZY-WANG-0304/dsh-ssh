@@ -24,11 +24,19 @@ function harness() {
     load: () => load.promise,
     host: (id) => store.hosts.find((host) => host.id === id),
     async patchHost(id, patch) { events.push(['patch', id, patch.activeRouteId]) },
-    async removeHost() {}
+    async removeHost() {},
+    async save() {},
+    async dispose() { events.push(['store-dispose']) }
   }
   class Store { constructor() { return store } }
+  class AsyncLocalStorage { getStore() { return undefined } run(_store, fn) { return fn() } }
   class Pool { constructor(options) { if (options?.onRouteChanged) onRouteChanged = options.onRouteChanged } dispose() { events.push(['pool-dispose']) } }
-  class Manager { async syncAllPlugins() { events.push(['plugin-sync']); return { available: true, rows: [] } } dispose() { events.push(['manager-dispose']) } }
+  class Manager {
+    async syncAllPlugins() { events.push(['plugin-sync']); return { available: true, rows: [] } }
+    async probeConnection() { return 'connected' }
+    async statusMany() { return [] }
+    dispose() { events.push(['manager-dispose']) }
+  }
   class Bridge { installLlmRouting() { events.push(['routing']); return true } async handleAgentCreated() { events.push(['agent-attach']) } dispose() { events.push(['bridge-dispose']) } }
   class Service { dispose() { return Promise.resolve() } list() { return [] } }
   const ctx = {
@@ -47,8 +55,14 @@ function harness() {
     TerminalManager: Service, ForwarderPool: Service, EditorManager: Service, TransferManager: Service,
     SessionBridge: Bridge, createRoutes: () => [], registerTransports: () => () => events.push(['routes-dispose']),
     reconcileNativeWorkspaces: async () => { events.push(['native']); return { available: true, rows: [] } },
+    clearLocalPathCache: () => events.push(['clear-local-path-cache']),
+    AsyncLocalStorage,
     createVisibilityPoll: () => ({ start: () => events.push(['poll-start']), dispose: () => events.push(['poll-dispose']) }),
     readBody: async () => ({}), sendJson() {}, clampPollInterval: () => 5000, errorText: (error) => String(error),
+    // 0.6.0 SEC-08：apply() 现在通过 createPluginLog 打日志；本 harness 只测
+    // timer/生命周期，不测日志内容，这里给一个吞掉的 sink 即可（日志本身由
+    // test/0.6.0-security-log.test.mjs 与 test/0.6.0-sandbox-harness.test.mjs 覆盖）。
+    createPluginLog: () => () => {},
     setTimeout: fakeTimer, clearTimeout: (handle) => timers.delete(handle),
     mkdir: async () => {}, writeFile: async () => {}, dirname: () => '', join: (...parts) => parts.join('/')
   }

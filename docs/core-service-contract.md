@@ -684,6 +684,7 @@ service.files = {
 
 - 构造入参与 `createTerminalAccess` 同形：`{ store, ssh, target, remote, ready, isRuntimeClosed, log }`。
 - 返回冻结对象：11 个远端方法 + `localScratchRoot` + `redactError` + `dispose`。
+- 0.6.0 迭代：SFTP 传输原语改为复用包内 vendor `sftp-io.js`（按连接复用的共享通道 + 窗口流水线读写，迁移自聚合侧 `lib/sftp-io.js`）；`sftp-primitives.js` 只保留薄封装与常量，不再维护第三份复制实现，调用方与冻结方法签名不变。
 - 内部封装四件事，都不出现在 facade 上：
   1. **host 解析**：`hostId → store.host(id)`，拿到完整记录后交给 SFTP/TargetPool，不把记录交出去。
   2. **路径解析**：搬 `lib/remote/runtime.js` 的 `resolveRemotePath` + `hostHome`（含 `homeCache`）进来，作为每个方法的内部前置步骤。
@@ -751,6 +752,6 @@ service.files = {
 
 ### 18.11 阶段边界与未验证
 
-（历史计划）先单独实现 Core private files adapter 和完全隔离的 tests（`HOME`、`USERPROFILE`、`DSH_HOME`、`ZCODE_HOME`），验证 host 解析、路径解析与 `homeCache`、三态分派、`definitive` 语义、stream close 幂等与 runtime close；之后再迁移 `EditorManager`/`TransferManager` 与 22 条路由，并同步 §9.2 的 owner 表与 `route-registry.js` 的 `OWNERS`。这两步均已完成：adapter 为 `files-access.js`/`sftp-primitives.js`，两个 manager 与 21 条路由在 `packages/files`，owner 表与 `OWNERS` 已同步（core 另持有 `/ssh-remote/jobs`，故 files 实际是 21 条而非 22 条）。manifest/locale/icon/detail 包资源已随包落地；files 的 Client 半已迁移：`packages/files/client/` 18 个分片 → 自包含 `packages/files/client.js`（215,575 B / 4,359 行，唯一 Loader module `@looooong/dsh-ssh-files`），注册 2 个 tab 类型与 4 个 sidebar slot、文件 tab 关闭处理器，提供客户端服务 `sshRemoteFiles` 并导出 `open`，由 `test/files-client-static.test.mjs`（14）与 `test/files-client.test.mjs`（11）覆盖。已知限制：split 模式暂无 UI 入口（聚合侧栏按钮在 `50-panel-store.js`/`86-row-decoration.js`）、`useBackendPlatform()` 恒空、未搬 W9-2 全局 unhandled 监听；仍缺真实 profile 激活验收。
+（历史计划）先单独实现 Core private files adapter 和完全隔离的 tests（`HOME`、`USERPROFILE`、`DSH_HOME`、`ZCODE_HOME`），验证 host 解析、路径解析与 `homeCache`、三态分派、`definitive` 语义、stream close 幂等与 runtime close；之后再迁移 `EditorManager`/`TransferManager` 与 22 条路由，并同步 §9.2 的 owner 表与 `route-registry.js` 的 `OWNERS`。这两步均已完成：adapter 为 `files-access.js`/`sftp-primitives.js`，两个 manager 与 21 条路由在 `packages/files`，owner 表与 `OWNERS` 已同步（core 另持有 `/ssh-remote/jobs`，故 files 实际是 21 条而非 22 条）。manifest/locale/icon/detail 包资源已随包落地；files 的 Client 半已迁移：`packages/files/client/` 18 个分片 → 自包含 `packages/files/client.js`（190,429 B / 4,311 行；构建期按类名证据裁剪复制来的聚合样式，源分片仍与聚合逐字一致，产物上限 196,608 B，唯一 Loader module `@looooong/dsh-ssh-files`），注册 2 个 tab 类型与 4 个 sidebar slot、文件 tab 关闭处理器，提供客户端服务 `sshRemoteFiles` 并导出 `open`，由 `test/files-client-static.test.mjs`（14）与 `test/files-client.test.mjs`（11）覆盖。已知限制：split 模式暂无 UI 入口（聚合侧栏按钮在 `50-panel-store.js`/`86-row-decoration.js`）、`useBackendPlatform()` 恒空、未搬 W9-2 全局 unhandled 监听；仍缺真实 profile 激活验收。
 
 此契约未验证当前用户 profile 的 loader realm/组合，未启用新 package，不证明以下任何一项：`service.files` 在 live Host 中的真实调用；WSL/Docker 目标上 `stat -c` 的输出在非 GNU coreutils 环境（如 BusyBox）下是否同形；本机绝对路径交给 feature 之后脱敏是否仍然完整；实际 SSH/SFTP 文件读写、live Desktop/Web carrier、GUI、编辑与传输 end-to-end、host delete 收敛或完整 legacy↔split rollback。以上都需要实现阶段的独立验收，不能由本节推定。

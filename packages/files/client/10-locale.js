@@ -18,8 +18,12 @@
     const DICT = {
       zh: {
         'files.title': '文件',
-        'files.loading': '正在加载…',
-        'files.previewTitle': '文件预览',
+        // i18n-09: these three values were copied from an older aggregate
+        // dictionary and had drifted; they are now byte-identical to
+        // lib/client/10-i18n-zh.js and 11-i18n-en.js (see the cross-package gate
+        // in test/0.6.0-i18n2-opt.test.mjs).
+        'files.loading': '加载中…',
+        'files.previewTitle': '预览',
         'common.close': '关闭',
         'common.copy': '复制',
         'common.copied': '已复制',
@@ -35,7 +39,7 @@
       en: {
         'files.title': 'Files',
         'files.loading': 'Loading…',
-        'files.previewTitle': 'File preview',
+        'files.previewTitle': 'Preview',
         'common.close': 'Close',
         'common.copy': 'Copy',
         'common.copied': 'Copied',

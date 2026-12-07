@@ -92,7 +92,7 @@ export const ERROR_CATALOG = {
     retryable: true
   },
   'preflight-failed': {
-    hint: '按上面的检查项处理后再试：换 Linux 目标、清理磁盘、确认主目录可写，或改用「本机下载后上传」。',
+    hint: '按上面的检查项处理后再试：换 Linux 目标、清理磁盘、确认主目录可写，或改用「本地下载后上传」。',
     hintEn: 'Fix the failing checks first: a Linux target, free disk, a writable home, or download-locally mode.',
     retryable: true
   },
@@ -107,7 +107,7 @@ export const ERROR_CATALOG = {
     retryable: true
   },
   'runtime-registry-unreachable': {
-    hint: '远端访问不了 npm 镜像。把安装方式改成「本机下载后上传」，或换一个镜像地址。',
+    hint: '远端访问不了 npm 镜像。把安装方式改成「本地下载后上传」，或换一个镜像地址。',
     hintEn: 'The host cannot reach the npm registry. Switch to download-locally-then-upload, or change the mirror.',
     retryable: true
   },
@@ -188,6 +188,25 @@ export const ERROR_CATALOG = {
     hint: '保存前发现远端文件已被改过。重新打开或对比差异，确认要覆盖再保存。',
     hintEn: 'The remote file changed since it was opened. Reopen it or review the diff before overwriting it.',
     retryable: true
+  },
+  // 0.6.0 i18n: preview/edit paths raised these three in lib/editor.js and
+  // lib/routes/files-extra.js long before they had a catalog entry, so an
+  // English UI could only say "The request failed." None of them is fixed by a
+  // blind retry: the next step is to reopen or pick another path.
+  'file-missing': {
+    hint: '文件不存在或不可读。刷新目录，确认路径没有写错、文件也没被移走或删除。',
+    hintEn: 'The file does not exist or cannot be read. Refresh the folder and check the path, or that the file was not moved or deleted.',
+    retryable: false
+  },
+  'file-is-directory': {
+    hint: '这个路径是目录，不能当文件打开。进入目录后选择里面的文件。',
+    hintEn: 'That path is a folder, not a file. Open the folder and pick a file inside it.',
+    retryable: false
+  },
+  'edit-not-found': {
+    hint: '这次编辑会话已经结束（超时或已停止同步）。重新打开文件再编辑。',
+    hintEn: 'This edit session has ended (it timed out or syncing stopped). Reopen the file to edit it again.',
+    retryable: false
   },
   'editor-unavailable': {
     hint: '找不到设置里的本机编辑器。到设置里重新选一个可执行文件，或清空这一项改用系统默认程序。',
@@ -297,7 +316,9 @@ export const ERROR_CATALOG = {
   }
 }
 
-const PATTERNS = [
+// Exported for the regression gate in test/errors.test.mjs: every rule here
+// must have a sample message that classifies back to its own code.
+export const PATTERNS = [
   // 0.6.0 install-lock failures. Checked first: these messages also mention
   // ports/timeouts/permissions/disk, which the broad rules below would otherwise
   // claim. Release is matched before the other two so "release not confirmed"
@@ -360,6 +381,15 @@ const PATTERNS = [
   [/传输.*源文件.*(?:不存在|找不到|读不了|不可读)|transfer source[^.]{0,24}(?:missing|not found|unreadable)/iu, 'transfer-source-missing'],
   [/传输.*(?:源|目标|远端).*文件.*(?:已变|发生变化|被改)|transfer (?:source|target)[^.]{0,24}changed/iu, 'transfer-target-changed'],
   [/传输.*(?:不可写|不可读|没有[^。]{0,8}(?:读|写)权限)|transfer[^.]{0,24}permission denied/iu, 'transfer-permission-denied'],
+  // 0.6.0 i18n: the preview/edit producers' own wording (lib/editor.js,
+  // lib/routes/files-extra.js). Placed after the transfer block on purpose: a
+  // transfer message that names「传输」 stays transfer-source-missing instead of
+  // being claimed as a plain file-missing. Narrow otherwise too: "no such file"
+  // alone is how Node reports any missing path, so the rule needs the file /
+  // 编辑会话 subject to keep unrelated ENOENTs (anchors, temp files) bare.
+  [/(?:文件|file)[^。.]{0,24}(?:不存在|不可读|找不到|丢失|does not exist|is missing|not found|unreadable)/iu, 'file-missing'],
+  [/(?:该路径|这个路径|路径|path)[^。.]{0,8}(?:是目录|is a directory)|EISDIR/iu, 'file-is-directory'],
+  [/(?:编辑会话|edit session)[^。.]{0,24}(?:不存在|已结束|已过期|结束|not found|not exist|has ended|expired)/iu, 'edit-not-found'],
   [/EACCES|permission denied|权限不够/iu, 'runtime-permission'],
   [/ENOSPC|no space left|磁盘空间/iu, 'runtime-disk-low'],
   // 0.6.0: a malformed version is request input, checked before any npm call.

@@ -147,10 +147,35 @@
     }
 
     function Field(props) {
+      const generatedRef = useRef(null)
+      const labelRef = useRef(null)
+      if (generatedRef.current === null) generatedRef.current = `sshR-field-${Math.random().toString(36).slice(2, 10)}`
+      if (labelRef.current === null) labelRef.current = `${generatedRef.current}-label`
+      const rawChildren = Array.isArray(props.children) ? props.children : [props.children]
+      const firstIndex = rawChildren.findIndex((child) => child && typeof child === 'object' && child.props)
+      const first = firstIndex >= 0 ? rawChildren[firstIndex] : null
+      const fieldId = props.htmlFor || (first && first.props.id) || generatedRef.current
+      const labelId = labelRef.current
+      const hintId = props.hint ? `${fieldId}-hint` : null
+      const enhance = (child, isFirst) => {
+        if (!isFirst || !child || typeof child !== 'object' || !child.props) return child
+        const type = child.type
+        // Fragments and portals are not labelable nodes: leave them untouched.
+        if (typeof type === 'symbol') return child
+        const plain = type === 'input' || type === 'select' || type === 'textarea'
+        const next = { ...child.props }
+        if (!next.id) next.id = fieldId
+        if (hintId && !next['aria-describedby']) next['aria-describedby'] = hintId
+        if (!plain && props.label && !next['aria-labelledby']) next['aria-labelledby'] = labelId
+        const invalid = props.invalid == null ? next.invalid : props.invalid
+        if (invalid != null && next['aria-invalid'] == null) next['aria-invalid'] = invalid ? 'true' : 'false'
+        return h(type, next)
+      }
+      const enhanced = rawChildren.map((child, index) => enhance(child, index === firstIndex))
       return h('div', { className: 'sshR-field', style: props.style },
-        props.label ? h('label', { htmlFor: props.htmlFor || undefined }, props.label) : null,
-        props.children,
-        props.hint ? h('p', { className: joinClasses(['sshR-hint', props.hintClassName]) }, props.hint) : null
+        props.label ? h('label', { htmlFor: fieldId, id: labelId }, props.label) : null,
+        Array.isArray(props.children) ? enhanced : enhanced[0],
+        props.hint ? h('p', { id: hintId, className: joinClasses(['sshR-hint', props.hintClassName]) }, props.hint) : null
       )
     }
 
@@ -241,9 +266,58 @@
     }
 
     function ModalFallback(props) {
+      const cardRef = useRef(null)
+      const restoreRef = useRef(null)
+      // UI-A11Y-12 (fallback lane only): move focus into the card, keep Tab
+      // inside it, and hand focus back to the opener when the dialog closes.
+      useEffect(() => {
+        if (props.open === false) return undefined
+        restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+        const card = cardRef.current
+        if (card && typeof card.querySelector === 'function') {
+          const marked = card.querySelector('[data-autofocus="true"]')
+          const fallbackTarget = card.querySelector('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[href],[tabindex]')
+          const target = marked || fallbackTarget || card
+          if (target && typeof target.focus === 'function') target.focus()
+        }
+        return () => {
+          const previous = restoreRef.current
+          restoreRef.current = null
+          if (previous && typeof previous.focus === 'function') previous.focus()
+        }
+      }, [props.open])
       useEffect(() => {
         const onKey = (event) => {
-          if (event.key === 'Escape' && props.onClose) props.onClose()
+          if (event.key === 'Escape' && props.onClose) {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            props.onClose()
+            return
+          }
+          if (event.key !== 'Tab') return
+          const card = cardRef.current
+          if (!card || typeof card.querySelectorAll !== 'function') return
+          const focusables = [...card.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')]
+          if (focusables.length === 0) {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            if (typeof card.focus === 'function') card.focus()
+            return
+          }
+          const first = focusables[0]
+          const last = focusables[focusables.length - 1]
+          const active = typeof document === 'undefined' ? null : document.activeElement
+          const inside = Boolean(active && typeof card.contains === 'function' && card.contains(active))
+          if (!inside) {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            ;(event.shiftKey ? last : first).focus()
+            return
+          }
+          if (!event.shiftKey && active === last) {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            first.focus()
+          } else if (event.shiftKey && active === first) {
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            last.focus()
+          }
         }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
@@ -257,10 +331,12 @@
         }
       },
         h('div', {
+          ref: cardRef,
           className: joinClasses(['rem-dialog', 'rem-modal', props.wide ? 'wide' : null]),
           role: 'dialog',
           'aria-modal': 'true',
           'aria-label': title,
+          tabIndex: -1,
           style: props.width ? { width: `min(${props.width}px, calc(100vw - 2rem))`, maxWidth: `min(${props.width}px, calc(100vw - 2rem))` } : undefined
         },
           h('div', { className: 'rem-body' },
@@ -420,17 +496,44 @@
           className: props.className
         })
       }
+      // UI-A11Y-12: fallback tablist — one roving tab stop plus arrow/Home/End
+      // navigation, matching the shell's segmented control behaviour.
+      const fallbackListRef = useRef(null)
+      const fallbackSelected = options.findIndex((option) => option.value === props.value)
+      const onFallbackKeyDown = (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+        if (options.length === 0) return
+        event.preventDefault()
+        const buttons = fallbackListRef.current && typeof fallbackListRef.current.querySelectorAll === 'function'
+          ? [...fallbackListRef.current.querySelectorAll('button')]
+          : []
+        if (buttons.length === 0) return
+        const current = buttons.indexOf(typeof document === 'undefined' ? null : document.activeElement)
+        let next = 0
+        if (event.key === 'End') next = buttons.length - 1
+        else if (event.key === 'ArrowLeft') next = current <= 0 ? buttons.length - 1 : current - 1
+        else if (event.key === 'ArrowRight') next = (current + 1) % buttons.length
+        const target = buttons[next]
+        if (!target || target.disabled) return
+        if (typeof target.focus === 'function') target.focus()
+        const option = options[next]
+        if (option && option.value !== props.value && props.onChange) props.onChange(option.value)
+      }
       return h('div', {
+        ref: fallbackListRef,
         className: joinClasses(['rem-seg-tabs', props.className]),
         role: 'tablist',
-        'aria-label': props.label
-      }, options.map((option) => h('button', {
+        'aria-label': props.label,
+        onKeyDown: onFallbackKeyDown
+      }, options.map((option, index) => h('button', {
         key: option.value,
         type: 'button',
         role: 'tab',
         className: 'rem-seg-tab',
         title: option.title || undefined,
         'aria-selected': option.value === props.value ? 'true' : 'false',
+        'aria-controls': option.panelId || undefined,
+        tabIndex: option.value === props.value || (fallbackSelected < 0 && index === 0) ? 0 : -1,
         disabled: Boolean(option.disabled) || Boolean(props.disabled),
         onClick: () => { if (props.onChange) props.onChange(option.value) }
       }, option.label)))
@@ -467,12 +570,18 @@
       )
     }
 
-    async function copyText(text) {
+    async function copyText(text, options = {}) {
+      const silent = Boolean(options && options.silent)
       const value = text == null ? '' : String(text)
       if (!value) return false
+      const fail = () => {
+        if (!silent && typeof copyFailureNotice === 'function') copyFailureNotice()
+        return false
+      }
       if (DshUI && typeof DshUI.writeClipboard === 'function') {
         try {
-          return await DshUI.writeClipboard(value)
+          const ok = await DshUI.writeClipboard(value)
+          if (ok) return true
         } catch (error) {
           // fall through to the local lanes
         }
@@ -496,9 +605,9 @@
         area.select()
         const ok = document.execCommand('copy')
         document.body.removeChild(area)
-        return ok
+        return ok ? true : fail()
       } catch (error) {
-        return false
+        return fail()
       }
     }
 
@@ -516,7 +625,6 @@
       loader: [['path', { d: 'M21 12a9 9 0 1 1-6.219-8.56' }]],
       alert: [['path', { d: 'm21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3' }], ['path', { d: 'M12 9v4' }], ['path', { d: 'M12 17h.01' }]],
       info: [['circle', { cx: 12, cy: 12, r: 10 }], ['path', { d: 'M12 16v-4' }], ['path', { d: 'M12 8h.01' }]],
-      externalLink: [['path', { d: 'M15 3h6v6' }], ['path', { d: 'M10 14 21 3' }], ['path', { d: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6' }]],
       eye: [['path', { d: 'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0' }], ['circle', { cx: 12, cy: 12, r: 3 }]],
       gitBranch: [['line', { x1: 6, y1: 3, x2: 6, y2: 15 }], ['circle', { cx: 18, cy: 6, r: 3 }], ['circle', { cx: 6, cy: 18, r: 3 }], ['path', { d: 'M18 9a9 9 0 0 1-9 9' }]],
       eyeOff: [['path', { d: 'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49' }], ['path', { d: 'M14.084 14.158a3 3 0 0 1-4.242-4.242' }], ['path', { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143' }], ['path', { d: 'm2 2 20 20' }]],
@@ -526,9 +634,6 @@
       chevronLeft: [['path', { d: 'm15 18-6-6 6-6' }]],
       server: [['rect', { x: 2, y: 2, width: 20, height: 8, rx: 2, ry: 2 }], ['rect', { x: 2, y: 14, width: 20, height: 8, rx: 2, ry: 2 }], ['path', { d: 'M6 6h.01' }], ['path', { d: 'M6 18h.01' }]],
       cloud: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }]],
-      cloudOff: [['path', { d: 'M10.94 5.274A7 7 0 0 1 15.71 10h1.79a4.5 4.5 0 0 1 4.222 6.057' }], ['path', { d: 'M18.796 18.796A4.5 4.5 0 0 1 17.5 19H9a7 7 0 0 1-5.66-11.06' }], ['path', { d: 'm2 2 20 20' }]],
-      cloudAlert: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }], ['path', { d: 'M12 12v4' }], ['path', { d: 'M12 19h.01' }]],
-      cloudX: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }], ['path', { d: 'm15 11-4 4' }], ['path', { d: 'm11 11 4 4' }]],
       more: [['path', { d: 'M5 12h.01' }], ['path', { d: 'M12 12h.01' }], ['path', { d: 'M19 12h.01' }]],
       squareTerminal: [['path', { d: 'm7 11 2-2-2-2' }], ['path', { d: 'M11 13h4' }], ['rect', { width: 18, height: 18, x: 3, y: 3, rx: 2 }]],
       box: [['path', { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' }], ['path', { d: 'm3.3 7 8.7 5 8.7-5' }], ['path', { d: 'M12 22V12' }]],
@@ -539,7 +644,6 @@
       copy: [['rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }], ['path', { d: 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2' }]],
       power: [['path', { d: 'M12 2v10' }], ['path', { d: 'M18.4 6.6a9 9 0 1 1-12.77.04' }]],
       rotate: [['path', { d: 'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' }], ['path', { d: 'M3 3v5h5' }]],
-      scrollText: [['path', { d: 'M15 12h-5' }], ['path', { d: 'M15 8h-5' }], ['path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }], ['path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }]]
     }
 
     function Icon({ name, size = 14, className }) {

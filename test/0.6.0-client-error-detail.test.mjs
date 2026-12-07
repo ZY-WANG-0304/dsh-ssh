@@ -36,6 +36,9 @@ function harness(states = []) {
   const panelStore = { refresh: async () => {}, deleteHost: async () => {} }
   const context = {
     h, ErrorRow, t, panelStore,
+    // 53 now owns a paired copy override (disabled project action hint), and
+    // every part in the real bundle sees 10/11's dictionary object first.
+    DICT: { zh: {}, en: {} },
     useState: (initial) => [stateIndex < states.length ? states[stateIndex++] : initial, () => {}],
     useRef: (value) => ({ current: value }), useEffect: () => {}, useCallback: (fn) => fn,
     usePanelUiState: () => ({ sort: 'attention', search: '', selectedDeviceId: '', expandedAttention: false }),

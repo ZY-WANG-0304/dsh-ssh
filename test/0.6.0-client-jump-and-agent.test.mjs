@@ -135,7 +135,17 @@ const HOP_BLOCK = blockSource(API_FN, "if (data?.hop === 'jump') {")
 test('api() 的失败形状没变：code / reason / hint / retryable 照旧', () => {
   assert.match(API_FN, /failure\.code = data\?\.code \|\| ''/u)
   assert.match(API_FN, /failure\.reason = data\?\.reason \|\| ''/u)
-  assert.match(API_FN, /failure\.hint = \(document\.documentElement\.lang \|\| ''\)/u)
+  // 0.6.0 W2 i18n-02: the hint's language now follows the plugin language
+  // (12-i18n-lang's `isEnglishUi()`, wrapped by this part's
+  // `failureUiIsEnglish`), not the host page's `documentElement.lang`. What the
+  // old line really pinned stays pinned: the hint is still the failure's own
+  // step, and an English UI still prefers `hintEn` over the Chinese `hint`.
+  assert.match(API_FN, /failure\.hint = failureUiIsEnglish\(\)/u)
+  assert.match(API_FN, /\? \(data\?\.hintEn \|\| data\?\.hint \|\| ''\)/u, 'an English UI takes hintEn first')
+  assert.match(API_FN, /: \(data\?\.hint \|\| data\?\.hintEn \|\| ''\)/u, 'a Chinese UI takes hint first')
+  assert.match(API, /function failureUiIsEnglish\(\) \{/u)
+  assert.match(API, /if \(typeof isEnglishUi === 'function'\) return isEnglishUi\(\)/u)
+  assert.doesNotMatch(API_FN, /document\.documentElement\.lang/u, 'the failure shape must not branch on the host page')
   assert.match(API_FN, /failure\.retryable = data\?\.retryable/u)
   // The whitelist is complete: nothing else is copied onto the failure.
   // `rawMessage` is the one addition (0.6.0 W5): the message may be rewritten

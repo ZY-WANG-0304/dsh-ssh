@@ -203,7 +203,9 @@ test('上报路径本身绝不二次抛错：坏 reason、坏 label、坏 consol
 
 test('五处后台 tick 各自 catch 并带自己的 label', () => {
   const wanted = [
-    ['45-device-ops.js', /void load\(true\)\.catch\(\(error\) => pollFailure\(error, 'health'\)\)/u],
+    // metrics-fresh-amplify: the health tick still handles its own rejection;
+    // the share window is part of the load call, not part of the catch.
+    ['45-device-ops.js', /void load\(\{ fresh: true, minAgeMs: HEALTH_SHARE_MS \}\)\.catch\(\(error\) => pollFailure\(error, 'health'\)\)/u],
     ['65-forward-pane.js', /void refresh\(\{ silent: true \}\)\.catch\(\(error\) => pollFailure\(error, 'forwards'\)\)/u],
     ['83-transfers.js', /void refreshRef\.current\(\{ silent: true \}\)\.catch\(\(error\) => pollFailure\(error, 'transfers'\)\)/u],
     ['84-remote-files.js', /void poll\(\)\.catch\(\(error\) => pollFailure\(error, 'files'\)\)/u],
@@ -446,7 +448,9 @@ test('67 的纯同步时钟没有被误改（没有 void 也没有 pollFailure�
 test('用户主动触发的调用保持原样：只有后台 tick 走 pollFailure', () => {
   // 45: the mount load and every click path still surface their own error state.
   const deviceOps = SOURCES.get('45-device-ops.js')
-  assert.match(deviceOps, /if \(hostId\) void load\(true\)/u, 'the mount load is unchanged')
+  assert.match(deviceOps, /if \(hostId\) void load\(\{ fresh: true, minAgeMs: HEALTH_SHARE_MS \}\)/u, 'the mount load shares a recent sample')
+  // A manual refresh keeps forcing a sample: it is a click path, not a tick.
+  assert.match(deviceOps, /onClick: \(\) => \{ void load\(\{ fresh: true \}\) \}/u, 'the refresh button forces a sample')
   // 84: the initial poll of the status effect is unchanged; only the interval tick is wrapped.
   const files = SOURCES.get('84-remote-files.js')
   assert.match(files, /void poll\(\)\n {8}const timer = setInterval/u)

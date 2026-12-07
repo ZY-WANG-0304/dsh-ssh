@@ -10,30 +10,36 @@
 //      a stale bundle is restored and the run fails, so a part edit can never
 //      ship without its generated entry; the bundle size cap (spec appendix
 //      A#16) is checked here too, because it is a property of that artifact;
-//   3. the error table in `docs/errors.md` matches the catalog;
-//   4. every style class the client builds has a rule in the injected sheet, in
+//   3. the three split-package bundles (`packages/{files,terminal,client}/
+//      client.js`) are rebuilt into a temp dir and byte-compared against the
+//      committed artifacts, then checked against their own hard caps (audit
+//      F-11): they ship separately and used to have no budget at all;
+//   4. the error table in `docs/errors.md` matches the catalog;
+//   5. every style class the client builds has a rule in the injected sheet, in
 //      both directions (root client and split packages; see `scripts/classes.mjs`);
-//   5. every `void` fire-and-forget call carries a rejection handler
+//   6. every `void` fire-and-forget call carries a rejection handler
 //      (`scripts/check-fire-and-forget.mjs`): Node 15+ turns an unhandled
 //      rejection into a fatal error, so a detached call site that can reject
 //      must own a `.catch` instead of exiting the whole DSH process;
-//   6. every timer/observer/listener has a disposer (`scripts/audit-timers.mjs`),
+//   7. every timer/observer/listener has a disposer (`scripts/audit-timers.mjs`),
 //      the mechanical form of the 0.5.x rule in AGENTS.md §11: "客户端新增
 //      timer/observer/listener/retry 必须有 disposer；禁止裸 setInterval 无清理";
-//   7. the unit/regression suite passes (`node --test "test/**/*.{cjs,mjs,js}"`,
+//   8. the unit/regression suite passes (`node --test "test/**/*.{cjs,mjs,js}"`,
 //      scoped so the gitignored local-only `analysis/` scratch dir can never
 //      fail the gate);
-//   8. the npm tarball contains no local state, analysis notes or client parts;
-//   9. the tarball stays under the file-count / packed / unpacked size caps: the
+//   9. the npm tarball contains no local state, analysis notes or client parts;
+//  10. the tarball stays under the file-count / packed / unpacked size caps: the
 //      package ships to every user, so a stray directory (vendor copies,
 //      analysis notes, a screenshot set) must fail the gate instead of quietly
 //      growing the download (pack-size-trend, audit F-07). The caps are generous
 //      (see the constants); the point is to catch an order-of-magnitude jump, not
 //      to freeze today's bytes.
 //
-// Split-package bundle artifacts are covered inside gate 7 by
-// `test/gate-package-freshness.test.mjs`: it rebuilds each package into a temp
-// directory and byte-compares, so the tracked `client.js` files are never written.
+// Split-package freshness and budgets live in `scripts/verify-package-budgets.mjs`
+// so gate 3 runs before the slow suite (a stale split bundle used to surface only
+// inside the test suite, minutes in: audit verify-failfast-order). The regression
+// coverage for that gate is `test/gate-package-freshness.test.mjs` (byte compare)
+// and `test/gate-package-size.test.mjs` (caps + red paths).
 //
 // Kept dependency-free and cross-platform: Windows cannot `execFile` npm.cmd
 // without a shell, so npm is invoked through a shell only there.
@@ -42,6 +48,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parsePackManifest } from './verify-pack-manifest.mjs'
+import { checkPackageBundles, checkPackageFreshness, formatPackageBundles } from './verify-package-budgets.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -93,6 +100,20 @@ if (bundleBytes > BUNDLE_LIMIT) {
   fail(`lib/client.js is ${bundleBytes} B, over the ${BUNDLE_LIMIT} B cap by ${bundleBytes - BUNDLE_LIMIT} B`)
 }
 console.log(`client bundle: ${bundleBytes} B (cap ${BUNDLE_LIMIT} B, headroom ${BUNDLE_LIMIT - bundleBytes} B)`)
+
+// Split-package artifacts (audit F-11 + package-artifact-freshness). These ship
+// as their own DSH client modules, so each one needs the same two properties the
+// aggregate bundle gets above: generated from the committed sources, and under a
+// budget. Both run before the slow suite so a forgotten package rebuild fails
+// with the exact command to run instead of minutes into `npm test`.
+const packageFreshness = checkPackageFreshness({ root })
+if (!packageFreshness.ok) fail(packageFreshness.problems.join('\n'))
+console.log(
+  `package bundles: up to date (${packageFreshness.results.map((entry) => `${entry.package} ${entry.bytes} B`).join(', ')})`
+)
+const packageBundles = checkPackageBundles({ root })
+if (!packageBundles.ok) fail(packageBundles.problems.join('\n'))
+console.log(`package bundles: ${formatPackageBundles(packageBundles.results)}`)
 
 run('docs: the error table matches lib/errors.js', process.execPath, ['scripts/errors-doc.mjs', '--check'])
 run('styles: every class the client builds has a rule', process.execPath, ['scripts/classes.mjs'])

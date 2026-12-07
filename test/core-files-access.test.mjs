@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createFilesAccess } from '../packages/host-core/files-access.js'
+import { closeAllSftpSessions } from '../packages/host-core/sftp-primitives.js'
 import { createSandbox, installEnv } from '../scripts/sandbox-env.mjs'
 
 const HOME = '/home/private-user'
@@ -22,6 +23,9 @@ async function isolated(run) {
     else process.env.ZCODE_HOME = previous
     restore()
     sandbox.dispose()
+    // W2：核心文件适配器现在共用连接池的一条 SFTP 通道（PERF-02），
+    // 每个用例结束后统一收掉，避免空闲通道跨用例残留。
+    closeAllSftpSessions()
   }
 }
 
@@ -180,6 +184,7 @@ function fixture(options = {}) {
     writeStreams: [],
     streamDestroys: [],
     sftpEnds: 0,
+    sftpOpens: 0,
     execs: [],
     runs: [],
     listings: [],
@@ -194,11 +199,20 @@ function fixture(options = {}) {
   state.files.set('/srv/app/blob.bin', { size: 4, mtime: 1700000000, mode: 0o100600, data: Buffer.from([1, 0, 2, 3]) })
   const sftp = makeSftp(state)
   const clients = []
+  // 一个连接对象对应一条 SSH 连接（真实 SSHPool 按设备池化，重复调用返回同一个
+  // client 对象）；SFTP 通道按 client 复用，所以这里必须稳定，才能验证「连续
+  // 操作只开一条通道」。
+  const client = {
+    sftp(callback) {
+      state.sftpOpens += 1
+      callback(null, sftp)
+    }
+  }
   const ssh = {
     async client(host) {
       clients.push(host)
       if (options.clientError) throw options.clientError
-      return { sftp: (callback) => callback(null, sftp) }
+      return client
     }
   }
   const homeCache = new Map()
@@ -548,22 +562,23 @@ test('openReadStream is SSH-only, pre-stats, and closes idempotently', async () 
   assert.deepEqual(Object.keys(opened).sort(), ['close', 'size', 'stream'])
   assert.ok(Object.isFrozen(opened))
   assert.equal(opened.size, 5)
-  const raw = f.state.readStreams[0]
+  // W2（PERF-01）：SSH 读取流走窗口预取，不再依赖通道的 createReadStream。
+  assert.deepEqual(f.state.readStreams, [])
   const seen = []
   opened.stream.on('data', (chunk) => seen.push(chunk))
-  raw.emit('data', Buffer.from('hi'))
-  assert.deepEqual(seen, [Buffer.from('hi')])
+  await new Promise((resolve) => opened.stream.once('end', resolve))
+  assert.equal(Buffer.concat(seen).toString('utf8'), 'hello')
   assert.throws(() => opened.stream.on('nope', () => {}), TypeError)
-  assert.equal(f.state.readStreams[0].options, undefined)
 
+  // 共享通道：关一条流只释放引用，通道本身留给下一次操作；收尾时统一关闭。
   const before = f.state.sftpEnds
   opened.close()
-  const afterFirst = f.state.sftpEnds
-  assert.ok(afterFirst >= 1) // the SFTP session behind the stream is released
+  assert.equal(f.state.sftpEnds, before, '关闭一条流不会 end 共享通道')
   opened.close()
-  assert.equal(f.state.sftpEnds, afterFirst) // ...exactly once
-  assert.ok(before <= afterFirst)
-  assert.equal(f.state.streamDestroys.length, 1)
+  assert.equal(f.state.streamDestroys.length, 0)
+  assert.equal(f.state.sftpOpens, 1, '预取流只建一条通道')
+  closeAllSftpSessions()
+  assert.equal(f.state.sftpEnds, before + 1, '收尾时共享通道被关掉一次')
   await f.access.dispose()
 
   // Non-SSH transports refuse with the frozen code and say why (§18.5: streams
@@ -588,9 +603,13 @@ test('openReadStream is SSH-only, pre-stats, and closes idempotently', async () 
 test('openReadStream forwards a resume offset and disposes open streams with the runtime', async () => isolated(async (sandbox) => {
   const f = fixture({ root: join(sandbox.work, 'ssh-remote') })
   const opened = await f.access.openReadStream({ hostId: 'h1', path: '/srv/app/notes.txt', start: 3 })
-  assert.deepEqual(f.state.readStreams[0].options, { start: 3 })
+  const parts = []
+  opened.stream.on('data', (chunk) => parts.push(chunk))
+  await new Promise((resolve) => opened.stream.once('end', resolve))
+  // `start` is the resume offset: the bytes before it are not re-sent.
+  assert.equal(Buffer.concat(parts).toString('utf8'), 'lo')
   await f.access.dispose()
-  assert.equal(f.state.streamDestroys.length, 1)
+  assert.equal(opened.stream.destroyed, true)
   assert.equal(opened.size, 5)
 
   const local = fixture({ root: join(sandbox.work, 'ssh-remote') })
@@ -599,6 +618,20 @@ test('openReadStream forwards a resume offset and disposes open streams with the
     (error) => error.code === 'file-missing' && /流式/u.test(error.message)
   )
   await local.access.dispose()
+}))
+
+test('SSH file operations reuse one shared SFTP channel per connection', async () => isolated(async (sandbox) => {
+  const f = fixture({ root: join(sandbox.work, 'ssh-remote') })
+  await f.access.stat({ hostId: 'h1', path: '/srv/app/notes.txt' })
+  await f.access.stat({ hostId: 'h1', path: '/srv/app/blob.bin' })
+  assert.equal(f.state.sftpOpens, 1, '两次 stat 只开一条 SFTP 通道（PERF-02）')
+  await f.access.readText({ hostId: 'h1', path: '/srv/app/notes.txt' })
+  await f.access.writeBytes({ hostId: 'h1', path: '/srv/app/out.txt', content: Buffer.from('x') })
+  await f.access.unlink({ hostId: 'h1', path: '/srv/app/out.txt' })
+  assert.equal(f.state.sftpOpens, 1, '读文本/写文件/删除继续复用同一通道')
+  await f.access.dispose()
+  closeAllSftpSessions()
+  assert.equal(f.state.sftpEnds, 1, '收尾后共享通道关闭一次')
 }))
 
 test('openWriteStream is SSH-only and forwards mode/flags', async () => isolated(async (sandbox) => {
@@ -704,7 +737,7 @@ test('a write stream refuses write/end after close with files-closed', async () 
   await f.access.dispose()
 }))
 
-test('destroying a write stream mid-transfer closes the underlying channel', async () => isolated(async (sandbox) => {
+test('destroying a write stream mid-transfer releases the shared channel', async () => isolated(async (sandbox) => {
   const f = fixture({ root: join(sandbox.work, 'ssh-remote') })
   const opened = await f.access.openWriteStream({ hostId: 'h1', path: '/srv/app/out.txt' })
   const raw = f.state.writeStreams[0]
@@ -712,11 +745,17 @@ test('destroying a write stream mid-transfer closes the underlying channel', asy
   opened.stream.destroy()
   assert.equal(opened.stream.destroyed, true)
   assert.deepEqual(f.state.streamDestroys, ['/srv/app/out.txt'])
-  assert.ok(f.state.sftpEnds >= 1) // the SFTP session behind it was released
+  // W2：销毁一条流只释放共享通道的引用，通道留给下一次操作，不会为每条流
+  // 建/拆一条 SFTP 会话（PERF-02）；插件收尾时统一 end。
+  assert.equal(f.state.sftpEnds, 0)
+  assert.equal(f.state.sftpOpens, 1)
   // Teardown is idempotent: a second destroy is a no-op, not a double close.
   opened.stream.destroy()
   assert.equal(f.state.streamDestroys.length, 1)
   await f.access.dispose()
+  closeAllSftpSessions()
+  assert.equal(f.state.sftpEnds, 1, '收尾后共享通道被关掉一次')
+  assert.equal(Buffer.concat(raw.chunks || []).toString('utf8'), 'half')
 }))
 
 test('makeDirectory strips separators and maps an invalid name to file-missing', async () => isolated(async (sandbox) => {

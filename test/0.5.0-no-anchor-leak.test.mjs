@@ -1374,3 +1374,77 @@ test('S.8: the client masks a raw anchor path instead of letting it reach the DO
     assertClean('a hover/patch output string', value, POSIX_CTX)
   }
 })
+
+// ---------------------------------------------------------------------------
+// T-last: the S.8 surface is derived from the full route registry (SEC-09)
+// ---------------------------------------------------------------------------
+//
+// 修 SEC-09 前，本文件只实例化 4 个路由模块（hosts / hosts-extra / misc /
+// workspaces）外加 ssh-config 的两个处理函数；其余 9 个模块的路由永远不被
+// 动态扫描，新模块也不会自动进来。这条覆盖度门禁把「扫哪些模块」从手写清单
+// 改成从 `lib/routes.js` 的注册清单推导：
+//   - 每个模块要么在本文件里被真实实例化并扫描（S8_DYNAMIC_MODULES，且本文件
+//     确实 import 了它的 register 函数，防止只写名字不接线）；
+//   - 要么明确登记为 S8_STATIC_ONLY 并写明理由——这些模块的响应里不含
+//     workspace/锚点字段（只有远端路径或已文档化的本机路径），失败体与日志的
+//     本机路径由 `test/0.6.0-security-static-gate.test.mjs` 自动扫描全部模块来
+//     覆盖；
+//   - 清单与注册表双向对齐：新模块没分类会红，从注册表删掉模块却留着分类也会红。
+
+/** 本文件真正实例化并扫描输出的路由模块（模块 → 注册函数）。 */
+const S8_DYNAMIC_MODULES = new Map([
+  ['routes/hosts.js', 'registerHostRoutes'],
+  ['routes/hosts-extra.js', 'registerHostExtraRoutes'],
+  ['routes/misc.js', 'registerMiscRoutes'],
+  ['routes/workspaces.js', 'registerWorkspaceRoutes']
+])
+
+/** 响应里不承载 workspace/锚点字段的模块：交给 SEC-09 静态失败体内核。 */
+const S8_STATIC_ONLY = {
+  'routes/files.js': '文件路由返回远端路径/文档化的本机路径，不含 workspace 锚点字段',
+  'routes/files-extra.js': '同上（下载/编辑会话），本机临时路径由 client 使用而非用户可见文案',
+  'routes/forwards.js': '只回转发规则（端口/地址）与运行时错误',
+  'routes/known-hosts.js': '只回 known_hosts 条目与主机指纹',
+  'routes/metrics.js': '只回设备采样数值',
+  'routes/plugins.js': '只回插件同步结果',
+  'routes/route-routes.js': '只回线路配置行',
+  'routes/ssh-config-routes.js': '只读写本机 SSH config 文本；失败体脱敏由 test/0.6.0-redaction-gaps.test.mjs 动态覆盖',
+  'routes/terminal.js': '只回终端尺寸/快照文本',
+  'routes/transfer.js': '只回传输任务状态'
+}
+
+test('S.8: every route module of the full registry is classified for scanning', () => {
+  const registry = readFileSync(join(repo, 'lib', 'routes.js'), 'utf8')
+  const modules = []
+  const matcher = /^import \{ register\w+Routes \} from '(\.\/routes\/[\w-]+\.js)'$/gmu
+  let match
+  while ((match = matcher.exec(registry)) !== null) modules.push(match[1].replace(/^\.\//u, ''))
+  assert.equal(modules.length, 14, `expected 14 route modules, found ${modules.length}`)
+
+  const here = readFileSync(fileURLToPath(import.meta.url), 'utf8')
+  for (const module of modules) {
+    const dynamic = S8_DYNAMIC_MODULES.has(module)
+    const staticOnly = Object.hasOwn(S8_STATIC_ONLY, module)
+    assert.ok(
+      dynamic || staticOnly,
+      `route module ${module} is neither dynamically scanned here nor classified in S8_STATIC_ONLY`
+    )
+    assert.ok(!(dynamic && staticOnly), `${module} is classified twice`)
+    if (!dynamic) continue
+    // A name in the map is not coverage: the module must really be imported and
+    // its register function really be called in this file.
+    const symbol = S8_DYNAMIC_MODULES.get(module)
+    const escaped = module.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+    assert.match(here, new RegExp(`import \\{ ${symbol} \\} from '\\.\\./lib/${escaped}'`, 'u'), `${module}: missing import of ${symbol}`)
+    assert.match(here, new RegExp(`^\\s*${symbol}\\(common\\)`, 'mu'), `${module}: ${symbol} is never instantiated here`)
+  }
+
+  // Ratchet: the classification must not name modules the registry dropped.
+  for (const module of [...S8_DYNAMIC_MODULES.keys(), ...Object.keys(S8_STATIC_ONLY)]) {
+    assert.ok(modules.includes(module), `stale S.8 coverage entry: ${module} is not in lib/routes.js`)
+  }
+  // The static half of the coverage is real only if that gate derives the same
+  // registry instead of a frozen list.
+  const staticGate = readFileSync(join(repo, 'test', '0.6.0-security-static-gate.test.mjs'), 'utf8')
+  assert.match(staticGate, /read\('lib\/routes\.js'\)/u, 'the SEC-09 static gate must derive lib/routes.js')
+})

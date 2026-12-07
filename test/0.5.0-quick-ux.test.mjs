@@ -235,6 +235,10 @@ test('keyboard can select and execute separate forward copy and open options', a
   await new Promise((resolve) => setImmediate(resolve))
   nodes(tree).find((n) => n.type === 'input').props.onChange('39400')
   app.render()
+  // C9: forwards are lazy, so the first non-empty query is what starts the read;
+  // let the promise settle, then let the active-row repair see the new group.
+  await new Promise((resolve) => setImmediate(resolve))
+  app.render()
   tree = app.render()
   const options = nodes(tree).filter((n) => n.props.role === 'option')
   assert.equal(options.length, 2)

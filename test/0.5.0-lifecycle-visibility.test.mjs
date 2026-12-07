@@ -160,7 +160,10 @@ test('V: a hidden window performs zero polls for ten simulated minutes', async (
   await poller.start()
   assert.equal(polls, 1)
   poller.setVisibility({ mounted: true, visible: false })
-  assert.equal(clock.pending, 0, 'hiding clears the pending poll timer')
+  // The poll timer is gone; the independent expiry timer stays armed so a
+  // closed window cannot pin its report forever (0.6.0 Wave 2 visibility fix).
+  assert.equal(poller.state().pending, false, 'hiding clears the pending poll timer')
+  assert.equal(clock.pending, 1, 'only the unref report-expiry timer remains')
   await clock.advance(10 * 60 * 1000)
   assert.equal(polls, 1, 'a hidden window never polls')
   poller.setVisibility({ mounted: true, visible: true })

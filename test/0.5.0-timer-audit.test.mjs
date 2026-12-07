@@ -261,6 +261,33 @@ test('the whitelist has not rotted: every entry still matches a finding', () => 
   )
 })
 
+test('the reviewed one-shot/flash timers still sit on their whitelisted lines', () => {
+  // 0.6.0 Wave 1/2 moved five reviewed call sites; their whitelist entries follow
+  // the new line numbers (same shape, same reason, see the "(Line moved …)" notes
+  // in scripts/audit-timers.mjs). Pin the shape so the next move has to re-read the
+  // exemption instead of silently inheriting it, and so a cleaned-up timer cannot
+  // leave an unused exemption behind.
+  const anchors = [
+    ['lib/client/56-import-dialog.js', 722, /^\s*setTimeout\(\(\) => \{$/u],
+    ['lib/client/71-quick-connect.js', 808, /^\s*window\.setTimeout\(\(\) => \{$/u],
+    ['lib/client/71-quick-connect.js', 924, /^\s*window\.setTimeout\(\(\) => \{$/u],
+    ['lib/client/35-ui-primitives.js', 841, /^\s*window\.setTimeout\(\(\) => setCopied\(false\), 1500\)$/u],
+    ['packages/files/client/15-atoms.js', 444, /^\s*window\.setTimeout\(\(\) => setCopied\(false\), 1500\)$/u]
+  ]
+  for (const [file, line, pattern] of anchors) {
+    const lines = readFileSync(join(repoRoot, file), 'utf8').split('\n')
+    assert.match(
+      lines[line - 1] ?? '',
+      pattern,
+      `${file}:${line} no longer holds the reviewed timer — re-point its whitelist entry and this anchor`
+    )
+    assert.ok(
+      WHITELIST.some((entry) => entry.file === file && entry.line === line),
+      `${file}:${line} must stay whitelisted until the timer itself is cleaned up`
+    )
+  }
+})
+
 test('a whitelist entry is line-precise, so the exemption cannot leak down the file', () => {
   // Two identical calls in one file: only the whitelisted line is excused.
   const source = [

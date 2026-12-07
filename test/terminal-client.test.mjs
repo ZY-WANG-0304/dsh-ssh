@@ -280,10 +280,12 @@ test('the context menu offers copy/paste/clear through the primitives Menu', () 
   assert.match(VIEW, /event\.preventDefault\(\)\n          event\.stopPropagation\(\)/u)
 })
 
-test('the poll loop long-polls foreground tabs and short-polls hidden ones outside the budget', () => {
+test('the poll loop long-polls foreground tabs and slowly short-polls hidden ones outside the budget', () => {
   assert.match(VIEW, /const TERMINAL_LONG_WAIT_MS = 15000/u)
   assert.match(VIEW, /const TERMINAL_SHORT_WAIT_MS = 1000/u)
-  assert.match(VIEW, /const TERMINAL_SHORT_POLL_GAP_MS = 1000/u)
+  // terminal-background-shortpoll: ~7 s cycle for a hidden tab (~9 reads/min,
+  // was ~2 s / ~30 reads/min); the visible tab keeps the 15 s long poll.
+  assert.match(VIEW, /const TERMINAL_SHORT_POLL_GAP_MS = 6000/u)
   assert.match(VIEW, /const TERMINAL_POLL_LIMIT = 4/u)
   assert.match(VIEW, /\/ssh-remote\/terminal\/read\?id=\$\{encodeURIComponent\(poller\.sessionId\)\}&cursor=\$\{poller\.cursor\}&waitMs=\$\{waitMs\}/u)
   // One read per session and at most four globally.

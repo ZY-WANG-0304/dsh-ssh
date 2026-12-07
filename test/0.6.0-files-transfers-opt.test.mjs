@@ -101,6 +101,9 @@ return { ${PURE_TRANSFERS.join(', ')} }`
 
 // `84-remote-files.js` pure helpers.
 const PURE_FILES = [
+  'remoteEntryName',
+  'remoteJoinPath',
+  'remoteEntryPath',
   'remoteTreeRows',
   'remoteTreeTabStop',
   'remoteTreeFocusIndex',
@@ -335,7 +338,7 @@ test('A11Y-03: 队列有常驻的 polite 状态区，只在计数变化时换文
 // ── UI-A11Y-05: tree semantics + roving tabindex ─────────────────────────
 
 test('A11Y-05: 树容器 role=tree，行 role=treeitem，仅一个 Tab 停靠点', () => {
-  assert.match(FILES, /role: 'tree', 'aria-label': t\('files\.title'\), onKeyDown: onTreeKeyDown/u)
+  assert.match(FILES, /role: 'tree',\n\s+'aria-label': t\('files\.title'\),\n\s+'aria-busy': treeBusy \? 'true' : undefined,\n\s+onKeyDown: onTreeKeyDown/u)
   assert.match(FILES, /role: 'treeitem'/u)
   assert.match(FILES, /'aria-level': depth \+ 1/u)
   assert.match(FILES, /'aria-expanded': row\.expanded \? 'true' : 'false'/u)

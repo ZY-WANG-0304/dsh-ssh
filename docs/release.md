@@ -17,6 +17,7 @@
 | `0.6.0` | 正式版 | 验收通过后发 `latest` |
 
 - `0.5.0-beta.1` / `0.5.0-beta.2` 从未发布到 npm，也不会再发布；0.5.x 的工作并入 `0.6.0` 之前的历史段。2026-12-04 root 最新核对的 npm 公开版本为 `0.0.0-stage`、`0.4.0`、`0.4.1`、`0.6.0-next.6`；dist-tags 为 `latest: 0.4.1`、`next: 0.6.0-next.6`。
+- **iter/0.6.0 优化迭代（未发布，2026-12-08）**：`0.6.0-next.6` 之后的 Wave 1/2 性能/稳定性/安全/门禁改动**尚未分配版本号**，`package.json` 仍是 `0.6.0-next.6`；工作树里的改动不进入已发布的 next.6 包。下一次发布前由 root 决定版本号（例如 `0.6.0-next.7` 或直接 `0.6.0`），并把 CHANGELOG 顶部的「未发布」段改成对应版本段；详见 CHANGELOG 与 `analysis/optimize/reports/`。
 - **next.3 历史结果**：tag 已推。GitHub publish workflow 的 `npm ci`、`npm run verify`、tag/version 校验、`pack:check` 与 dist-tag 推导均通过；最终 `npm publish` 被 npm registry 拒绝，错误为 E404 `Not found or you do not have permission to access it`。这只能确认 registry denial，不能单凭该响应断定具体配置原因。核对结果：`npm view` 只列 `0.0.0-stage`、`0.4.0`、`0.4.1`，dist-tags 仅 `latest: 0.4.1`；`npm owner ls @looooong/dsh-ssh` 报维护者 `looooong`；本环境 `npm whoami` 为 E401，没有已认证 npm 账号。next.3 未发布、`latest` 未改变。代码与测试修复已完成，另一个使用 `npm@latest` 的 Ubuntu / Node 24 诊断运行 verify 通过。当时 Trusted Publishing、账号或权限配置仍需核查，也可走 staged publishing 并由用户在浏览器审批；**以上仅为 next.3 历史记录**，当前 next.6 的明确 OIDC 权限拒绝与 root 本轮 registry 核对见下方。
 - **next.6 状态与诊断更正（2026-12-04）**：远端 `main` 已快进到 `v0.6.0-next.6` 对应发布提交 `9f207f7`。run `47287972769` attempt 1 在 `npm publish` 失败；用户随后在 npm Trusted Publisher 的 Allowed actions 中允许 `publish` 和 `stage`，root 通过 GitHub API 重跑 attempt 2。发布前门禁全部 success，真实官方日志明确记录：
 
@@ -37,7 +38,7 @@
 ## 1. 准备
 
 - 工作树干净：`git status --short` 无输出（`lib/client.js` 允许是 `npm run build:client` 产生的重建提交）。
-- `CHANGELOG.md` 顶部是本次要发的版本段，日期、条目齐全，没有「待补」。
+- `CHANGELOG.md` 顶部是本次要发的版本段，日期、条目齐全，没有「待补」；迭代期的「未发布」段要先改成具体版本段（或并入新版本段），不能带着「未发布」标题发版。
 - `README.md` 与 `README.en.md` 的版本状态描述与实际一致：**发布成功前不许写成「已发布」**，预发布要写明走 `next` 频道、`latest` 仍是 0.4.1；截图路径都存在。
 - `docs/errors.md` 与 `lib/errors.js` 一致（`npm run verify` 会重生成并比对）。
 - 每个界面样式类都有对应规则（`npm run styles`）。
@@ -53,9 +54,11 @@ node --check lib/client.js
 npm run styles
 ```
 
-`verify` 依次完成：模块语法校验、全部单测、`docs/errors.md` 与错误码表比对、样式类覆盖、`lib/client.js` 重建后逐字节比对、`npm pack --dry-run` 内容审计（拒绝 `analysis/`、`state.json`、`known_hosts.json`、`lib/client/`）。CI（`.github/workflows/ci.yml`）跑同一条命令，平台矩阵以该文件为准。
+`verify` 是 **10 道门禁**的 fail-fast 顺序：模块语法（`scripts/check.mjs` 覆盖根 `lib/`、`bin/`、`scripts/` 与 `packages/`）、`lib/client.js` 重建后逐字节比对 + 根 bundle 体积上限、三个拆分包产物重建逐字节比对 + 各自体积上限、`docs/errors.md` 与错误码表比对、样式类双向覆盖（根 + 三个拆分包）、fire-and-forget、timer/observer/listener 清理审计、全量单测、`npm pack --dry-run` 内容审计（拒绝 `analysis/`、`state.json`、`known_hosts.json`、`lib/client/`）、tarball 文件数/体积趋势上限。CI（`.github/workflows/ci.yml`）跑同一条命令，平台矩阵以该文件为准；ubuntu+windows 在 verify 后还跑 `npm run e2e:fake`（假 SSH/loopback，不碰真机与凭据），macOS 仅 nightly 跑 verify + `npm run sandbox:soak`，三个 job 都有超时与同 ref 取消策略。
 
-把 `verify` 打印的测试数与 bundle 字节数记到发布记录里；bundle 硬上限 1,258,291 B，超了先做无损压缩，不要删功能或手改产物。
+把 `verify` 打印的测试数与 bundle 字节数记到发布记录里；根 bundle 硬上限 **1,258,291 B**，拆分包上限 files **196,608 B** / terminal **376,832 B** / client **1,258,291 B**（`scripts/verify-package-budgets.mjs`）；npm tarball 上限 **130 files / 1,310,720 B packed / 3,407,872 B unpacked**。超了先做无损压缩或按预算变更评审，不要删功能或手改产物。
+
+`test/install-lock.test.mjs` 的真实 shell 用例已并发化（本机约 19 s）；断言是「恰好一个赢家 + 失败方 fail-closed 到受控错误码」，不是放宽锁协议。
 
 ## 3. 打包审计
 
@@ -76,6 +79,8 @@ npm run pack:check
 ## 4. 真机验收
 
 **先读现状**：`analysis/0.5.0-acceptance/real-host-report.md` 记录了 2026-11-26 真机验收的阻塞点——当时的三个 e2e 脚本会写远端 `~/.dsh-remote`、`/etc/systemd`，`e2e-bridge` 还会上传真实 `.credentials.yaml`。测试工装正在按该报告修复（默认远端根改到 `/tmp`、增加 `--dry-run` 与路径守卫）；执行前先看最新脚本的 `--help`，先用 `--dry-run` 确认所有远端路径都在 `/tmp` 下，再真正运行。
+
+真机前先跑 `npm run e2e:fake`（15 个场景 + 3 条文档化跳过，loopback 假 SSH，约 2.5–4 s）确认远端栈没有回归；它不能替代真机验收，只是把「不用真机就能发现的问题」提前挡掉。
 
 验收主机由 root 指定（脚本默认读本机已保存的设备名，可用 `--hosts` 覆盖），使用临时 DSH home，不碰用户工作区：
 

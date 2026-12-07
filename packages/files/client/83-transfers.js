@@ -149,6 +149,54 @@
       }
     }
 
+    // ── i18n-02 / i18n-03: UI language and localised transfer failures ─────
+    // 12-i18n-lang.js 的 isEnglishUi() 与 t() 同源，是唯一语言来源；拆分包没有
+    // 12 号分片时退回文档语言（旧行为）。
+    function transferUiIsEnglish() {
+      if (typeof isEnglishUi === 'function') {
+        try {
+          return isEnglishUi() === true
+        } catch {
+          // fall through to the document
+        }
+      }
+      try {
+        return typeof document !== 'undefined' &&
+          String((document.documentElement && document.documentElement.lang) || '').toLowerCase().startsWith('en')
+      } catch {
+        return false
+      }
+    }
+
+    const TRANSFER_CJK_TEXT = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u
+    // i18n-03：传输任务是快照轮询，error.message 不经 api() 的中文消息改写，而是
+    // 生产者语言（多数中文）。英文界面按错误码给英文句；码未知但原文已是英文时
+    // 保留原文，绝不在英文界面显示中文整句。纯英文字面量，不配 zh key：中文界面
+    // 显示原文，加了也没人读（与 20-api 的 FAILURE_EN 同一理由）。
+    const TRANSFER_ERROR_EN = {
+      'transfer-busy': 'Another transfer is still running.',
+      'transfer-cancelled': 'The transfer was cancelled.',
+      'transfer-connection-lost': 'The SSH connection was lost during the transfer.',
+      'transfer-local-disk-full': 'Not enough space on this machine.',
+      'transfer-not-found': 'That transfer task no longer exists or has expired.',
+      'transfer-permission-denied': 'Permission denied on the transfer path.',
+      'transfer-remote-disk-full': 'Not enough space on the remote device.',
+      'transfer-source-missing': 'The source file is missing or unreadable.',
+      'transfer-target-changed': 'The source or target file changed during the transfer.',
+      'transfer-verify-failed': 'The transferred file did not match the expected size.'
+    }
+
+    function transferErrorText(error) {
+      const item = error || {}
+      const message = String(item.message || '')
+      if (!transferUiIsEnglish()) return message || t('transfers.failedFallback')
+      const code = String(item.code || '')
+      const mapped = code ? TRANSFER_ERROR_EN[code] : ''
+      if (mapped) return mapped
+      if (message && !TRANSFER_CJK_TEXT.test(message)) return message
+      return t('transfers.failedFallback')
+    }
+
     // ── pure formatters (unit-tested) ──────────────────────────────────────
 
     function transferStateKey(state) {
@@ -245,11 +293,11 @@
       return 'neutral'
     }
 
-    // The snapshot carries both hint languages; pick the one the document speaks.
+    // The snapshot carries both hint languages; pick the one the plugin UI speaks
+    // (i18n-02: same source as t(), not the host document language).
     function transferErrorHint(error) {
       if (!error) return ''
-      const english = typeof document !== 'undefined' &&
-        String((document.documentElement && document.documentElement.lang) || '').startsWith('en')
+      const english = transferUiIsEnglish()
       const hint = english ? (error.hintEn || error.hint) : (error.hint || error.hintEn)
       return String(hint || '')
     }
@@ -453,7 +501,10 @@
           ) : null,
           failed ? h(ErrorRow, {
             className: 'sshR-transfer-error',
-            message: String(error.message || t('transfers.failedFallback')),
+            // i18n-03: the row never shows the producer's Chinese sentence on an
+            // English UI; a known code maps to its own English line, an English
+            // sentence is kept, and only an unknown Chinese one falls back.
+            message: transferErrorText(error),
             detail: transferErrorHint(error) || undefined,
             code: String(error.code || '') || undefined
           }) : null
@@ -1044,7 +1095,8 @@
         h('div', { className: 'sshR-upload-files' }, filesBar, fileBody),
         failure ? h(ErrorRow, {
           className: 'sshR-upload-error',
-          message: failure.message,
+          // i18n-03: same code-driven localisation as a failed row.
+          message: transferErrorText(failure),
           detail: failure.hint || undefined
         }) : null,
         foot

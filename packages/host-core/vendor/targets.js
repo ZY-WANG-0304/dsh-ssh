@@ -8,6 +8,9 @@
 // talks to this facade, exactly like it used to talk to SSHPool directly.
 
 import { DockerBackend, WSLBackend, isValidWslUser } from './local.js'
+// 0.6.0 W2（PERF-02/PERF-01）：浏览路径也复用连接池里这台设备的一条共享
+// SFTP 通道，不再每次 `/remote/list`、`/remote/read` 都新开一条（3 RTT 建链）。
+import { sftpReadRange, withSftp } from './sftp-io.js'
 import { assertSingleLine, q } from './util.js'
 
 /** SSH 用户名的单行边界：长度 ≤ 64，不含空白/控制字符/分隔符。 */
@@ -155,31 +158,22 @@ export class TargetPool {
   /** Directory listing for the embedded browser. */
   async listDirs(host, path) {
     const backend = this.backend(host)
-    if (!backend) {
-      const client = await this.ssh.client(host)
-      const rows = await new Promise((resolvePromise, reject) => {
-        client.sftp((error, sftp) => {
-          if (error) {
-            reject(error)
-            return
-          }
-          sftp.readdir(path, (readError, list) => {
-            sftp.end()
-            if (readError) reject(readError)
-            else resolvePromise(list || [])
-          })
-        })
+    if (backend) return await backend.listDirs(path)
+    // PERF-02：同一条连接上的连续浏览共用一条共享通道；调用方不 end 它。
+    const rows = await withSftp(this.ssh, host, async (sftp) => await new Promise((resolvePromise, reject) => {
+      sftp.readdir(path, (readError, list) => {
+        if (readError) reject(readError)
+        else resolvePromise(list || [])
       })
-      return rows
-        .filter((row) => row.filename !== '.' && row.filename !== '..')
-        .map((row) => ({
-          name: row.filename,
-          dir: row.attrs?.isDirectory?.() === true,
-          size: row.attrs?.size ?? null,
-          mtime: row.attrs?.mtime ? new Date(row.attrs.mtime * 1000).toISOString() : null
-        }))
-    }
-    return await backend.listDirs(path)
+    }))
+    return rows
+      .filter((row) => row.filename !== '.' && row.filename !== '..')
+      .map((row) => ({
+        name: row.filename,
+        dir: row.attrs?.isDirectory?.() === true,
+        size: row.attrs?.size ?? null,
+        mtime: row.attrs?.mtime ? new Date(row.attrs.mtime * 1000).toISOString() : null
+      }))
   }
 
   /**
@@ -202,28 +196,8 @@ export class TargetPool {
         binary: bytes.includes(0)
       }
     }
-    const client = await this.ssh.client(host)
-    const head = await new Promise((resolvePromise, reject) => {
-      client.sftp((error, sftp) => {
-        if (error) {
-          reject(error)
-          return
-        }
-        sftp.open(target, 'r', (openError, handle) => {
-          if (openError) {
-            sftp.end()
-            reject(openError)
-            return
-          }
-          const buffer = Buffer.alloc(limit + 1)
-          sftp.read(handle, buffer, 0, limit + 1, 0, (readError, bytesRead) => {
-            sftp.close(handle, () => sftp.end())
-            if (readError) reject(readError)
-            else resolvePromise(buffer.subarray(0, bytesRead))
-          })
-        })
-      })
-    })
+    // PERF-01/PERF-02：同一共享通道上的窗口预取读，最多读 limit+1 字节。
+    const head = await withSftp(this.ssh, host, async (sftp) => await sftpReadRange(sftp, target, 0, limit + 1))
     return {
       text: head.subarray(0, limit).toString('utf8'),
       truncated: head.length > limit,

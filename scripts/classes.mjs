@@ -87,11 +87,7 @@ export const DYNAMIC_CLASS_FAMILIES = [
  */
 export const KNOWN_DEAD_CLASSES = {
   'lib/client': {
-    'rem-badge-warning': 'no status tone builds `warning` (tones: neutral/success/danger/progress); F-06 removes the rule',
-    'rem-pill': 'orphan selector of the deleted row pill; F-06 removes the rule',
-    'rem-search': 'orphan selector of the deleted inline search box; F-06 removes the rule',
-    'sshR-err': 'orphan selector; error surfaces use sshR-panel-error / sshR-sub error text instead (F-06)',
-    'sshR-panel-project-empty': 'orphan selector of the removed project empty state; F-06 removes the rule'
+    'rem-pill': 'no rule left: F-06 deleted the orphan pill selector; only the reduced-motion opt-out (.rem-pill,.rem-pill *,.rem-spin{animation:none}) still names it, so the class stays green there'
   },
   'packages/files/client': {}
 }

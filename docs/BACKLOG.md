@@ -63,6 +63,14 @@
 | B-43 | `check-fire-and-forget` 的 `.then` 规则只能看单条语句 | `scripts/check-fire-and-forget.mjs` 的两条规则（`void` 与游离 `.then` 链）都是语句级静态匹配，不建模跨语句/跨函数数据流：`.then` 结果赋给变量、在别处才 `catch` 的语句不报，`.then` 换行到 `(` 的不报，`if (c) p.then(x)` 这类链也不报（脚本头部 Known misses 明写为**故意偏保守**：宁可漏报也不制造整文件假红） | 若要更严，需要跨语句分析（例如「30 行内既无 `.catch`/`await`/`return` 就报」）并配白名单；属独立一轮工作 | 假红会让门禁被关掉，收益可能为负；静态分析越界容易误判 Promise 语义 | P3 |
 | B-44 | 沙箱 soak 的内存判定是趋势式而非泄漏证明 | `scripts/sandbox.mjs` 的 `memoryVerdict()` 取「前 1/4 采样 heapUsed 中位数 vs 后 1/4 采样中位数」，增长**同时**超过 24 MiB（`MEMSOAK_ABS`）与头部中位数 50%（`MEMSOAK_REL`）才判泄漏；RSS 只记录不判定（`soak.memory.rssBase/rssTail`），采样间隔 `--mem-every` 默认 `max(1, floor(soak/20))`，少于 2 个采样点不判。V8 回收时机不确定，阈值只能宽到「常规运行不误红」，因此**可能漏报慢漏**；也不覆盖浏览器端内存 | 接 `--expose-gc` 的专用压测档（强制 GC 后再比较），或补 `process.memoryUsage().external`/`arrayBuffers` 细分（大 Buffer/句柄类泄漏）；两者都应单独成档，避免把常规 `npm run sandbox` 变成看心情的门禁 | 强制 GC 要给子进程加 flag，与「driver 直接 `node scripts/sandbox.mjs` 可跑」的约束冲突；阈值调严会误红 | P3 |
 
+## 二·补二、0.6.0 迭代遗留（2026-12-08 新增）
+
+| 编号 | 项目 | 现状 | 要做什么 | 风险 | 优先级 |
+| --- | --- | --- | --- | --- | --- |
+| B-45 | split 模式仍无 UI 入口与真实 profile 激活验收 | host-core / terminal / files 三包的 Host 侧与 Client 半均已在源码层面落地，但 files 的聚合侧栏按钮在 `50-panel-store.js`/`86-row-decoration.js`（split 不加载），split 组合只能由宿主调用导出的 `open`/客户端服务；三包都没有真实 profile 独立安装/激活证据，也没有 legacy↔split 回滚演练 | 设计 split 入口接线（每个 feature 包自己的 UI 入口/selector），在独立测试 profile 里逐包启用/禁用并演练回滚；同一 profile 只能二选一 | 双激活会重复路由/轮询/状态写入；改接线前要先冻结最小 slot/事件 contract | P1 |
+| B-46 | `npm run reload` 无法在打包 Desktop 上完成真实 toggle 验收 | DSH Desktop `browserAccess=false` 时所有 HTTP 路由（含 `GET /`）403，permit token 只有 Electron renderer 持有；`scripts/reload.mjs` 现在能自动发现 base、给 `--dry-run`/`--help` 和 403 的三条修复路径，但没有一次“真的 toggle 成功”的本机证据 | 由用户开启 Desktop 的 browser access（或等价许可）后做一次真实 reload 验收；若产品不打算支持，把脚本定位改成“诊断工具”并写明 | reload 失败会误判为插件问题；不要擅自改用户设置或重启应用 | P2 |
+| B-47 | `docs/0.6.0-acceptance.md` / `docs/0.6.0-plan.md` 仍写着旧门禁数量与旧测试计数 | 两份文档是 W8/W13 时点的验收与计划快照，里面“九道门禁”“9/9 全过”“1496/1742 项测试”等行没有逐条标成历史，容易被当成当前现状；本轮 W3 文档同步的写作用域不含这两个文件 | 给历史行加“（历史快照，日期）”或更新门禁清单为 10 道、测试数引用“以当前 `verify` 输出为准”；更新前先确认对应历史结论不变 | 改动会牵涉历史证据的可信度，不能把旧快照数字改写成当前结果 | P2（文档） |
+
 ## 三、已否决（记录原因，不再重复评估）
 
 | 编号 | 项目 | 否决原因 | 结论 |

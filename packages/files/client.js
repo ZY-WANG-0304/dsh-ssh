@@ -29,8 +29,8 @@ const LANG_KEY = 'dsh-ssh-remote.lang'
 const DICT = {
 zh: {
 'files.title': '文件',
-'files.loading': '正在加载…',
-'files.previewTitle': '文件预览',
+'files.loading': '加载中…',
+'files.previewTitle': '预览',
 'common.close': '关闭',
 'common.copy': '复制',
 'common.copied': '已复制',
@@ -46,7 +46,7 @@ zh: {
 en: {
 'files.title': 'Files',
 'files.loading': 'Loading…',
-'files.previewTitle': 'File preview',
+'files.previewTitle': 'Preview',
 'common.close': 'Close',
 'common.copy': 'Copy',
 'common.copied': 'Copied',
@@ -176,10 +176,34 @@ onClick: props.onClick
 }
 
 function Field(props) {
+const generatedRef = useRef(null)
+const labelRef = useRef(null)
+if (generatedRef.current === null) generatedRef.current = `sshR-field-${Math.random().toString(36).slice(2, 10)}`
+if (labelRef.current === null) labelRef.current = `${generatedRef.current}-label`
+const rawChildren = Array.isArray(props.children) ? props.children : [props.children]
+const firstIndex = rawChildren.findIndex((child) => child && typeof child === 'object' && child.props)
+const first = firstIndex >= 0 ? rawChildren[firstIndex] : null
+const fieldId = props.htmlFor || (first && first.props.id) || generatedRef.current
+const labelId = labelRef.current
+const hintId = props.hint ? `${fieldId}-hint` : null
+const enhance = (child, isFirst) => {
+if (!isFirst || !child || typeof child !== 'object' || !child.props) return child
+const type = child.type
+if (typeof type === 'symbol') return child
+const plain = type === 'input' || type === 'select' || type === 'textarea'
+const next = { ...child.props }
+if (!next.id) next.id = fieldId
+if (hintId && !next['aria-describedby']) next['aria-describedby'] = hintId
+if (!plain && props.label && !next['aria-labelledby']) next['aria-labelledby'] = labelId
+const invalid = props.invalid == null ? next.invalid : props.invalid
+if (invalid != null && next['aria-invalid'] == null) next['aria-invalid'] = invalid ? 'true' : 'false'
+return h(type, next)
+}
+const enhanced = rawChildren.map((child, index) => enhance(child, index === firstIndex))
 return h('div', { className: 'sshR-field', style: props.style },
-props.label ? h('label', { htmlFor: props.htmlFor || undefined }, props.label) : null,
-props.children,
-props.hint ? h('p', { className: joinClasses(['sshR-hint', props.hintClassName]) }, props.hint) : null
+props.label ? h('label', { htmlFor: fieldId, id: labelId }, props.label) : null,
+Array.isArray(props.children) ? enhanced : enhanced[0],
+props.hint ? h('p', { id: hintId, className: joinClasses(['sshR-hint', props.hintClassName]) }, props.hint) : null
 )
 }
 
@@ -267,9 +291,56 @@ label ? h('span', null, label) : null
 }
 
 function ModalFallback(props) {
+const cardRef = useRef(null)
+const restoreRef = useRef(null)
+useEffect(() => {
+if (props.open === false) return undefined
+restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+const card = cardRef.current
+if (card && typeof card.querySelector === 'function') {
+const marked = card.querySelector('[data-autofocus="true"]')
+const fallbackTarget = card.querySelector('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[href],[tabindex]')
+const target = marked || fallbackTarget || card
+if (target && typeof target.focus === 'function') target.focus()
+}
+return () => {
+const previous = restoreRef.current
+restoreRef.current = null
+if (previous && typeof previous.focus === 'function') previous.focus()
+}
+}, [props.open])
 useEffect(() => {
 const onKey = (event) => {
-if (event.key === 'Escape' && props.onClose) props.onClose()
+if (event.key === 'Escape' && props.onClose) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+props.onClose()
+return
+}
+if (event.key !== 'Tab') return
+const card = cardRef.current
+if (!card || typeof card.querySelectorAll !== 'function') return
+const focusables = [...card.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')]
+if (focusables.length === 0) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+if (typeof card.focus === 'function') card.focus()
+return
+}
+const first = focusables[0]
+const last = focusables[focusables.length - 1]
+const active = typeof document === 'undefined' ? null : document.activeElement
+const inside = Boolean(active && typeof card.contains === 'function' && card.contains(active))
+if (!inside) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+;(event.shiftKey ? last : first).focus()
+return
+}
+if (!event.shiftKey && active === last) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+first.focus()
+} else if (event.shiftKey && active === first) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+last.focus()
+}
 }
 window.addEventListener('keydown', onKey)
 return () => window.removeEventListener('keydown', onKey)
@@ -283,10 +354,12 @@ if (event.target === event.currentTarget && props.onClose) props.onClose()
 }
 },
 h('div', {
+ref: cardRef,
 className: joinClasses(['rem-dialog', 'rem-modal', props.wide ? 'wide' : null]),
 role: 'dialog',
 'aria-modal': 'true',
 'aria-label': title,
+tabIndex: -1,
 style: props.width ? { width: `min(${props.width}px, calc(100vw - 2rem))`, maxWidth: `min(${props.width}px, calc(100vw - 2rem))` } : undefined
 },
 h('div', { className: 'rem-body' },
@@ -446,17 +519,42 @@ disabled: Boolean(props.disabled),
 className: props.className
 })
 }
+const fallbackListRef = useRef(null)
+const fallbackSelected = options.findIndex((option) => option.value === props.value)
+const onFallbackKeyDown = (event) => {
+if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+if (options.length === 0) return
+event.preventDefault()
+const buttons = fallbackListRef.current && typeof fallbackListRef.current.querySelectorAll === 'function'
+? [...fallbackListRef.current.querySelectorAll('button')]
+: []
+if (buttons.length === 0) return
+const current = buttons.indexOf(typeof document === 'undefined' ? null : document.activeElement)
+let next = 0
+if (event.key === 'End') next = buttons.length - 1
+else if (event.key === 'ArrowLeft') next = current <= 0 ? buttons.length - 1 : current - 1
+else if (event.key === 'ArrowRight') next = (current + 1) % buttons.length
+const target = buttons[next]
+if (!target || target.disabled) return
+if (typeof target.focus === 'function') target.focus()
+const option = options[next]
+if (option && option.value !== props.value && props.onChange) props.onChange(option.value)
+}
 return h('div', {
+ref: fallbackListRef,
 className: joinClasses(['rem-seg-tabs', props.className]),
 role: 'tablist',
-'aria-label': props.label
-}, options.map((option) => h('button', {
+'aria-label': props.label,
+onKeyDown: onFallbackKeyDown
+}, options.map((option, index) => h('button', {
 key: option.value,
 type: 'button',
 role: 'tab',
 className: 'rem-seg-tab',
 title: option.title || undefined,
 'aria-selected': option.value === props.value ? 'true' : 'false',
+'aria-controls': option.panelId || undefined,
+tabIndex: option.value === props.value || (fallbackSelected < 0 && index === 0) ? 0 : -1,
 disabled: Boolean(option.disabled) || Boolean(props.disabled),
 onClick: () => { if (props.onChange) props.onChange(option.value) }
 }, option.label)))
@@ -493,12 +591,18 @@ props.onDismiss ? h(IconBtn, { name: 'x', size: 12, title: t('common.close'), on
 )
 }
 
-async function copyText(text) {
+async function copyText(text, options = {}) {
+const silent = Boolean(options && options.silent)
 const value = text == null ? '' : String(text)
 if (!value) return false
+const fail = () => {
+if (!silent && typeof copyFailureNotice === 'function') copyFailureNotice()
+return false
+}
 if (DshUI && typeof DshUI.writeClipboard === 'function') {
 try {
-return await DshUI.writeClipboard(value)
+const ok = await DshUI.writeClipboard(value)
+if (ok) return true
 } catch (error) {
 }
 }
@@ -520,9 +624,9 @@ document.body.appendChild(area)
 area.select()
 const ok = document.execCommand('copy')
 document.body.removeChild(area)
-return ok
+return ok ? true : fail()
 } catch (error) {
-return false
+return fail()
 }
 }
 
@@ -540,7 +644,6 @@ minus: [['path', { d: 'M5 12h14' }]],
 loader: [['path', { d: 'M21 12a9 9 0 1 1-6.219-8.56' }]],
 alert: [['path', { d: 'm21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3' }], ['path', { d: 'M12 9v4' }], ['path', { d: 'M12 17h.01' }]],
 info: [['circle', { cx: 12, cy: 12, r: 10 }], ['path', { d: 'M12 16v-4' }], ['path', { d: 'M12 8h.01' }]],
-externalLink: [['path', { d: 'M15 3h6v6' }], ['path', { d: 'M10 14 21 3' }], ['path', { d: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6' }]],
 eye: [['path', { d: 'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0' }], ['circle', { cx: 12, cy: 12, r: 3 }]],
 gitBranch: [['line', { x1: 6, y1: 3, x2: 6, y2: 15 }], ['circle', { cx: 18, cy: 6, r: 3 }], ['circle', { cx: 6, cy: 18, r: 3 }], ['path', { d: 'M18 9a9 9 0 0 1-9 9' }]],
 eyeOff: [['path', { d: 'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49' }], ['path', { d: 'M14.084 14.158a3 3 0 0 1-4.242-4.242' }], ['path', { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143' }], ['path', { d: 'm2 2 20 20' }]],
@@ -550,9 +653,6 @@ chevronRight: [['path', { d: 'm9 18 6-6-6-6' }]],
 chevronLeft: [['path', { d: 'm15 18-6-6 6-6' }]],
 server: [['rect', { x: 2, y: 2, width: 20, height: 8, rx: 2, ry: 2 }], ['rect', { x: 2, y: 14, width: 20, height: 8, rx: 2, ry: 2 }], ['path', { d: 'M6 6h.01' }], ['path', { d: 'M6 18h.01' }]],
 cloud: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }]],
-cloudOff: [['path', { d: 'M10.94 5.274A7 7 0 0 1 15.71 10h1.79a4.5 4.5 0 0 1 4.222 6.057' }], ['path', { d: 'M18.796 18.796A4.5 4.5 0 0 1 17.5 19H9a7 7 0 0 1-5.66-11.06' }], ['path', { d: 'm2 2 20 20' }]],
-cloudAlert: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }], ['path', { d: 'M12 12v4' }], ['path', { d: 'M12 19h.01' }]],
-cloudX: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }], ['path', { d: 'm15 11-4 4' }], ['path', { d: 'm11 11 4 4' }]],
 more: [['path', { d: 'M5 12h.01' }], ['path', { d: 'M12 12h.01' }], ['path', { d: 'M19 12h.01' }]],
 squareTerminal: [['path', { d: 'm7 11 2-2-2-2' }], ['path', { d: 'M11 13h4' }], ['rect', { width: 18, height: 18, x: 3, y: 3, rx: 2 }]],
 box: [['path', { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' }], ['path', { d: 'm3.3 7 8.7 5 8.7-5' }], ['path', { d: 'M12 22V12' }]],
@@ -563,7 +663,6 @@ trash: [['path', { d: 'M3 6h18' }], ['path', { d: 'M19 6v14c0 1-1 2-2 2H7c-1 0-2
 copy: [['rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }], ['path', { d: 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2' }]],
 power: [['path', { d: 'M12 2v10' }], ['path', { d: 'M18.4 6.6a9 9 0 1 1-12.77.04' }]],
 rotate: [['path', { d: 'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' }], ['path', { d: 'M3 3v5h5' }]],
-scrollText: [['path', { d: 'M15 12h-5' }], ['path', { d: 'M15 8h-5' }], ['path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }], ['path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }]]
 }
 
 function Icon({ name, size = 14, className }) {
@@ -697,7 +796,7 @@ const api = filesFetchJson
 function fmtBytes(bytes) {
 if (!Number.isFinite(bytes) || bytes <= 0) return '—'
 if (DshUI && typeof DshUI.fileSizeText === 'function') return DshUI.fileSizeText(bytes)
-const units = ['B', 'KB', 'MB', 'GB']
+const units = ['B', 'KiB', 'MiB', 'GiB']
 let value = bytes
 let index = 0
 while (value >= 1024 && index < units.length - 1) { value /= 1024; index += 1 }
@@ -826,12 +925,10 @@ return String((error && error.message) || error || t('common.unknownError'))
 .rem-dialog .rem-head{margin:0 -24px 20px;padding:22px 14px 12px 24px;gap:4px}
 .rem-dialog .rem-head-top{gap:8px}
 .rem-dialog .rem-title-row{gap:8px}
-.rem-form-foot,.rem-connect-foot{margin-top:20px;border-top:0;padding-top:0}
 .rem-form-foot .rem-btn,.rem-connect-foot .rem-btn{height:36px;padding:0 14px;border-radius:var(--dsw-radius-md);font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height)}
 
 /* The diagnostics check column is a plain 11px caption; uppercase tracking is
    the one piece of decorative typography the host has no equivalent for. */
-.rem-diag-check-state{text-transform:none;letter-spacing:normal}
 
 /* One visible focus ring for every control the plugin still draws by hand. The
    :where() keeps the specificity at one class so the shell primitives keep the
@@ -863,45 +960,21 @@ return String((error && error.message) || error || t('common.unknownError'))
 .rem-state-dot[data-state=ongoing]{background:var(--dsw-alias-state-business-primary)}
 .rem-state-dot[data-state=error]{background:var(--dsw-alias-state-error-primary)}
 .rem-path-label{display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--dsw-font-markdown-code-block-font-family);font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);color:var(--dsw-alias-label-secondary)}
-.rem-kbd-keys{display:inline-flex;align-items:center;gap:4px}
-.rem-kbd-keys kbd{display:inline-flex;min-width:18px;height:18px;align-items:center;justify-content:center;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-1);padding:0 3px;font-family:inherit;font-size:var(--dsw-font-xxxs-11-font-size);line-height:1;color:var(--dsw-alias-label-tertiary)}
 
 /* Interactive atom fallbacks for Pill, SegmentedTabs, DisclosureRow and the
    connection indicator: same track/fill tokens the shell uses for those. */
-.rem-pillchip{display:inline-flex;height:24px;align-items:center;gap:4px;border-radius:999px;border:0.5px solid var(--dsw-alias-border-l3);background:transparent;padding:0 10px;font-family:inherit;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);color:var(--dsw-alias-label-secondary);cursor:pointer}
-.rem-pillchip:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.rem-pillchip[data-active=true]{background:var(--dsw-alias-bg-layer-1);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
 .rem-seg-tabs{display:flex;width:fit-content;max-width:100%;gap:2px;padding:4px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-interactive-bg-hover)}
 .rem-seg-tab{display:inline-flex;min-height:28px;align-items:center;justify-content:center;padding:0 16px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);font-weight:500;white-space:nowrap;cursor:pointer}
 .rem-seg-tab[aria-selected=true]{background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-elevation-soft);color:var(--dsw-alias-label-primary)}
-.rem-disclosure{display:flex;min-width:0;flex-direction:column;border-radius:var(--dsw-radius-sm)}
-.rem-disclosure-head{display:flex;min-height:24px;align-items:center;gap:8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;padding:0 4px;color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);text-align:left;cursor:pointer}
-.rem-disclosure-head:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.rem-disclosure-title{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rem-disclosure-body{padding:4px 4px 4px 28px}
-.rem-conn-indicator{display:inline-flex;height:24px;align-items:center;gap:6px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;padding:0 6px;color:var(--dsw-alias-state-warn-primary);font-family:inherit;font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);cursor:pointer}
-.rem-conn-indicator:hover{background:var(--dsw-alias-interactive-bg-hover)}
 
 /* ── A.7 shared layout vocabulary ───────────────────────────────────────
    Frozen class names the feature parts compose pages from. Values follow
    B.10 (12px panel gutters, centred 880px content cap) and A.3 tokens only;
    the later definitions win over the legacy .sshR-row in 30. */
 .sshR-page{display:flex;flex-direction:column;min-width:0;gap:16px}
-.sshR-stack{display:flex;flex-direction:column;gap:8px;min-width:0}
-.sshR-row{display:flex;align-items:center;gap:8px;min-width:0}
-.sshR-section{background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg);padding:12px}
-.sshR-section-head{display:flex;align-items:center;gap:8px;min-width:0;margin:0 0 8px}
-.sshR-section-head>h2,.sshR-section-head>h3,.sshR-section-head>h4,.sshR-section-head>strong{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);font-weight:600;color:var(--dsw-alias-label-primary)}
-.sshR-section-head>.sshR-row,.sshR-section-head>.sshR-stack{margin-left:auto}
-.sshR-muted{color:var(--dsw-alias-label-secondary)}
 .sshR-caption{font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);color:var(--dsw-alias-label-tertiary)}
 .sshR-mono{font-family:var(--rem-mono)}
 .sshR-truncate{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sshR-scroll{min-height:0;overflow-y:auto;overflow-x:hidden;padding-bottom:12px;scrollbar-width:thin;scrollbar-color:var(--dsw-alias-scrollbar-bg-l2) transparent}
-.sshR-scroll::-webkit-scrollbar{width:8px;height:8px}
-.sshR-scroll::-webkit-scrollbar-track{background:transparent}
-.sshR-scroll::-webkit-scrollbar-thumb{border-radius:999px;background:var(--dsw-alias-scrollbar-bg-l2)}
-.sshR-scroll::-webkit-scrollbar-thumb:hover{background:var(--dsw-alias-scrollbar-hover-l2)}
 .sshR-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .sshR-error-row{display:flex;min-width:0;align-items:flex-start;gap:8px;border-radius:var(--dsw-radius-md);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent);padding:8px 10px;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);color:var(--dsw-alias-label-primary)}
 .sshR-error-icon{flex:none;margin-top:2px;color:var(--dsw-alias-state-error-primary)}
@@ -916,34 +989,10 @@ return String((error && error.message) || error || t('common.unknownError'))
 .rem-primitive-invalid{border-color:var(--dsw-alias-state-error-primary)!important}
 .rem-primitive-icon-btn{width:28px;height:28px;padding:0}
 .rem-spin[data-state=ongoing]{animation:none}
-.sshR-radio{display:inline-flex;align-items:center;gap:8px;font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);color:var(--dsw-alias-label-primary);cursor:pointer}
-.sshR-radio input{margin:0;width:14px;height:14px;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}
-.sshR-radio input:disabled{cursor:not-allowed}
-.sshR-radio:has(input:disabled){cursor:not-allowed;color:var(--dsw-alias-label-tertiary)}
-.sshR-textarea{box-sizing:border-box;display:block;width:100%;min-height:72px;resize:vertical;border:0.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);padding:6px 8px;font-family:inherit;font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);color:var(--dsw-alias-label-primary);outline:none}
-.sshR-textarea:focus{border-color:var(--dsw-alias-state-business-primary)}
-.sshR-textarea::placeholder{color:var(--dsw-alias-label-dimmed)}
 .sshR-textarea.rem-primitive-invalid{border-color:var(--dsw-alias-state-error-primary)}
 .sshR-path-copy-wrap{display:inline-flex;min-width:0;max-width:100%;align-items:center;gap:2px}
 .sshR-path-copy{display:inline-flex;flex:none;width:20px;height:20px;align-items:center;justify-content:center;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
 .sshR-path-copy:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
-.sshR-menu{display:flex;min-width:168px;flex-direction:column;gap:2px;padding:4px;border-radius:var(--dsw-radius-lg);background:var(--dsw-menu-surface-fill);box-shadow:var(--dsw-elevation-panel);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);backdrop-filter:var(--dsw-menu-backdrop-filter)}
-.sshR-menu-item{display:flex;min-width:0;align-items:center;gap:8px;height:28px;padding:0 8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);text-align:left;cursor:pointer;white-space:nowrap}
-.sshR-menu-item:hover:not(:disabled),.sshR-menu-item:focus-visible{background:var(--dsw-alias-interactive-bg-hover)}
-.sshR-menu-item:disabled{cursor:not-allowed;opacity:.45}
-.sshR-menu-item[data-danger=true]{color:var(--dsw-alias-state-error-primary)}
-.sshR-menu-item[data-danger=true]:hover:not(:disabled){background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent)}
-.sshR-menu-sep{height:0.5px;margin:4px 0;background:var(--dsw-alias-border-l2)}
-.sshR-select{position:relative;display:flex;min-width:0;flex-direction:column}
-.sshR-select-trigger{display:flex;box-sizing:border-box;width:100%;height:32px;min-width:0;align-items:center;gap:8px;border:0.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);padding:0 8px;font-family:inherit;font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);color:var(--dsw-alias-label-primary);text-align:left;cursor:pointer}
-.sshR-select-trigger:hover:not(:disabled){border-color:var(--dsw-alias-border-l3)}
-.sshR-select-trigger[aria-expanded=true]{border-color:var(--dsw-alias-state-business-primary)}
-.sshR-select-trigger:disabled{cursor:not-allowed;opacity:.5}
-.sshR-select-value{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sshR-select-placeholder{color:var(--dsw-alias-label-dimmed)}
-.sshR-select-trigger>svg{flex:none;width:14px;height:14px;margin-left:auto;color:var(--dsw-alias-label-tertiary)}
-.sshR-select-popup{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:9;max-height:18rem;overflow-y:auto}
-.sshR-select-popup[hidden]{display:none}
 .sshR-empty{display:flex;min-width:0;flex-direction:column;align-items:center;justify-content:center;gap:4px;padding:24px 16px;text-align:center}
 .sshR-empty-icon{display:flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-dimmed)}
 .sshR-empty-title{font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);font-weight:500;color:var(--dsw-alias-label-secondary)}
@@ -952,14 +1001,10 @@ return String((error && error.message) || error || t('common.unknownError'))
 
 /* The host Menu paints its own rows; these two classes only matter for the
    fallback listbox and the active row while arrow-walking it. */
-.sshR-menu-item.active,.sshR-menu-item[aria-selected=true]{background:var(--dsw-alias-interactive-bg-active);color:var(--dsw-alias-label-primary)}
-.sshR-menu-item>svg{flex:none;width:14px;height:14px;color:var(--dsw-alias-label-secondary)}
 
 /* Password field: the reveal button floats over the shell Input wrapper, so the
    wrapper needs the same 34px right inset the legacy .rem-input had. */
-.rem-pwd{position:relative;display:flex;min-width:0;align-items:center}
 .rem-pwd>.sshR-fieldInput{width:100%;padding-right:34px}
-.rem-pwd>.rem-eye{position:absolute;right:4px;top:50%;transform:translateY(-50%)}
 
 /* Modal additions: subtitle line under the title, and a middle width bucket for
    the two-pane forms that are too wide for 380px and too narrow for 760px. */
@@ -986,7 +1031,6 @@ return String((error && error.message) || error || t('common.unknownError'))
 [data-dsh-ssh-row] :where(button,a,[tabindex]):focus-visible,
 .sshR-terminal :where(button,a,[tabindex]):focus-visible,
 .sshR-quick-overlay :where(button,a,input,[tabindex]):focus-visible,
-.sshR-dialog-overlay :where(button,a,input,select,textarea,[tabindex]):focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 /* The dialog card itself only takes programmatic focus; give it a visible ring. */
 .rem-dialog:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 
@@ -1014,7 +1058,6 @@ return String((error && error.message) || error || t('common.unknownError'))
 .sshR-root,.rem-ui{--ssh-bg:var(--dsw-alias-bg-base);--ssh-layer:var(--dsw-alias-bg-layer-1);--ssh-label:var(--dsw-alias-label-primary);--ssh-muted:var(--dsw-alias-label-secondary);--ssh-tertiary:var(--dsw-alias-label-tertiary);--ssh-border:var(--dsw-alias-border-l1);--ssh-hover:var(--dsw-alias-interactive-bg-hover);--ssh-accent:var(--dsw-alias-state-business-primary);--ssh-danger:var(--dsw-alias-state-error-primary);--ssh-ok:var(--dsw-alias-state-success-primary);--ssh-warn:var(--dsw-alias-state-warn-primary);--ssh-radius:var(--dsw-radius-md);color:var(--ssh-label);font-family:var(--dsw-font-family);font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height)}
 .sshR-panel{box-sizing:border-box;height:100%;overflow:auto;padding:28px 32px 48px}
 
-.sshR-sub{color:var(--ssh-muted);font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);margin:0;max-width:760px}
 
 .sshR-btn{appearance:none;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;height:28px;border:0.5px solid transparent;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--ssh-label);padding:0 10px;font-family:var(--dsw-font-family);font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
 .sshR-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
@@ -1031,28 +1074,17 @@ return String((error && error.message) || error || t('common.unknownError'))
 .sshR-btn.outline:hover:not(:disabled){border-color:var(--dsw-alias-border-l4);background:var(--dsw-alias-interactive-bg-hover)}
 
 .sshR-empty{border:1px dashed var(--ssh-border);border-radius:var(--ssh-radius);padding:32px;text-align:center;color:var(--ssh-muted);font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height)}
-.sshR-err{color:var(--ssh-danger);font-size:var(--dsw-font-xxs-12-font-size);margin-top:8px;white-space:pre-wrap;word-break:break-word}
-.sshR-errorBox{border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 30%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 5%,transparent);border-radius:var(--ssh-radius);padding:12px;margin-bottom:12px;font-size:var(--dsw-font-xxs-12-font-size);white-space:pre-wrap;word-break:break-word}
 
 .sshR-field{margin-bottom:12px}
 .sshR-field>label,.sshR-fieldLabel{display:block;font-size:var(--dsw-font-xs-13-font-size);color:var(--ssh-muted);margin-bottom:6px}
 .sshR-input,.sshR-select{box-sizing:border-box;width:100%;height:32px;border:0.5px solid var(--dsw-alias-border-l4);background:var(--dsw-alias-bg-layer-1);color:var(--ssh-label);border-radius:var(--dsw-radius-md);padding:0 8px;font-family:var(--dsw-font-family);font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);outline:none;transition:border-color .12s ease}
 .sshR-input:focus,.sshR-select:focus{border-color:var(--dsw-alias-state-business-primary)}
-.sshR-row{display:flex;gap:10px;align-items:flex-end}
 .sshR-row>.sshR-field{flex:1;margin-bottom:0}
 .sshR-check{display:flex;align-items:center;gap:6px;font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);margin:8px 0;color:var(--ssh-label);cursor:pointer}
 .sshR-check input{width:16px;height:16px;margin:0;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}
 .sshR-hint{font-size:var(--dsw-font-xxs-12-font-size);color:var(--ssh-muted);line-height:var(--dsw-font-xxs-12-line-height);margin:4px 0 0}
 
-.sshR-inline{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .sshR-inline>.sshR-input,.sshR-inline>.sshR-select{flex:1 1 12rem;width:auto;min-width:0}
-.sshR-hostPick{display:flex;flex-direction:column;gap:6px}
-.sshR-hostOption{appearance:none;text-align:left;border:0.5px solid var(--ssh-border);background:var(--ssh-bg);color:var(--ssh-label);border-radius:var(--ssh-radius);padding:9px 11px;font:inherit;font-size:var(--dsw-font-xs-13-font-size);cursor:pointer;display:flex;align-items:center;gap:10px}
-.sshR-hostOption:hover{background:var(--ssh-hover)}
-.sshR-hostOption.active{border-color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-interactive-bg-hover)}
-.sshR-hostName{font-weight:600}
-.sshR-hostAddr{font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size);color:var(--ssh-muted);flex:1;word-break:break-all}
-.sshR-hostMeta{font-size:var(--dsw-font-xxxs-11-font-size);color:var(--ssh-muted);border:1px solid var(--ssh-border);border-radius:999px;padding:1px 6px}
 
 @media (max-width:720px){.sshR-panel{padding:18px 14px 40px}}
 /* ── SSH remote dialog surfaces ──────────────────────────────────────────────────────
@@ -1069,33 +1101,17 @@ return String((error && error.message) || error || t('common.unknownError'))
 .rem-head{display:flex;flex-direction:column;gap:16px}
 .rem-head-top{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
 .rem-head-titles{display:flex;min-width:0;flex-direction:column;gap:4px}
-.rem-title-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .rem-title{margin:0;font-size:var(--dsw-font-base-16-font-size);font-weight:500;line-height:var(--dsw-font-base-16-line-height);color:var(--rem-fg)}
-.rem-desc{margin:0;font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);color:var(--rem-fg-subtle);text-wrap:pretty}
-.rem-preview{margin:0;font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted);word-break:break-all}
 .rem-head-actions{display:flex;flex-shrink:0;align-items:center;gap:4px}
-.rem-wizard-nav{display:flex;align-items:center;gap:8px;font-size:var(--dsw-font-xxs-12-font-size)}
-.rem-wizard{display:flex;align-items:center;gap:8px;list-style:none;margin:0;padding:0}
-.rem-wizard li{display:flex;min-width:0;align-items:center;gap:8px;color:var(--rem-muted)}
-.rem-wizard li[data-current]{font-weight:500;color:var(--rem-fg)}
-.rem-wizard-sep{width:20px;height:1px;background:var(--rem-border)}
-.rem-wizard-dot{display:flex;width:16px;height:16px;flex-shrink:0;align-items:center;justify-content:center;border-radius:var(--dsw-radius-sm);border:1px solid var(--rem-border);font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height)}
-.rem-wizard li[data-current] .rem-wizard-dot{border-color:var(--rem-primary);background:var(--rem-primary);color:var(--rem-primary-fg)}
-.rem-wizard-dot svg{width:10px;height:10px}
 .rem-btn{display:inline-flex;height:28px;flex-shrink:0;align-items:center;justify-content:center;gap:4px;white-space:nowrap;border-radius:var(--dsw-radius-sm);border:0.5px solid transparent;background:transparent;padding:0 10px;font-family:inherit;font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);color:var(--rem-fg);cursor:pointer;transition:background-color .12s,color .12s,border-color .12s;outline:none;user-select:none}
 .rem-btn:disabled{pointer-events:none;opacity:.4;cursor:not-allowed}
 .rem-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
 .rem-btn svg{pointer-events:none;flex-shrink:0;width:14px;height:14px}
-.rem-btn-default{background:var(--rem-primary);color:var(--rem-primary-fg)}
-.rem-btn-default:hover{background:var(--dsw-alias-button-primary-hover)}
-.rem-btn-outline{background:transparent;color:var(--rem-fg);box-shadow:inset 0 0 0 0.5px var(--dsw-alias-border-l3)}
-.rem-btn-outline:hover{box-shadow:inset 0 0 0 0.5px var(--dsw-alias-border-l4);background:var(--dsw-alias-interactive-bg-hover)}
 .rem-btn-secondary{background:var(--dsw-alias-bg-module-platform);color:var(--rem-fg)}
 .rem-btn-secondary:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .rem-btn-ghost{background:transparent;color:var(--rem-fg)}
 .rem-btn-ghost:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--rem-fg)}
 
-.rem-btn-sm{height:24px;padding:0 8px;font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height)}
 .rem-btn-icon{width:28px;height:28px;padding:0;border-radius:var(--dsw-radius-sm)}
 .rem-btn-icon svg{width:14px;height:14px}
 
@@ -1123,173 +1139,15 @@ return String((error && error.message) || error || t('common.unknownError'))
 .rem-seg button[aria-pressed=true]{background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-elevation-soft);color:var(--rem-fg)}
 .rem-seg button:not([aria-pressed=true]):not(:disabled):hover{color:var(--rem-fg)}
 .rem-seg button:disabled{cursor:not-allowed;opacity:.4}
-.rem-step-device{display:flex;min-height:0;flex:1;flex-direction:column;gap:16px}
-.rem-search-wrap{position:relative}
-.rem-search-icon{position:absolute;left:12px;top:50%;width:16px;height:16px;transform:translateY(-50%);color:var(--rem-muted);pointer-events:none}
-.rem-search-icon svg{width:16px;height:16px}
-.rem-search-input{height:36px;padding-left:36px}
-.rem-scroll{min-height:0;flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:16px}
-.rem-section-title{margin:0 0 8px;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted);text-wrap:pretty}
-.rem-section-mono{margin-left:8px;font-family:var(--rem-mono);font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted)}
-.rem-device-item{margin-bottom:8px}
-.rem-device{display:flex;width:100%;align-items:center;gap:12px;border-radius:var(--dsw-radius-sm);padding:8px;text-align:left;background:transparent;border:0;color:var(--rem-fg);font:inherit;cursor:pointer}
-.rem-device:hover{background:var(--rem-hover)}
-.rem-device:focus-visible{background:var(--rem-hover);outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
-.rem-device:disabled{opacity:.5;pointer-events:none}
-.rem-device-icon{display:flex;width:32px;height:32px;flex-shrink:0;align-items:center;justify-content:center;border-radius:var(--dsw-radius-sm);background:var(--rem-surface);color:var(--rem-muted)}
-.rem-device-icon-ssh{background:var(--rem-ssh-surface);color:var(--rem-ssh-fg)}
-.rem-device-icon-wsl{background:var(--rem-wsl-surface);color:var(--rem-wsl-fg)}
-.rem-device-icon-docker{background:var(--rem-docker-surface);color:var(--rem-docker-fg)}
-.rem-device-icon svg{width:16px;height:16px}
-.rem-device-main{min-width:0;flex:1}
-.rem-device-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsw-font-s-14-font-size);font-weight:500}
-.rem-device-desc{display:block;word-break:break-all;font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted)}
-.rem-chips{margin-left:52px;display:flex;flex-wrap:wrap;gap:4px}
-.rem-chip{display:flex;max-width:100%;align-items:center;gap:4px;border-radius:var(--dsw-radius-sm);border:1px solid var(--rem-border);background:var(--rem-surface);padding:2px 8px;font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted);cursor:pointer;line-height:var(--dsw-font-xxs-12-line-height)}
-.rem-chip:hover{background:var(--rem-hover)}
-.rem-chip svg{width:12px;height:12px;flex-shrink:0}
-.rem-chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rem-new-row{display:flex;flex-wrap:wrap;gap:8px;border-top:1px solid var(--rem-border);padding-top:12px}
-.rem-kbd-hint{margin:0;border-top:1px solid var(--rem-border);padding-top:12px;font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted);text-wrap:pretty}
-.rem-badge{display:inline-flex;height:20px;width:fit-content;flex-shrink:0;align-items:center;gap:4px;white-space:nowrap;border-radius:999px;border:0;padding:1px 8px;font-size:var(--dsw-font-xxxs-11-font-size);font-weight:500;line-height:17px}
-.rem-badge svg{width:12px;height:12px}
-.rem-badge-dot{width:6px;height:6px;border-radius:50%;flex:none}
-.rem-badge-neutral{color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-module-platform)}
-.rem-badge-neutral .rem-badge-dot{background:var(--dsw-alias-state-idle-primary)}
-.rem-badge-success{color:var(--dsw-alias-state-success-primary);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent)}
-.rem-badge-success .rem-badge-dot{background:var(--dsw-alias-state-success-primary)}
-.rem-badge-progress{color:var(--dsw-alias-state-business-primary);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent)}
-.rem-badge-progress .rem-badge-dot{background:var(--dsw-alias-state-business-primary);animation:rem-pulse 2s cubic-bezier(.4,0,.6,1) infinite}
-.rem-badge-warning{color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent)}
-.rem-badge-warning .rem-badge-dot{background:var(--dsw-alias-state-warn-primary)}
-.rem-badge-danger{color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent)}
-.rem-badge-danger .rem-badge-dot{background:var(--dsw-alias-state-error-primary)}
-.rem-badge-ssh{color:var(--rem-ssh-fg);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent)}
-.rem-badge-wsl{color:var(--rem-wsl-fg);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent)}
-.rem-badge-docker{color:var(--rem-docker-fg);background:var(--rem-docker-surface)}
-.rem-form{display:flex;min-height:0;flex:1;flex-direction:column}
-.rem-form-scroll{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:16px;padding-right:4px}
-.rem-type-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
-.rem-fields{display:flex;flex-direction:column;gap:16px}
-.rem-field{display:block;min-width:0}
-.rem-grid-host{display:grid;grid-template-columns:minmax(0,1fr) 6rem;gap:12px}
 
-.rem-auth-row{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
-.rem-field-err{margin:6px 0 0;display:flex;align-items:flex-start;gap:4px;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-danger)}
-.rem-field-err svg{width:14px;height:14px;margin-top:2px;flex-shrink:0}
-.rem-hint{margin:6px 0 0;font-size:var(--dsw-font-xxs-12-font-size);display:flex;align-items:flex-start;gap:6px;color:var(--rem-muted);text-wrap:pretty}
-.rem-hint-warning{color:var(--rem-warning-fg)}
-.rem-hint-success{color:var(--rem-success-fg)}
-.rem-truncate.muted{color:var(--rem-muted)}
-.rem-adv-toggle{display:inline-flex;height:24px;align-items:center;gap:4px;margin-left:-4px;padding:0 4px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--rem-muted);font:inherit;font-size:var(--dsw-font-s-14-font-size);cursor:pointer}
-.rem-adv-toggle:hover{background:var(--rem-hover);color:var(--rem-fg)}
-.rem-adv-toggle svg{width:14px;height:14px;transition:transform .15s}
-.rem-adv-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
-.rem-adv-panel{display:flex;flex-direction:column;gap:12px;padding-top:8px}
-.rem-pwd{position:relative}
 .rem-pwd .rem-input{padding-right:40px}
-.rem-eye{position:absolute;right:4px;top:50%;transform:translateY(-50%);display:inline-flex;width:24px;height:24px;align-items:center;justify-content:center;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--rem-fg);cursor:pointer}
-.rem-eye:hover{background:var(--rem-hover)}
-.rem-eye svg{width:16px;height:16px}
-.rem-form-foot{margin-top:20px;display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid var(--rem-border);padding-top:16px}
-.rem-form-foot.end{justify-content:flex-end}
 
-.rem-import-wrap{position:relative}
-.rem-docker-picker{position:relative}
 .rem-input.as-button.docker-trigger{width:100%;height:36px;font-weight:400}
-.rem-docker-menu{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:6;display:flex;flex-direction:column;border-radius:var(--dsw-radius-lg);border:1px solid var(--dsw-alias-border-l2);background:var(--rem-menu);padding:4px;box-shadow:var(--dsw-elevation-panel);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);backdrop-filter:var(--dsw-menu-backdrop-filter)}
-.rem-docker-search{height:32px;width:calc(100% - 8px);margin:2px 4px}
-.rem-docker-list{display:flex;max-height:14rem;flex-direction:column;gap:1px;overflow:auto;scroll-padding-block:4px}
-.rem-docker-empty{display:flex;min-height:32px;align-items:center;gap:8px;padding:16px 12px;border-radius:var(--dsw-radius-sm);font-size:var(--dsw-font-s-14-font-size);color:var(--rem-muted)}
-.rem-docker-item{display:flex;min-height:32px;align-items:center;gap:8px;padding:4px 8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--rem-fg);font:inherit;font-size:var(--dsw-font-s-14-font-size);text-align:left;cursor:pointer}
-.rem-docker-item:hover,.rem-docker-item[data-selected=true]{background:var(--rem-menu-hover)}
-.rem-docker-item-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rem-docker-item svg{flex-shrink:0;color:var(--rem-muted)}
-.rem-import-menu{position:absolute;right:0;top:calc(100% + 6px);z-index:5;display:flex;max-height:15rem;width:20rem;max-width:calc(100vw - 2rem);flex-direction:column;gap:2px;overflow:auto;overscroll-behavior:contain;border-radius:var(--dsw-radius-lg);border:1px solid var(--dsw-alias-border-l2);background:var(--rem-menu);padding:4px;box-shadow:var(--dsw-elevation-panel);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);backdrop-filter:var(--dsw-menu-backdrop-filter)}
 
-.rem-connect{display:flex;min-height:0;flex:1;flex-direction:column;gap:24px}
-.rem-connect-scroll{display:flex;min-height:0;flex:1;flex-direction:column;gap:16px;overflow-y:auto}
-.rem-conn-head{display:flex;flex-shrink:0;flex-direction:column;gap:4px}
-.rem-conn-title-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.rem-conn-title{margin:0;font-size:var(--dsw-font-s-14-font-size);font-weight:600}
-.rem-conn-target{margin:0;font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted);word-break:break-all}
-.rem-phases{list-style:none;margin:0;padding:4px 0;display:flex;flex-shrink:0;flex-direction:column;gap:2px}
-.rem-phase{position:relative;display:flex;min-width:0;flex-shrink:0;align-items:flex-start;gap:12px;border-radius:var(--dsw-radius-sm);padding:8px 10px;font-size:var(--dsw-font-xxs-12-font-size)}
-.rem-phase[data-status=active]{background:var(--rem-surface)}
-.rem-phase-line{position:absolute;left:20px;top:32px;bottom:0;border-left:1px solid var(--rem-border)}
-.rem-phase-dot{position:relative;z-index:1;margin-top:2px;display:flex;width:20px;height:20px;flex-shrink:0;align-items:center;justify-content:center;border-radius:50%;border:1px solid var(--rem-border);color:var(--rem-muted)}
-.rem-phase-dot svg{width:12px;height:12px}
-.rem-phase[data-status=complete] .rem-phase-dot{border-color:var(--rem-success);background:var(--rem-success-surface);color:var(--rem-success-fg)}
-.rem-phase[data-status=active] .rem-phase-dot{border-color:var(--rem-progress);color:var(--rem-progress)}
-.rem-phase[data-status=failed] .rem-phase-dot{border-color:var(--rem-danger);color:var(--rem-danger)}
-.rem-dotmark{width:6px;height:6px;border-radius:50%;background:currentColor}
-.rem-phase-main{min-width:0;flex:1}
-.rem-phase-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.rem-phase-title{color:var(--rem-fg)}
-.rem-phase[data-status=pending] .rem-phase-title{color:var(--rem-muted)}
-.rem-phase[data-status=active] .rem-phase-title{font-weight:600}
-.rem-phase-time{font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted);font-variant-numeric:tabular-nums}
-.rem-phase-sub{margin:2px 0 0;font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted);word-break:break-word}
-.rem-log{display:flex;flex-direction:column}
-.rem-log-toggle{display:inline-flex;height:24px;align-self:flex-start;align-items:center;gap:4px;border:0;background:transparent;padding:0;color:var(--rem-fg);font:inherit;font-size:var(--dsw-font-s-14-font-size);cursor:pointer}
-.rem-log-toggle svg{width:14px;height:14px;transition:transform .15s}
-.rem-log-toggle[aria-expanded=true] svg{transform:rotate(90deg)}
-.rem-log-count{color:var(--rem-muted)}
-.rem-log-box{margin-top:4px;display:flex;max-height:12rem;flex-direction:column;gap:4px;overflow-y:auto;border-radius:var(--dsw-radius-sm);border:1px solid var(--rem-border);background:var(--rem-bg);padding:8px 12px;font-family:var(--rem-mono);font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height)}
-.rem-log-line{display:flex;min-width:0;width:100%;color:var(--rem-fg)}
 
-.rem-log-level{margin:0 8px}
-.rem-log-empty{display:flex;align-items:center;justify-content:center;padding:8px 0;color:var(--rem-muted)}
-.rem-connect-foot{display:flex;flex-shrink:0;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--rem-border);padding-top:12px}
-.rem-status-block{display:flex;flex-direction:column;gap:8px;border-radius:var(--dsw-radius-xs);border:1px solid var(--rem-danger);background:var(--rem-danger-surface);padding:12px 14px;color:var(--rem-danger-fg)}
-.rem-status-title{display:flex;align-items:center;gap:8px;margin:0;font-size:var(--dsw-font-xxs-12-font-size);font-weight:500}
-.rem-status-title svg{width:16px;height:16px;flex-shrink:0}
-.rem-status-reason{margin:0;font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted)}
-.rem-status-hint{display:flex;align-items:flex-start;gap:6px;margin:0;font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height);color:var(--rem-fg)}
-.rem-status-hint svg{width:14px;height:14px;flex-shrink:0;margin-top:1px;opacity:.7}
-.rem-error-details{font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted)}
-.rem-error-details summary{cursor:pointer;font-size:var(--dsw-font-xxxs-11-font-size)}
-.rem-error-details pre{margin:6px 0;max-height:8rem;overflow:auto;font-size:var(--dsw-font-xxxs-11-font-size);white-space:pre-wrap;word-break:break-word}
-.rem-status-actions{display:flex;flex-wrap:wrap;gap:8px;padding-top:2px}
-.rem-install-card{margin-top:8px;display:flex;flex-direction:column;gap:8px;border-radius:var(--dsw-radius-xs);border:1px solid var(--rem-border);background:var(--rem-bg);padding:12px 14px;font-size:var(--dsw-font-xxs-12-font-size)}
-.rem-install-title{display:flex;align-items:center;gap:8px;margin:0;font-size:var(--dsw-font-xxs-12-font-size);font-weight:500}
-.rem-install-title svg{width:16px;height:16px;flex-shrink:0}
-.rem-install-note{margin:0;color:var(--rem-muted);font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height)}
-.rem-install-grid{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:16px;row-gap:4px;margin:0;font-size:var(--dsw-font-xxxs-11-font-size)}
-.rem-install-grid dt{color:var(--rem-muted)}
-.rem-install-grid dd{margin:0;font-family:var(--rem-mono);word-break:break-word}
-.rem-install-grid dd.break{word-break:break-all}
-.rem-install-actions{display:flex;flex-wrap:wrap;gap:8px;padding-top:2px}
-.rem-progress{display:flex;flex-direction:column;gap:4px;margin-top:4px}
-.rem-progress-text{font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted);font-variant-numeric:tabular-nums}
-.rem-progress-bar{height:4px;max-width:24rem;overflow:hidden;border-radius:999px;background:var(--rem-surface)}
-.rem-progress-fill{height:100%;border-radius:999px;background:var(--rem-progress)}
 /* The wizard scrolls the same check rows the diagnostics panel shows; it only
    needs a rule between them and the stage list. */
-.rem-connect-checks{margin-top:6px;padding-top:8px;border-top:1px solid var(--rem-border)}
-.rem-log-copy{align-self:flex-end;border:0;background:transparent;color:var(--rem-fg);font:inherit;font-size:var(--dsw-font-xxxs-11-font-size);cursor:pointer;padding:2px 4px}
-.rem-log-copy:hover{text-decoration:underline}
-.rem-dir{display:flex;min-height:0;flex:1;flex-direction:column;gap:12px}
-.rem-dir-scroll{display:flex;min-height:0;flex:1;flex-direction:column;gap:12px;overflow-y:auto}
-.rem-connected{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;border-radius:var(--dsw-radius-sm);background:var(--rem-success-surface);padding:8px 12px;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-success-fg)}
-.rem-connected-left{display:flex;min-width:0;align-items:center;gap:8px}
-.rem-connected-left svg{width:16px;height:16px;flex-shrink:0}
-.rem-rename{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
-.rem-rename-label{font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted)}
 .rem-rename .rem-input{height:28px;max-width:16rem;font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size)}
-.rem-rename-hint{font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted)}
-.rem-recent{display:flex;min-width:0;flex-direction:column;gap:6px}
-.rem-recent-label{display:block;font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted)}
-.rem-recent-chips{display:flex;min-width:0;flex-wrap:wrap;gap:8px}
-.rem-recent-chip{display:inline-flex;max-width:100%;height:auto;align-items:center;gap:4px;border-radius:var(--dsw-radius-sm);border:1px solid var(--rem-border);background:transparent;padding:4px 8px;font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);color:var(--rem-fg);text-align:left;cursor:pointer;transition:background-color .15s,border-color .15s}
-.rem-recent-chip:hover{border-color:var(--rem-border-hover);background:color-mix(in oklab,var(--rem-input) 50%,transparent)}
-.rem-recent-chip[data-selected=true]{background:var(--rem-secondary);border-color:transparent}
-.rem-recent-chip svg{width:14px;height:14px;flex-shrink:0;color:var(--rem-muted)}
-.rem-recent-chip span{word-break:break-all;white-space:normal;text-align:left}
-.rem-browser-wrap{display:flex;min-height:12rem;flex-shrink:0;overflow:hidden}
-.rem-willopen{margin:0;font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted);word-break:break-all}
-.rem-dir-foot{display:flex;align-items:center;justify-content:flex-end;gap:12px;border-top:1px solid var(--rem-border);padding-top:12px}
-.rem-dir-foot .rem-later{margin-right:auto}
 .rem-browser{display:flex;min-height:0;flex:1;flex-direction:column;gap:12px;border-radius:var(--dsw-radius-sm);border:1px solid var(--rem-border);background:var(--rem-surface);padding:12px}
 .rem-browser-form{display:flex;flex-direction:column;gap:8px}
 @media (min-width:40rem){.rem-browser-form{flex-direction:row}}
@@ -1304,9 +1162,6 @@ return String((error && error.message) || error || t('common.unknownError'))
 .rem-browser-up{height:40px;padding:0 12px}
 .rem-browser-empty{padding:16px;text-align:center;font-size:var(--dsw-font-s-14-font-size);color:var(--rem-fg-subtle)}
 .rem-browser-error{font-size:var(--dsw-font-s-14-font-size);color:var(--rem-danger)}
-.rem-error{display:flex;align-items:flex-start;gap:12px;border-radius:var(--dsw-radius-sm);background:var(--rem-danger-surface);padding:12px;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-danger-fg)}
-.rem-error svg{width:16px;height:16px;margin-top:2px;flex-shrink:0}
-.rem-pill{position:fixed;left:16px;bottom:64px;z-index:55;display:flex;width:272px;flex-direction:column;gap:4px;font-family:var(--rem-font);font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);color:var(--rem-fg)}
 
 .rem-scroll::-webkit-scrollbar,.rem-form-scroll::-webkit-scrollbar,.rem-connect-scroll::-webkit-scrollbar,.rem-dir-scroll::-webkit-scrollbar,.rem-browser-list::-webkit-scrollbar,.rem-log-box::-webkit-scrollbar{width:8px;height:8px}
 .rem-scroll::-webkit-scrollbar-track,.rem-form-scroll::-webkit-scrollbar-track,.rem-connect-scroll::-webkit-scrollbar-track,.rem-dir-scroll::-webkit-scrollbar-track,.rem-browser-list::-webkit-scrollbar-track,.rem-log-box::-webkit-scrollbar-track{background:transparent}
@@ -1316,175 +1171,30 @@ return String((error && error.message) || error || t('common.unknownError'))
 
 /* The device row rules (.rem-device-icon/-name/-main/-desc) are declared once
    with the picker above (139-151). Only the onboarding inline link is local. */
-.rem-device-link{border:0;background:transparent;padding:0;color:var(--rem-muted);font:inherit;font-size:var(--dsw-font-xxs-12-font-size);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
-.rem-device-link:hover{color:var(--rem-fg)}
-.rem-device-link:disabled{opacity:.5;cursor:not-allowed}
 
-.rem-device-menu{max-height:32rem}
-.rem-import-menu.rem-device-menu,.rem-floating-menu.rem-import-menu.rem-device-menu{max-height:min(32rem,calc(100vh - 2rem))}
 
-.rem-switch{box-sizing:border-box;position:relative;display:inline-flex;width:36px;height:20px;flex:none;align-items:center;border:0;border-radius:999px;background:var(--dsw-alias-border-l3);padding:2px;cursor:pointer;transition:background .12s ease}
-.rem-switch[aria-checked=true]{background:var(--dsw-alias-brand-primary)}
-.rem-switch span{display:block;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-switch-thumb);transform:translateX(0);transition:transform .12s ease}
-.rem-switch[aria-checked=true] span{transform:translateX(16px)}
-.rem-switch:disabled{opacity:.5;cursor:not-allowed}
-.rem-search{position:relative;display:flex;align-items:center;margin:0 0 8px}
-.rem-search svg{position:absolute;left:10px;color:var(--rem-muted);pointer-events:none}
-.rem-search input{width:100%;height:32px;border:1px solid var(--rem-input-border);border-radius:var(--dsw-radius-sm);background:var(--rem-input);padding:0 10px 0 32px;color:var(--rem-fg);font:inherit;font-size:var(--dsw-font-xs-13-font-size);outline:none}
-.rem-search input:focus{border-color:var(--rem-input-border-focus);background:var(--rem-input-focused)}
 
 .rem-btn.danger{color:var(--rem-danger)}
 
 .rem-dialog.rem-modal{top:50%;transform:translate(-50%,-50%)}
 .rem-modal-body{min-height:0;flex:1;overflow:auto}
 .rem-modal-foot{display:flex;justify-content:flex-end;gap:8px;border-top:1px solid var(--rem-border);padding-top:12px}
-.rem-pre{margin:0;max-height:24rem;overflow:auto;border-radius:var(--dsw-radius-sm);border:1px solid var(--rem-border);background:var(--rem-bg);padding:8px 12px;font-family:var(--rem-mono);font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height);color:var(--rem-fg);white-space:pre-wrap;word-break:break-word}
-.rem-diag-lead{margin:0 0 12px;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted)}
-.rem-diag-loading{display:flex;align-items:center;gap:8px;padding:24px 4px;font-size:var(--dsw-font-xs-13-font-size);color:var(--rem-muted)}
-.rem-diag-verdict{display:flex;align-items:center;gap:8px;border-radius:var(--dsw-radius-sm);border:1px solid var(--rem-border);background:var(--rem-bg);padding:10px 12px;font-size:var(--dsw-font-xs-13-font-size);font-weight:500}
-.rem-diag-verdict.is-ok{color:var(--rem-success-fg)}
-.rem-diag-verdict.is-warn{color:var(--rem-warning-fg)}
-.rem-diag-verdict.is-error{color:var(--rem-danger)}
-.rem-diag-section{margin-top:16px}
-.rem-diag-title{margin:0 0 8px;font-size:var(--dsw-font-xxs-12-font-size);font-weight:600;color:var(--rem-muted)}
-.rem-diag-checks{display:flex;margin:0;padding:0;list-style:none;flex-direction:column;gap:8px}
-.rem-diag-check{display:flex;align-items:flex-start;gap:8px;font-size:var(--dsw-font-xs-13-font-size)}
-.rem-diag-check>svg{flex:none;margin-top:2px;color:var(--rem-muted)}
-.rem-diag-check.is-ok>svg{color:var(--rem-success-fg)}
-.rem-diag-check.is-warn>svg{color:var(--rem-warning-fg)}
-.rem-diag-check.is-error>svg{color:var(--rem-danger)}
-.rem-diag-check-main{display:flex;min-width:0;flex:1;flex-direction:column;gap:2px}
-.rem-diag-check-title{font-weight:500}
-.rem-diag-check-detail{font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted);word-break:break-word}
-.rem-diag-check-hint{font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-fg-subtle)}
-.rem-diag-check-state{flex:none;font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted);text-transform:uppercase;letter-spacing:.04em}
-.rem-diag-grid{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:0;font-size:var(--dsw-font-xs-13-font-size)}
-.rem-diag-grid dt{color:var(--rem-muted)}
-.rem-diag-grid dd{margin:0;min-width:0;word-break:break-word}
-.rem-diag-log{margin:0;max-height:12rem;overflow:auto;border-radius:var(--dsw-radius-sm);border:1px solid var(--rem-border);background:var(--rem-bg);padding:8px 12px;font-family:var(--rem-mono);font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height);color:var(--rem-fg);white-space:pre-wrap;word-break:break-word}
-.rem-diag-foot{display:flex;width:100%;align-items:center;justify-content:space-between;gap:8px}
-.rem-diag-foot-right{display:flex;align-items:center;gap:8px}
-.rem-onboarding{border:1px solid var(--rem-border);border-radius:var(--dsw-radius-md);background:var(--rem-dialog);padding:16px}
-.rem-onboarding-head{display:flex;align-items:flex-start;gap:10px}
-.rem-onboarding-icon{display:flex;height:32px;width:32px;flex:none;align-items:center;justify-content:center;border-radius:var(--dsw-radius-sm);background:var(--rem-hover);color:var(--rem-fg)}
-.rem-onboarding-title{margin:0;font-size:var(--dsw-font-s-14-font-size);font-weight:600}
-.rem-onboarding-lead{margin:2px 0 0;font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);color:var(--rem-muted)}
-.rem-onboarding-steps{display:flex;margin:14px 0 0;padding:0;list-style:none;flex-direction:column;gap:10px}
-.rem-onboarding-step{display:flex;gap:10px}
-.rem-onboarding-index{display:flex;height:20px;width:20px;flex:none;align-items:center;justify-content:center;border-radius:50%;border:1px solid var(--rem-border);font-size:var(--dsw-font-xxxs-11-font-size);color:var(--rem-muted)}
-.rem-onboarding-step-title{margin:0;font-size:var(--dsw-font-xs-13-font-size);font-weight:500}
-.rem-onboarding-step-detail{margin:2px 0 0;font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);color:var(--rem-muted)}
-.rem-onboarding-note{margin:14px 0 0;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted)}
-.rem-onboarding-actions{display:flex;margin-top:12px;align-items:center;gap:12px}
 
-.rem-reconnect-banner{position:fixed;left:16px;bottom:16px;z-index:60;display:flex;width:min(400px,calc(100vw - 32px));align-items:flex-start;gap:10px;border-radius:var(--dsw-radius-lg);border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);padding:12px 14px;box-shadow:var(--dsw-elevation-panel);font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height)}
-.rem-reconnect-banner>svg{flex:none;margin-top:2px;color:var(--rem-warning-fg)}
-.rem-reconnect-main{min-width:0;flex:1}
-.rem-reconnect-title{margin:0;font-weight:500}
-.rem-reconnect-detail{margin:2px 0 0;color:var(--rem-muted);line-height:var(--dsw-font-xxs-12-line-height)}
-.rem-reconnect-actions{display:flex;flex:none;flex-direction:column;align-items:flex-end;gap:4px}
 
 @keyframes rem-spin{to{transform:rotate(360deg)}}
 @keyframes rem-pulse{50%{opacity:.5}}
 .rem-ui .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 /* ── device-management wizard header ───────────────────────────────────────── */
-.rem-import-btn{display:inline-flex;height:32px;flex-shrink:0;align-items:center;gap:6px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;padding:0 8px;font:inherit;font-size:var(--dsw-font-s-14-font-size);color:var(--rem-muted);cursor:pointer}
-.rem-import-btn:hover{background:var(--rem-hover);color:var(--rem-fg)}
-.rem-import-btn:disabled{cursor:not-allowed;opacity:.5}
-.rem-import-btn svg{width:14px;height:14px;flex-shrink:0}
-.rem-import-btn .rem-chev{width:14px;height:14px;transition:transform .15s}
-.rem-import-btn[aria-expanded=true] .rem-chev{transform:rotate(180deg)}
 
-.rem-alias-row{display:flex;flex-wrap:wrap;align-items:center;gap:1px 12px}
-.rem-alias-chip{display:inline-flex;height:28px;align-items:center;gap:6px;border:1px solid var(--rem-ssh-border);border-radius:var(--dsw-radius-sm);background:var(--rem-ssh-surface);padding:0 2px 0 8px;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-ssh-fg)}
-.rem-alias-chip>span{max-width:16rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rem-alias-chip svg{width:14px;height:14px;flex-shrink:0}
-.rem-alias-chip button{display:inline-flex;width:20px;height:20px;align-items:center;justify-content:center;border:0;border-radius:var(--dsw-radius-xs);background:transparent;color:inherit;cursor:pointer}
-.rem-alias-chip button:hover{background:var(--rem-hover)}
-.rem-alias-hint{font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted)}
-.rem-adv-group{display:flex;flex-direction:column;gap:6px}
 .rem-adv-group .rem-seg{flex-wrap:wrap;width:auto}
 .rem-adv-group .rem-seg button{white-space:normal;text-align:center;padding:4px 12px}
-.rem-adv-desc{margin:0;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-muted);text-wrap:pretty}
 /* ── create-project dialog ─────────────────────────────────────────────────── */
-.rem-create-center{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;pointer-events:none}
 .rem-create-center .rem-dialog{pointer-events:auto}
 .rem-dialog.rem-create{position:relative;top:auto;left:auto;transform:none;width:100%;max-width:32rem;max-height:calc(100vh - 4rem);gap:16px;padding:22px 24px 24px}
-.rem-floating-menu{position:fixed;max-height:min(70vh,20rem);overflow-y:auto}
-.rem-floating-menu.rem-import-menu{max-height:15rem}
-.rem-create-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
-.rem-create-title{margin:0;font-size:var(--dsw-font-base-16-font-size);font-weight:500;line-height:var(--dsw-font-base-16-line-height);color:var(--rem-fg)}
-.rem-create-body{display:flex;min-height:0;flex-direction:column;gap:20px;overflow-y:auto}
-.rem-create-field{display:grid;min-width:0;gap:6px}
-.rem-create-field>.sshR-fieldLabel,.rem-adv-group>.sshR-fieldLabel,.rem-auth-row>.sshR-fieldLabel{margin-bottom:0}
-.rem-create-input{height:32px;border-radius:var(--dsw-radius-md)}
-.rem-select-wrap{position:relative;min-width:0}
-.rem-select-trigger{display:flex;box-sizing:border-box;width:100%;min-width:0;height:32px;align-items:center;gap:8px;border:0.5px solid var(--rem-input-border);border-radius:var(--dsw-radius-md);background:var(--rem-input);padding:0 8px;font:inherit;font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);color:var(--rem-fg);text-align:left;cursor:pointer}
-.rem-select-trigger:hover{border-color:var(--rem-input-border-hover);background:var(--rem-input)}
-.rem-select-trigger[aria-expanded=true]{border-color:var(--rem-input-border-focus);background:var(--rem-input-focused)}
-.rem-select-trigger:disabled{cursor:not-allowed;opacity:.5}
-.rem-select-trigger>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rem-select-trigger>svg{width:14px;height:14px;flex-shrink:0;margin-left:auto;color:var(--rem-muted)}
-.rem-select-menu{position:absolute;left:0;right:0;top:calc(100% + 6px);z-index:9;display:flex;flex-direction:column;max-height:18rem;overflow-y:auto;border:1px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-lg);background:var(--rem-menu);padding:4px;box-shadow:var(--dsw-elevation-panel);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);backdrop-filter:var(--dsw-menu-backdrop-filter)}
-.rem-select-item{display:flex;min-height:32px;width:100%;align-items:center;gap:8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;padding:4px 8px 4px 28px;position:relative;font:inherit;font-size:var(--dsw-font-s-14-font-size);color:var(--rem-fg);text-align:left;cursor:pointer}
-.rem-select-item:hover:not([data-selected=true]){background:var(--rem-hover)}
-.rem-select-item[data-selected=true]{background:var(--rem-selected);font-weight:500}
-.rem-select-item[data-selected=true]:hover{background:var(--rem-selected)}
-.rem-select-item[data-selected=true] .rem-select-check{color:var(--dsw-alias-state-business-primary)}
-.rem-select-check{position:absolute;left:6px;display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;color:var(--rem-fg)}
-.rem-select-check svg{width:14px;height:14px}
-.rem-select-sep{height:1px;margin:4px -4px;background:var(--rem-border)}
-.rem-select-add{gap:8px;padding-left:8px;color:var(--rem-fg)}
-.rem-select-add svg{width:16px;height:16px;color:var(--rem-fg-subtle)}
-.rem-device-label{display:flex;width:100%;min-width:0;align-items:center;gap:8px}
-.rem-device-label>svg{width:16px;height:16px;flex-shrink:0;color:var(--rem-fg-subtle)}
-.rem-device-label-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.rem-device-status{display:flex;flex-shrink:0;align-items:center;gap:6px;margin-left:auto;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-fg-subtle)}
-.rem-device-status-dot{width:8px;height:8px;border-radius:999px}
-.rem-device-status[data-status=online] .rem-device-status-dot{background:var(--rem-success)}
-.rem-device-status[data-status=offline] .rem-device-status-dot{border:1px solid var(--rem-fg-subtlest)}
-.rem-device-status[data-status=connecting] .rem-device-status-dot{background:var(--rem-progress);animation:rem-pulse 2s cubic-bezier(.4,0,.6,1) infinite}
-.rem-device-status[data-status=pending] .rem-device-status-dot{background:var(--rem-warning)}
-.rem-device-status[data-status=failed] .rem-device-status-dot{background:var(--rem-danger)}
-.rem-existing-hint{display:flex;flex-wrap:wrap;align-items:center;gap:0 4px;margin:0;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-fg-subtle)}
-.rem-link{display:inline-flex;align-items:center;gap:2px;border:0;background:none;padding:0;font:inherit;font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);color:var(--rem-brand);text-decoration:underline;text-underline-offset:4px;cursor:pointer}
-.rem-link:hover{text-decoration-thickness:2px}
-.rem-link:disabled{opacity:.5;cursor:not-allowed}
-.rem-link svg{width:14px;height:14px}
-.rem-folders{display:flex;min-width:0;flex-direction:column;gap:6px}
-.rem-folder-list{overflow:hidden;border:1px solid var(--rem-border);border-radius:var(--dsw-radius-sm)}
-.rem-folder-row{display:flex;min-height:48px;min-width:0;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--rem-border)}
-.rem-folder-row:first-child{border-top:0}
-.rem-folder-row>svg{width:16px;height:16px;flex-shrink:0;color:var(--rem-fg-subtle)}
-.rem-folder-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsw-font-s-14-font-size)}
-.rem-folder-name.break{white-space:normal;word-break:break-all}
-.rem-primary-badge{display:inline-flex;height:28px;flex-shrink:0;align-items:center;border:1px solid var(--rem-border);border-radius:var(--dsw-radius-sm);padding:0 8px;font-size:var(--dsw-font-s-14-font-size);color:var(--rem-fg-subtle)}
-.rem-folder-add{display:flex;min-height:48px;width:100%;align-items:center;gap:8px;border:0;border-top:1px solid var(--rem-border);background:transparent;padding:8px 12px;font:inherit;font-size:var(--dsw-font-s-14-font-size);color:var(--rem-fg);text-align:left;cursor:pointer}
-.rem-folder-add:hover{background:var(--rem-surface-hover)}
-.rem-folder-add:disabled{cursor:not-allowed;opacity:.5;background:transparent}
-.rem-folder-add:focus-visible,.rem-folder-list:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
-.rem-folder-add svg{width:16px;height:16px;flex-shrink:0;color:var(--rem-fg-subtle)}
-.rem-folder-remove{flex:none}
-.rem-folder-empty{display:flex;min-height:128px;width:100%;flex-direction:column;align-items:center;justify-content:center;gap:8px;border:1px dashed var(--rem-border);border-radius:var(--dsw-radius-sm);background:transparent;padding:20px 16px;font:inherit;color:var(--rem-fg);text-align:center;cursor:pointer}
-.rem-folder-empty:hover{border-color:var(--rem-border-hover)}
-.rem-folder-empty:disabled{opacity:.6;cursor:default}
-.rem-folder-empty-icon{display:flex;width:36px;height:36px;align-items:center;justify-content:center;border-radius:999px;background:var(--rem-surface);color:var(--rem-fg-subtle)}
-.rem-folder-empty-icon svg{width:16px;height:16px}
-.rem-folder-empty-title{font-weight:500}
-.rem-folder-empty-hint{font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-fg-subtle)}
-.rem-create-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;border-top:0;padding-top:0}
 .rem-create-foot .rem-btn{height:36px;padding:0 14px;border-radius:var(--dsw-radius-md);font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height)}
-.rem-create-error{margin:0;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-danger)}
 /* folder-trust confirmation: a second dialog over the project dialog,
    with title, device label, monospace path list, description and two actions. */
 .rem-dialog.rem-trust{position:relative;top:auto;left:auto;transform:none;width:100%;max-width:28rem;gap:16px;padding:22px 24px 24px}
-.rem-trust-title{margin:0;font-size:var(--dsw-font-base-16-font-size);font-weight:500;line-height:var(--dsw-font-base-16-line-height);color:var(--rem-fg)}
-.rem-trust-meta{display:grid;min-width:0;gap:8px}
-.rem-trust-device{margin:0;font-size:var(--dsw-font-s-14-font-size);color:var(--rem-fg-subtle)}
-.rem-trust-list{margin:0;max-height:12rem;overflow-y:auto;padding-left:20px;font-family:var(--rem-mono);font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-fg)}
-.rem-trust-path{word-break:break-all}
-.rem-trust-desc{margin:0;font-size:var(--dsw-font-s-14-font-size);color:var(--rem-fg-subtle)}
-.rem-trust-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 .rem-trust-foot .rem-btn{height:36px;padding:0 14px;border-radius:var(--dsw-radius-md);font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height)}
 /* ── folder modal ──────────────────────────────────────────────────────────── */
 /* the create-project dialog inlines the embedded folder browser in a
@@ -1492,35 +1202,20 @@ return String((error && error.message) || error || t('common.unknownError'))
    surface card is the browser itself; the listing is a borderless
    background pane capped at 16rem. Keep both picking surfaces on this
    frame. */
-.rem-folder-modal{display:flex;height:24rem;min-height:0;flex-direction:column;gap:0}
 .rem-folder-modal .rem-browser{flex:1;height:auto;min-height:0}
 .rem-folder-modal .rem-browser-list{flex:1;min-height:6rem;max-height:16rem}
-.rem-folder-foot{display:flex;flex-shrink:0;justify-content:flex-end;gap:8px;margin-top:12px}
 .rem-folder-foot .rem-btn{height:40px;padding:0 20px;border-radius:var(--dsw-radius-sm)}
 
 @media (max-width:640px){.rem-folder-modal .rem-browser-actions{width:100%}.rem-folder-modal .rem-browser-actions .rem-btn{flex:1}}
 .rem-spin{animation:rem-spin 1s linear infinite}
 /* ── native remote workspace row: title, device and status ─────────────────── */
 [data-dsh-ssh-row]{gap:8px!important}
-[data-dsh-ssh-row] .dsh-ssh-chevron{display:none!important}
-[data-dsh-ssh-row] .dsh-ssh-native-actions{display:none!important}
-[data-dsh-ssh-row] .dsh-ssh-project-text{display:flex!important;flex-direction:row!important;align-items:baseline!important;gap:8px!important;min-width:0;overflow:hidden}
-[data-dsh-ssh-row] .dsh-ssh-row-title{min-width:0;flex:0 8 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);color:var(--dsw-alias-label-secondary)}
-[data-dsh-ssh-row] .dsh-ssh-device{max-width:96px;flex:0 1 auto;min-width:2.75em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xs-13-line-height);color:var(--dsw-alias-label-tertiary)}
-[data-dsh-ssh-row] .dsh-ssh-status{flex:0 0 auto;font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xs-13-line-height);white-space:nowrap;color:var(--dsw-alias-label-tertiary)}
 /* The quick actions mirror the host's own trailing action strip: same 13px
    shared gap between fixed-size control boxes, same 24px box with a -4px pull
    so the visual edge lines up with the row's 20px action height, same xs
    radius, and a colour-only hover. */
-[data-dsh-ssh-row] .dsh-ssh-row-actions{display:inline-flex;flex:none;align-items:center;height:20px;gap:13px;opacity:0;pointer-events:none;transition:opacity .12s ease}
-[data-dsh-ssh-row]:hover .dsh-ssh-row-actions,[data-dsh-ssh-row]:focus-within .dsh-ssh-row-actions{opacity:1;pointer-events:auto}
-@media (hover:none){[data-dsh-ssh-row] .dsh-ssh-row-actions{opacity:1;pointer-events:auto}}
-.dsh-ssh-row-btn{display:inline-flex;flex:none;align-items:center;justify-content:center;width:24px;height:24px;margin:-4px;padding:0;border:none;border-radius:var(--dsw-radius-xs);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
-@media (hover:hover){.dsh-ssh-row-btn:hover{color:var(--dsw-alias-label-primary)}}
 /* Native keeps its focus ring on the compact outline; the row-scoped ring in
    31-styles-base is more specific, so restate it scoped to this button. */
-[data-dsh-ssh-row] .dsh-ssh-row-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}
-.dsh-ssh-row-btn svg{width:14px;height:14px}
 
 /* The pane is a column of two scrollers, not one: the folder tree scrolls, the
    transfer queue under it is pinned, so a running transfer stays visible while
@@ -1987,7 +1682,7 @@ Object.assign(DICT.en, {
 'common.cancel': 'Cancel',
 'common.loading': 'Loading…',
 'common.save': 'Save',
-'files.binary': 'Cannot preview a binary file',
+'files.binary': 'Could not preview a binary file',
 'files.empty': 'Empty folder',
 'files.failed': 'Could not load this folder',
 'files.retry': 'Retry',
@@ -2300,6 +1995,46 @@ listener()
 }
 }
 
+function transferUiIsEnglish() {
+if (typeof isEnglishUi === 'function') {
+try {
+return isEnglishUi() === true
+} catch {
+}
+}
+try {
+return typeof document !== 'undefined' &&
+String((document.documentElement && document.documentElement.lang) || '').toLowerCase().startsWith('en')
+} catch {
+return false
+}
+}
+
+const TRANSFER_CJK_TEXT = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u
+const TRANSFER_ERROR_EN = {
+'transfer-busy': 'Another transfer is still running.',
+'transfer-cancelled': 'The transfer was cancelled.',
+'transfer-connection-lost': 'The SSH connection was lost during the transfer.',
+'transfer-local-disk-full': 'Not enough space on this machine.',
+'transfer-not-found': 'That transfer task no longer exists or has expired.',
+'transfer-permission-denied': 'Permission denied on the transfer path.',
+'transfer-remote-disk-full': 'Not enough space on the remote device.',
+'transfer-source-missing': 'The source file is missing or unreadable.',
+'transfer-target-changed': 'The source or target file changed during the transfer.',
+'transfer-verify-failed': 'The transferred file did not match the expected size.'
+}
+
+function transferErrorText(error) {
+const item = error || {}
+const message = String(item.message || '')
+if (!transferUiIsEnglish()) return message || t('transfers.failedFallback')
+const code = String(item.code || '')
+const mapped = code ? TRANSFER_ERROR_EN[code] : ''
+if (mapped) return mapped
+if (message && !TRANSFER_CJK_TEXT.test(message)) return message
+return t('transfers.failedFallback')
+}
+
 
 function transferStateKey(state) {
 const known = {
@@ -2392,8 +2127,7 @@ return 'neutral'
 
 function transferErrorHint(error) {
 if (!error) return ''
-const english = typeof document !== 'undefined' &&
-String((document.documentElement && document.documentElement.lang) || '').startsWith('en')
+const english = transferUiIsEnglish()
 const hint = english ? (error.hintEn || error.hint) : (error.hint || error.hintEn)
 return String(hint || '')
 }
@@ -2577,7 +2311,7 @@ meta.map((text, index) => h('span', { key: index, className: 'sshR-transfer-meta
 ) : null,
 failed ? h(ErrorRow, {
 className: 'sshR-transfer-error',
-message: String(error.message || t('transfers.failedFallback')),
+message: transferErrorText(error),
 detail: transferErrorHint(error) || undefined,
 code: String(error.code || '') || undefined
 }) : null
@@ -3081,7 +2815,7 @@ h(LocalBrowser, { value: localDir, onChange: setLocalDir })
 h('div', { className: 'sshR-upload-files' }, filesBar, fileBody),
 failure ? h(ErrorRow, {
 className: 'sshR-upload-error',
-message: failure.message,
+message: transferErrorText(failure),
 detail: failure.hint || undefined
 }) : null,
 foot
@@ -3292,10 +3026,24 @@ const text = String(value || '')
 return text ? text.slice(0, 8) : '—'
 }
 
+function filesUiIsEnglish() {
+if (typeof isEnglishUi === 'function') {
+try {
+return isEnglishUi() === true
+} catch {
+}
+}
+try {
+return typeof document !== 'undefined' &&
+String((document.documentElement && document.documentElement.lang) || '').toLowerCase().startsWith('en')
+} catch {
+return false
+}
+}
+
 /** Catalog hints travel bilingual; pick the one matching the UI language. */
 function localizedHint(source) {
-const english = typeof document !== 'undefined' && String(document.documentElement.lang || '').toLowerCase().startsWith('en')
-return english
+return filesUiIsEnglish()
 ? String(source?.hintEn || source?.hint || '')
 : String(source?.hint || source?.hintEn || '')
 }
@@ -3494,6 +3242,37 @@ const base = coords ? coords.path.split('/').filter(Boolean).pop() : ''
 return base || t('files.previewTitle')
 }
 
+function remoteEntryName(entry) {
+const item = entry || {}
+const relative = String(item.relPath || item.name || '')
+if (relative) return relative
+const absolute = String(item.path || '')
+if (!absolute) return ''
+return absolute.split(/[\\/]+/u).filter(Boolean).pop() || ''
+}
+
+function remoteJoinPath(dir, name) {
+const base = String(dir == null ? '' : dir)
+const tail = String(name == null ? '' : name)
+if (!tail) return base
+if (/^[/\\]/u.test(tail) || /^[A-Za-z]:[\\/]/u.test(tail)) return tail
+if (!base) return tail
+const trimmed = base === '/' ? '/' : base.replace(/[\\/]+$/u, '')
+const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/'
+return trimmed.endsWith(sep) ? trimmed + tail : trimmed + sep + tail
+}
+
+function remoteEntryPath(dir, entry) {
+return remoteJoinPath(dir, remoteEntryName(entry))
+}
+
+function remoteListEntries(data, dirPath) {
+const source = Array.isArray(data && data.entries) ? data.entries : []
+return source
+.map((entry) => ({ name: remoteEntryName(entry), dir: entry && entry.dir === true }))
+.filter((entry) => Boolean(entry.name))
+}
+
 function remoteTreeRows(root, levels, expanded, limits) {
 const source = levels || {}
 const open = expanded instanceof Set ? expanded : new Set(Array.isArray(expanded) ? expanded : [])
@@ -3521,9 +3300,10 @@ return
 }
 const shown = entries.slice(0, pageOf(path))
 for (const entry of shown) {
-const isOpen = entry.dir === true && open.has(entry.path)
-rows.push({ kind: 'entry', entry, depth, expanded: isOpen })
-if (isOpen) walk(entry.path, depth + 1)
+const entryPath = remoteEntryPath(path, entry)
+const isOpen = entry.dir === true && open.has(entryPath)
+rows.push({ kind: 'entry', entry, path: entryPath, depth, expanded: isOpen })
+if (isOpen) walk(entryPath, depth + 1)
 }
 if (entries.length > shown.length) {
 rows.push({ kind: 'more', path, depth, remaining: entries.length - shown.length })
@@ -3554,6 +3334,7 @@ return -1
 function RemoteFileRow(props) {
 const row = props.row || {}
 const entry = row.entry || {}
+const rowPath = String(row.path || '')
 const depth = Number(row.depth) || 0
 const active = props.active === true
 const tabStop = props.tabStop === true ? 0 : -1
@@ -3565,13 +3346,13 @@ return h('button', {
 type: 'button',
 className: 'dsh-ssh-files-row',
 style,
-title: entry.path,
+title: rowPath,
 role: 'treeitem',
 'aria-level': depth + 1,
 'aria-expanded': row.expanded ? 'true' : 'false',
 tabIndex: tabStop,
-onFocus: () => props.onFocus(entry.path),
-onClick: () => props.onToggle(entry.path)
+onFocus: () => props.onFocus(rowPath),
+onClick: () => props.onToggle(rowPath)
 },
 h('span', { className: 'dsh-ssh-files-caret' }, h(Icon, { name: 'chevronRight', size: 16 })),
 icon,
@@ -3582,13 +3363,13 @@ return h('button', {
 type: 'button',
 className: 'dsh-ssh-files-row',
 style,
-title: entry.path,
+title: rowPath,
 role: 'treeitem',
 'aria-level': depth + 1,
 'aria-current': active ? 'true' : undefined,
 tabIndex: tabStop,
-onFocus: () => props.onFocus(entry.path),
-onClick: () => props.onOpen(entry.path)
+onFocus: () => props.onFocus(rowPath),
+onClick: () => props.onOpen(rowPath)
 },
 h('span', { className: 'dsh-ssh-files-caret' }),
 icon,
@@ -3669,7 +3450,7 @@ setLevels((prev) => ({
 }))
 try {
 const data = await api('GET', `/ssh-remote/remote/list?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}`)
-setLevels((prev) => ({ ...prev, [path]: { status: 'ready', entries: data.entries || [] } }))
+setLevels((prev) => ({ ...prev, [path]: { status: 'ready', entries: remoteListEntries(data, path) } }))
 } catch (error) {
 setLevels((prev) => ({ ...prev, [path]: { status: 'failed', error: error.message } }))
 } finally {
@@ -3731,6 +3512,45 @@ const treeRows = useMemo(
 [hostId, root, levels, expanded, treeLimits]
 )
 
+const treeModel = useMemo(() => {
+let first = ''
+const actionable = new Set()
+for (const row of treeRows) {
+if (row.kind === 'entry') {
+actionable.add(row.path)
+if (!first) first = row.path
+} else if (row.kind === 'more') {
+const moreKey = `more:${row.path}`
+actionable.add(moreKey)
+if (!first) first = moreKey
+}
+}
+return { first, actionable }
+}, [treeRows])
+const tabTarget = focusPath && treeModel.actionable.has(focusPath) ? focusPath : treeModel.first
+const rows = useMemo(() => treeRows.map((row) => {
+if (row.kind === 'entry') {
+return h(RemoteFileRowMemo, {
+key: row.path,
+row,
+active: !row.entry.dir && row.path === activePath,
+tabStop: remoteTreeTabStop(row.path, tabTarget, treeModel.first) === 0,
+onFocus: focusRow,
+onToggle: toggle,
+onOpen: openFile
+})
+}
+return remoteTreeRowExtra(row, {
+focusPath: tabTarget,
+firstActionable: treeModel.first,
+onFocus: focusRow,
+onRetry: retryLevel,
+onShowMore: showMore
+})
+}), [treeRows, activePath, tabTarget, treeModel, focusRow, toggle, openFile, retryLevel, showMore])
+const rootLevel = root ? levels[root] : null
+const treeBusy = Boolean(root) && (!rootLevel || rootLevel.status === 'loading')
+
 if (!hostId || !root) {
 return h('div', { className: 'dsh-ssh-files' },
 h('div', { className: 'dsh-ssh-files-tree' },
@@ -3739,39 +3559,6 @@ h('p', { className: 'dsh-ssh-files-note', role: 'alert' }, t('files.failed'))
 )
 }
 
-let firstActionable = ''
-const actionable = new Set()
-for (const row of treeRows) {
-if (row.kind === 'entry') {
-actionable.add(row.entry.path)
-if (!firstActionable) firstActionable = row.entry.path
-} else if (row.kind === 'more') {
-const moreKey = `more:${row.path}`
-actionable.add(moreKey)
-if (!firstActionable) firstActionable = moreKey
-}
-}
-const tabTarget = focusPath && actionable.has(focusPath) ? focusPath : firstActionable
-const rows = treeRows.map((row) => {
-if (row.kind === 'entry') {
-return h(RemoteFileRowMemo, {
-key: row.entry.path,
-row,
-active: !row.entry.dir && row.entry.path === activePath,
-tabStop: remoteTreeTabStop(row.entry.path, tabTarget, firstActionable) === 0,
-onFocus: focusRow,
-onToggle: toggle,
-onOpen: openFile
-})
-}
-return remoteTreeRowExtra(row, {
-focusPath: tabTarget,
-firstActionable,
-onFocus: focusRow,
-onRetry: retryLevel,
-onShowMore: showMore
-})
-})
 const onTreeKeyDown = (event) => {
 const key = String((event && event.key) || '')
 const tree = event.currentTarget
@@ -3792,6 +3579,15 @@ if (node && key === 'ArrowRight' && expanded === 'false') {
 event.preventDefault()
 node.click()
 return
+}
+if (node && key === 'ArrowRight' && expanded === 'true') {
+const level = Number(node.getAttribute('aria-level')) || 1
+const child = items[current + 1]
+if (child && (Number(child.getAttribute('aria-level')) || 1) > level) {
+event.preventDefault()
+if (typeof child.focus === 'function') child.focus()
+return
+}
 }
 if (node && key === 'ArrowLeft' && expanded === 'true') {
 event.preventDefault()
@@ -3838,7 +3634,12 @@ remoteDir: root,
 onClose: () => setUploadOpen(false)
 })
 : null,
-h('div', { role: 'tree', 'aria-label': t('files.title'), onKeyDown: onTreeKeyDown }, rows)
+h('div', {
+role: 'tree',
+'aria-label': t('files.title'),
+'aria-busy': treeBusy ? 'true' : undefined,
+onKeyDown: onTreeKeyDown
+}, rows)
 ),
 h('div', { className: 'dsh-ssh-files-queue' },
 h(TransferQueue, {

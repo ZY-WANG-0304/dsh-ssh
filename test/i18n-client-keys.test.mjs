@@ -37,10 +37,7 @@ const PART = /^\d\d-[a-z0-9-]+\.js$/u
 const DICTIONARY_PARTS = new Set(['10-i18n-zh.js', '11-i18n-en.js'])
 
 /** Defined-but-unused / used-but-undefined exceptions, key -> why it is allowed. */
-const ALLOWED_UNDEFINED = new Map([
-  ['z.authKey', 'used by 35-ui-primitives.js:1191 (design-system owner must add the key)'],
-  ['z.authPassword', 'used by 35-ui-primitives.js:1192 (design-system owner must add the key)']
-])
+const ALLOWED_UNDEFINED = new Map()
 
 /** `t('key')` / `t("key")` / `t(\`key\`)` with no interpolation; returns key -> `file:line`. */
 function collectUsedKeys() {

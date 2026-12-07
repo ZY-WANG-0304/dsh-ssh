@@ -315,7 +315,14 @@ test('PERF-01: write stream flushes in order and append starts at the current si
   stream.end()
   await finished(stream)
   assert.deepEqual(record.flags, ['a'])
-  assert.equal(record.chunks[0][0], 100, '断点续传从已有大小开始写')
+  // 断点续传用 APPEND 句柄：服务端忽略请求 offset、只按 WRITE 包到达顺序追加，
+  // 所以这里必须串行（maxInflight 恒为 1）。普通 'w' 句柄的窗口流水线由
+  // test/0.6.0-sshperf2.test.mjs 锁定。
+  const positions = record.chunks.map(([offset]) => offset).sort((left, right) => left - right)
+  assert.equal(positions[0], 100, '断点续传从已有大小开始写')
+  assert.deepEqual(positions, payload.length ? Array.from({ length: Math.ceil(payload.length / chunkBytes) }, (_, index) => 100 + index * chunkBytes) : [])
+  assert.equal(assemble(record.chunks, 100 + payload.length).subarray(100).equals(payload), true, '内容逐字节正确')
+  assert.equal(record.maxInflight, 1, 'append 句柄串行写：交错到达会打乱追加顺序')
   assert.equal(record.inflight, 0)
   assert.equal(record.closes, 1)
 

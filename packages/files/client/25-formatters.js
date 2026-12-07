@@ -13,7 +13,10 @@
     function fmtBytes(bytes) {
       if (!Number.isFinite(bytes) || bytes <= 0) return '—'
       if (DshUI && typeof DshUI.fileSizeText === 'function') return DshUI.fileSizeText(bytes)
-      const units = ['B', 'KB', 'MB', 'GB']
+      // 1024-based steps, so the honest unit names are KiB/MiB/GiB: the transfer
+      // queue already prints those (83-transfers), and one size must not read as
+      // two different numbers in the health card and the transfer row.
+      const units = ['B', 'KiB', 'MiB', 'GiB']
       let value = bytes
       let index = 0
       while (value >= 1024 && index < units.length - 1) { value /= 1024; index += 1 }

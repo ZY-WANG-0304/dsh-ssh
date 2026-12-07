@@ -122,8 +122,8 @@ test('the queue is pinned outside the tree scroller, not its last child', () => 
     'the queue must be a sibling after the tree scroller, not a child of it'
   )
   // The rows live in the roles wrapper inside the scroller (UI-A11Y-05); nothing
-  // else moved into it.
-  assert.ok(body.includes("h('div',{role:'tree','aria-label':t('files.title'),onKeyDown:onTreeKeyDown},rows)"))
+  // else moved into it. The loading root level is flagged aria-busy (A11Y-05).
+  assert.ok(body.includes("h('div',{role:'tree','aria-label':t('files.title'),'aria-busy':treeBusy?'true':undefined,onKeyDown:onTreeKeyDown},rows)"))
   // The tree still renders the same children it always did.
   assert.ok(body.includes("h('div',{className:'dsh-ssh-files-tree'},actions,"))
   assert.ok(body.includes("h(TransferUploadPanel,{hostId,remoteDir:root,onClose:()=>setUploadOpen(false)})"))
@@ -167,7 +167,9 @@ test('tree rows use the native e7 metrics and a selected state', () => {
   assert.match(rule(STYLES, '.dsh-ssh-files-row[aria-current]'), /background:var\(--dsw-alias-interactive-bg-active\)/u)
   assert.match(functionSource(FILES, 'RemoteFileRow'), /'aria-current': active \? 'true' : undefined/u)
   assert.match(FILES, /const \[activePath, setActivePath\] = useState\(''\)/u)
-  assert.match(FILES, /active: !row\.entry\.dir && row\.entry\.path === activePath/u)
+  // PERF-06: the row carries its derived path (`row.path`), not the raw entry's
+  // absolute path, so the tree never retains a second copy of it.
+  assert.match(FILES, /active: !row\.entry\.dir && row\.path === activePath/u)
   // The caret rotation is driven by aria-expanded and must stay untouched.
   assert.match(rule(STYLES, '.dsh-ssh-files-row[aria-expanded="true"] .dsh-ssh-files-caret svg'), /transform:rotate\(90deg\)/u)
 })

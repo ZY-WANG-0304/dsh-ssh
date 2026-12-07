@@ -3,18 +3,25 @@
 // The Host translates the actionable half of a catalogued failure (`hint` /
 // `hintEn`) but sends the *message* exactly as the producer threw it, and most
 // producers write the product language. `api()` therefore rewrites a Chinese
-// message into English when — and only when — the UI language is English, and
-// keeps the original sentence on the failure as `rawMessage`.
+// message into English when — and only when — the plugin UI language is English,
+// and keeps the original sentence on the failure as `rawMessage`.
 //
-// Three contracts, all behavioural (the real part is executed in a vm with a
-// stubbed fetch, no DOM and no network):
+// 0.6.0 W2 (i18n-02/i18n-03): the language decision is `12-i18n-lang.js`
+// `isEnglishUi()`, i.e. the same `LANG` the rest of the client's copy uses —
+// never the host page's `documentElement.lang` (branching on that made one
+// screen mix Chinese and English). The table now covers EVERY code in
+// `ERROR_CATALOG`; a code outside the catalog still gets one generic sentence.
+//
+// The contracts, all behavioural (both real parts run in a vm with a stubbed
+// fetch, no DOM and no network):
 //   * zh UI: byte-identical to before. Same message, same hint, and no
 //     `rawMessage` field appears on the failure at all;
 //   * en UI: a Chinese message becomes the code's own English line, or one
-//     generic sentence when the code has no line here — and the Chinese original
-//     survives as `rawMessage`;
+//     generic sentence when the code is not in the catalog — and the Chinese
+//     original survives as `rawMessage`;
 //   * a message that is already English is never rewritten, in either language,
-//     so a producer's own wording cannot be silently dropped.
+//     so a producer's own wording cannot be silently dropped;
+//   * the host page's `documentElement.lang` does not decide anything.
 //
 // This is presentation only: the response body is read, never changed. The wire
 // shape stays pinned by `test/0.5.0-error-contract.test.mjs`, which this file
@@ -30,24 +37,35 @@ import { ERROR_CATALOG } from '../lib/errors.js'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLIENT_DIR = join(HERE, '..', 'lib', 'client')
 const API = readFileSync(join(CLIENT_DIR, '20-api.js'), 'utf8')
+const LANG_PART = readFileSync(join(CLIENT_DIR, '12-i18n-lang.js'), 'utf8')
 
 /** The part body without its `// part:` header line. */
 const BODY = API.slice(API.indexOf('\n') + 1)
+const LANG_BODY = LANG_PART.slice(LANG_PART.indexOf('\n') + 1)
 
 /**
- * Run the real part and expose the helpers under test. `lang` is the UI
- * language, `payload` the JSON body a failed response returns.
+ * Run the real parts and expose the helpers under test. `navigatorLanguage` is
+ * the browser tag `readLang()` sees, `savedLang` an explicit earlier choice in
+ * localStorage, `documentLang` the *host page* tag (which must not matter).
  */
-function harness({ lang = 'zh-CN', payload = {}, status = 500 } = {}) {
+function harness({ navigatorLanguage = 'zh-CN', savedLang = '', documentLang = 'zh-CN', payload = {}, status = 500 } = {}) {
   const response = {
     ok: status >= 200 && status < 300,
     status,
     json: async () => payload
   }
-  const document = { documentElement: { lang } }
+  const storage = new Map()
+  if (savedLang) storage.set('dsh-ssh-remote.lang', savedLang)
+  const localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => storage.set(key, value)
+  }
+  const document = { documentElement: { lang: documentLang } }
   const context = {
     document,
-    window: { location: { protocol: 'http:' } },
+    window: { location: { protocol: 'http:', reload: () => {} }, localStorage },
+    navigator: { language: navigatorLanguage },
+    DICT: { zh: {}, en: {} },
     fetch: async () => response,
     setTimeout,
     clearTimeout,
@@ -59,7 +77,7 @@ function harness({ lang = 'zh-CN', payload = {}, status = 500 } = {}) {
     console
   }
   return vm.runInNewContext(
-    `(function () {\n${BODY}\nreturn { api, apiFailureMessage, rawFailureMessage, FAILURE_EN, CJK_TEXT, FAILURE_EN_GENERIC };\n})()`,
+    `(function () {\n${LANG_BODY}\n${BODY}\nreturn { api, apiFailureMessage, rawFailureMessage, FAILURE_EN, CJK_TEXT, FAILURE_EN_GENERIC, isEnglishUi, currentLang, t };\n})()`,
     context
   )
 }
@@ -79,10 +97,15 @@ const ZH_MESSAGE = '未检测到可用的 ssh-agent（SSH_AUTH_SOCK 未设置）
 
 // ── the map itself ────────────────────────────────────────────────────────
 
-test('英文表只覆盖真实存在的错误码，且每行都是英文', () => {
-  const { FAILURE_EN } = harness()
+test('英文表覆盖目录里的每个错误码，且每行都是英文', () => {
+  const { FAILURE_EN, FAILURE_EN_GENERIC } = harness()
   const keys = Object.keys(FAILURE_EN)
-  assert.ok(keys.length > 0, 'the table is not empty')
+  // i18n-03: "The request failed." for half the catalog is not a translation.
+  assert.deepEqual(
+    Object.keys(ERROR_CATALOG).filter((code) => !keys.includes(code)),
+    [],
+    'every ERROR_CATALOG code needs an English line'
+  )
   for (const code of keys) {
     assert.ok(ERROR_CATALOG[code], `${code} is a real ERROR_CATALOG code`)
   }
@@ -91,7 +114,10 @@ test('英文表只覆盖真实存在的错误码，且每行都是英文', () =>
     assert.ok(line.trim().length > 0, `${code} is not empty`)
     assert.doesNotMatch(line, /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u, `${code} is English`)
     // No code is silently mapped to the generic sentence.
-    assert.notEqual(line, harness().FAILURE_EN_GENERIC)
+    assert.notEqual(line, FAILURE_EN_GENERIC, `${code} has its own line`)
+    // A user-facing sentence ends with punctuation and has no developer tone.
+    assert.match(line, /[.!]$/u, `${code} is a sentence`)
+    assert.doesNotMatch(line, /\(s\)|e\.g\.|TODO|undefined/iu, `${code} has no shorthand or placeholder`)
   }
 })
 
@@ -111,7 +137,7 @@ test('中文界面：消息原样透传，且失败对象上不出现 rawMessage
     ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable',
     hint: '先启动 ssh-agent', hintEn: 'Start ssh-agent first', retryable: false
   }
-  const failure = await failureOf({ lang: 'zh-CN', payload, status: 400 })
+  const failure = await failureOf({ navigatorLanguage: 'zh-CN', payload, status: 400 })
   assert.equal(failure.message, ZH_MESSAGE, 'the Chinese sentence is untouched')
   assert.equal(failure.code, 'ssh-agent-unavailable')
   assert.equal(failure.hint, '先启动 ssh-agent', 'zh still prefers hint over hintEn')
@@ -121,7 +147,7 @@ test('中文界面：消息原样透传，且失败对象上不出现 rawMessage
 
 test('中文界面：英文消息也不改写，任何消息都不加 rawMessage', async () => {
   const failure = await failureOf({
-    lang: 'zh-CN',
+    navigatorLanguage: 'zh-CN',
     payload: { ok: false, error: 'Something already English', code: 'ssh-agent-unavailable' },
     status: 400
   })
@@ -130,7 +156,7 @@ test('中文界面：英文消息也不改写，任何消息都不加 rawMessage
 })
 
 test('中文界面：没有 error 字段时仍回落到 HTTP 状态码', async () => {
-  const failure = await failureOf({ lang: 'zh-CN', payload: {}, status: 503 })
+  const failure = await failureOf({ navigatorLanguage: 'zh-CN', payload: {}, status: 503 })
   assert.equal(failure.message, 'HTTP 503')
   assert.equal('rawMessage' in failure, false)
 })
@@ -143,7 +169,7 @@ test('英文界面：中文消息换成该错误码的英文行，中文原文�
     ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable',
     hint: '先启动 ssh-agent', hintEn: 'Start ssh-agent, then retry.', retryable: false
   }
-  const failure = await failureOf({ lang: 'en-US', payload, status: 400 })
+  const failure = await failureOf({ navigatorLanguage: 'en-US', payload, status: 400 })
   assert.equal(failure.message, FAILURE_EN['ssh-agent-unavailable'])
   assert.doesNotMatch(failure.message, /[\u3400-\u4dbf\u4e00-\u9fff]/u, 'the shown line has no CJK')
   assert.equal(failure.rawMessage, ZH_MESSAGE, 'the Host sentence survives')
@@ -153,34 +179,55 @@ test('英文界面：中文消息换成该错误码的英文行，中文原文�
   assert.equal(failure.retryable, false)
 })
 
-test('英文界面：码不在表里时用一句通用英文，并保留 rawMessage', async () => {
+test('英文界面：新收录的文件码走自己的英文行，不再落到通用句', async () => {
+  // i18n-03 added these three to ERROR_CATALOG and FAILURE_EN together.
+  for (const [code, chinese] of [
+    ['file-missing', '文件不存在：/home/u/a.txt'],
+    ['file-is-directory', '该路径是目录，不能当作文件打开'],
+    ['edit-not-found', '编辑会话不存在或已结束']
+  ]) {
+    const { FAILURE_EN, FAILURE_EN_GENERIC } = harness()
+    assert.ok(ERROR_CATALOG[code], `${code} is in the catalog`)
+    const failure = await failureOf({
+      navigatorLanguage: 'en-US',
+      payload: { ok: false, error: chinese, code },
+      status: 404
+    })
+    assert.equal(failure.message, FAILURE_EN[code])
+    assert.notEqual(failure.message, FAILURE_EN_GENERIC)
+    assert.equal(failure.rawMessage, chinese)
+  }
+})
+
+test('英文界面：码不在目录里时用一句通用英文，并保留 rawMessage', async () => {
   const { FAILURE_EN, FAILURE_EN_GENERIC } = harness()
-  // `file-missing` is thrown by lib/editor.js but is not in ERROR_CATALOG.
-  assert.equal(ERROR_CATALOG['file-missing'], undefined, 'the fixture code is really outside the catalog')
-  assert.equal(FAILURE_EN['file-missing'], undefined)
-  const chinese = '文件不存在：/home/u/a.txt'
+  // `remote-channel-busy` is thrown by lib/ssh.js but is deliberately not a
+  // catalog code, so it can never have a line here (fixture for "outside").
+  assert.equal(ERROR_CATALOG['remote-channel-busy'], undefined, 'the fixture code is really outside the catalog')
+  assert.equal(FAILURE_EN['remote-channel-busy'], undefined)
+  const chinese = '远端通道已被另一个请求占用'
   const failure = await failureOf({
-    lang: 'en-US',
-    payload: { ok: false, error: chinese, code: 'file-missing' },
+    navigatorLanguage: 'en-US',
+    payload: { ok: false, error: chinese, code: 'remote-channel-busy' },
     status: 404
   })
   assert.equal(failure.message, FAILURE_EN_GENERIC)
   assert.equal(failure.rawMessage, chinese)
   // The generic line carries no detail from the original sentence.
-  assert.doesNotMatch(failure.message, /home\/u|\/a\.txt/u)
+  assert.doesNotMatch(failure.message, /通道|占用/u)
 })
 
 test('英文界面：没有 code 的中文消息也只换成通用英文', async () => {
   const { FAILURE_EN_GENERIC } = harness()
   const chinese = '未知的 mode：sync'
-  const failure = await failureOf({ lang: 'en-US', payload: { ok: false, error: chinese }, status: 400 })
+  const failure = await failureOf({ navigatorLanguage: 'en-US', payload: { ok: false, error: chinese }, status: 400 })
   assert.equal(failure.message, FAILURE_EN_GENERIC)
   assert.equal(failure.rawMessage, chinese)
 })
 
 test('英文界面：本来就是英文的消息不改写，也不加 rawMessage', async () => {
   const failure = await failureOf({
-    lang: 'en-US',
+    navigatorLanguage: 'en-US',
     payload: { ok: false, error: 'Connection refused', code: 'remote-host-unreachable' },
     status: 502
   })
@@ -189,7 +236,7 @@ test('英文界面：本来就是英文的消息不改写，也不加 rawMessage
 })
 
 test('英文界面：HTTP 状态码兜底不受影响', async () => {
-  const failure = await failureOf({ lang: 'en-US', payload: {}, status: 500 })
+  const failure = await failureOf({ navigatorLanguage: 'en-US', payload: {}, status: 500 })
   assert.equal(failure.message, 'HTTP 500')
   assert.equal('rawMessage' in failure, false)
 })
@@ -206,14 +253,75 @@ test('CJK 检测覆盖常用与扩展区，纯英文/数字/emoji 不命中', ()
   }
 })
 
-test('只有中文界面之外的语言才改写：其他语言按原样显示', async () => {
+// ── language source: plugin LANG, not the host page tag (i18n-02) ─────────
+
+test('插件语言是唯一来源：页面 lang=en 但插件是中文时仍显示中文', async () => {
   const failure = await failureOf({
-    lang: 'ja-JP',
+    documentLang: 'en-US',
+    navigatorLanguage: 'zh-CN',
     payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
     status: 400
   })
-  assert.equal(failure.message, ZH_MESSAGE, 'only an English UI gets the English line')
+  assert.equal(failure.message, ZH_MESSAGE, 'documentElement.lang must not decide the copy')
   assert.equal('rawMessage' in failure, false)
+})
+
+test('插件语言是唯一来源：页面 lang=zh 但插件是英文时也改写', async () => {
+  const { FAILURE_EN } = harness()
+  const failure = await failureOf({
+    documentLang: 'zh-CN',
+    navigatorLanguage: 'en-US',
+    payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
+    status: 400
+  })
+  assert.equal(failure.message, FAILURE_EN['ssh-agent-unavailable'])
+  assert.equal(failure.rawMessage, ZH_MESSAGE)
+})
+
+test('没选过语言时看 navigator.language：非中文（ja-JP）落到英文界面，因此改写', async () => {
+  // `normalizeLang()` maps anything not starting with "zh" to en, so a Japanese
+  // browser is an English plugin UI (the supported set is zh/en only).
+  const { currentLang, isEnglishUi, FAILURE_EN } = harness({ navigatorLanguage: 'ja-JP' })
+  assert.equal(currentLang(), 'en')
+  assert.equal(isEnglishUi(), true)
+  const failure = await failureOf({
+    navigatorLanguage: 'ja-JP',
+    payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
+    status: 400
+  })
+  assert.equal(failure.message, FAILURE_EN['ssh-agent-unavailable'])
+  assert.equal(failure.rawMessage, ZH_MESSAGE)
+})
+
+test('用户显式选过的语言优先于 navigator.language', async () => {
+  // saved zh, English browser → Chinese copy is untouched.
+  const zh = await failureOf({
+    navigatorLanguage: 'en-US',
+    savedLang: 'zh',
+    payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
+    status: 400
+  })
+  assert.equal(zh.message, ZH_MESSAGE)
+  assert.equal('rawMessage' in zh, false)
+  // saved en, Chinese browser → English rewrite.
+  const { FAILURE_EN } = harness({ navigatorLanguage: 'zh-CN', savedLang: 'en' })
+  const en = await failureOf({
+    navigatorLanguage: 'zh-CN',
+    savedLang: 'en',
+    payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
+    status: 400
+  })
+  assert.equal(en.message, FAILURE_EN['ssh-agent-unavailable'])
+  assert.equal(en.rawMessage, ZH_MESSAGE)
+})
+
+test('20-api 通过 12 的 isEnglishUi() 取语言，不再直接判断 documentElement.lang', () => {
+  assert.match(BODY, /function failureUiIsEnglish\(\) \{/u)
+  assert.match(BODY, /typeof isEnglishUi === 'function'/u)
+  assert.match(BODY, /if \(!failureUiIsEnglish\(\)\) return raw/u)
+  assert.match(BODY, /failure\.hint = failureUiIsEnglish\(\)/u)
+  // No branch compares the host page tag directly anymore.
+  assert.doesNotMatch(BODY, /document\.documentElement\.lang[^\n]*startsWith\('en'\)\)\s*\?/u)
 })
 
 // ── the rewrite is presentation-only ─────────────────────────────────────

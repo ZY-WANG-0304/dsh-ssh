@@ -151,38 +151,46 @@ export const WHITELIST = [
   },
   {
     file: 'lib/client/56-import-dialog.js',
-    line: 701,
-    reason: 'one-shot autofocus/scroll defer; runs once against a node re-checked at call time.'
+    line: 722,
+    reason:
+      'one-shot scroll defer in scrollRowIntoView(); runs once and re-looks-up the row node at call time. ' +
+      '(Line moved 701 -> 722 in the 0.6.0 Wave 1/2 dialog work without touching this call: the ' +
+      'select-all/clear/tab helpers above it grew. Same call site, same reasoning.)'
   },
   {
     file: 'lib/client/71-quick-connect.js',
-    line: 727,
+    line: 808,
     reason:
       'one-shot focus restore to the opener after the palette unmounts; target.isConnected is ' +
-      'checked before scheduling and focus failures are caught if it unmounts meanwhile.'
+      'checked before scheduling and focus failures are caught if it unmounts meanwhile. ' +
+      '(Line moved 727 -> 808 in the 0.6.0 Wave 1/2 quick-connect work without touching this call.)'
   },
   {
     file: 'lib/client/71-quick-connect.js',
-    line: 841,
+    line: 924,
     reason:
       'one-shot deferred item.run() after the palette closes, so a dialog opened from the palette ' +
-      'does not compete with it for focus; the callback checks item.run before invoking it.'
+      'does not compete with it for focus; the callback checks item.run before invoking it. ' +
+      '(Line moved 841 -> 924 in the 0.6.0 Wave 1/2 quick-connect work without touching this call.)'
   },
   {
     file: 'lib/client/35-ui-primitives.js',
-    line: 744,
+    line: 841,
     reason:
       '1500ms "copied" flash reset. The handle is intentionally not kept: the timer only calls ' +
-      'setCopied(false), component unmount already drops that state, and a late fire is a no-op.'
+      'setCopied(false), component unmount already drops that state, and a late fire is a no-op. ' +
+      '(Line moved 744 -> 841 in the 0.6.0 Wave 1/2 design-system work; the handled ' +
+      'copyFailureNotice timer next to it is a different, properly disposed timer.)'
   },
   {
     file: 'packages/files/client/15-atoms.js',
-    line: 368,
+    line: 444,
     reason:
       'split-package copy of the exact PathLabel copy-flash timer whitelisted above for ' +
-      'lib/client/35-ui-primitives.js:744 (the atoms part is lifted verbatim from the aggregate ' +
+      'lib/client/35-ui-primitives.js:841 (the atoms part is lifted verbatim from the aggregate ' +
       'during the 0.6.0 split). Kept as the same reviewed shape, not a new exemption: the timer only ' +
-      'calls setCopied(false) and unmount already drops that state.'
+      'calls setCopied(false) and unmount already drops that state. ' +
+      '(Line moved 368 -> 444 with the rest of the copied atoms part.)'
   },
   // --- listeners on nodes that live and die with the row/button they sit on ---
   {

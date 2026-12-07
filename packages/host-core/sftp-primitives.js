@@ -1,18 +1,31 @@
-// Core-private SFTP transport primitives (contract §18). These are copies of
-// the legacy editor and transfer modules' private helpers, kept here so that
-// `packages/host-core` does not depend on feature code that is moving into
+// Core-private SFTP transport primitives (contract §18). These used to be
+// verbatim copies of the legacy editor module's private helpers, kept here so
+// that `packages/host-core` does not depend on feature code that moves into
 // `packages/files`: a feature package may depend on core, never the other way
 // around.
 //
-// Every function below is a copy of its legacy original. The two copies must
-// stay behaviourally identical: change one, change the other, and keep
-// `test/core-files-access.test.mjs` green — it is the behaviour lock.
+// 0.6.0 W2：聚合侧把 SFTP 传输抽成了 `lib/sftp-io.js`（按连接复用的共享通道 +
+// 窗口流水线读写，PERF-01/PERF-02）。按本包既有的 vendor facade 约定，这里不再
+// 维护第三份复制实现，而是直接基于 `./vendor/sftp-io.js`（由
+// `scripts/vendor-packages.mjs` 从 `lib/` 生成，逐字节与源文件一致）实现同样的
+// 函数签名：调用方（`files-access.js`）完全不用改，能力自动跟上聚合侧。
 //
 // Nothing here knows about the Store, the TargetPool or the RemoteManager; the
 // only inputs are the injected `ssh` seam and a remote path.
 import { Buffer } from 'node:buffer'
+import {
+  SFTP_CHUNK_BYTES,
+  SFTP_WINDOW,
+  acquireSftp,
+  closeAllSftpSessions,
+  createSftpReadStream,
+  createSftpWriteStream,
+  sftpReadAll,
+  sftpReadRange,
+  withSftp
+} from './vendor/sftp-io.js'
 
-export const READ_CHUNK_BYTES = 64 * 1024
+export const READ_CHUNK_BYTES = SFTP_CHUNK_BYTES
 export const MAX_REMOTE_READ_BYTES = 25 * 1024 * 1024
 // A NUL in the head is what makes a file "binary" for this product.
 export const BINARY_SAMPLE_BYTES = 8192
@@ -57,17 +70,33 @@ export function sftpCall(target, method, ...args) {
   })
 }
 
+// 共享通道的租约栈：`openSftp` 返回连接池里这条 SSH 连接的*同一条*通道，
+// `closeSftp` 只释放一个引用（由 sftp-io 的空闲回收/连接池 dispose 真正关）。
+// 用 WeakMap 以通道对象为键，通道被连接池换掉时旧栈不会把新通道记错。
+const leases = new WeakMap()
+
+/**
+ * 取一条共享 SFTP 通道（不新开、不 end）。同一连接的连续操作因此只付一次
+ * 建链成本；调 `closeSftp` 释放引用即可。
+ */
 export async function openSftp(ssh, host) {
-  const client = await ssh.client(host)
-  return await new Promise((resolvePromise, reject) => {
-    client.sftp((error, sftp) => {
-      if (error) reject(error)
-      else resolvePromise(sftp)
-    })
-  })
+  const lease = await acquireSftp(ssh, host)
+  const stack = leases.get(lease.sftp) || []
+  stack.push(lease)
+  leases.set(lease.sftp, stack)
+  return lease.sftp
 }
 
+/** 释放 `openSftp` 的引用；不认识的对象仍按旧行为 end（兼容手造通道）。 */
 export function closeSftp(sftp) {
+  if (!sftp) return
+  const stack = leases.get(sftp)
+  const lease = stack && stack.pop()
+  if (lease) {
+    if (stack.length === 0) leases.delete(sftp)
+    lease.release()
+    return
+  }
   try {
     sftp?.end?.()
   } catch {
@@ -85,61 +114,22 @@ export function sftpReadChunk(sftp, handle, buffer, bufferOffset, length, positi
 }
 
 /**
- * Read one whole remote file through an open SFTP channel. With a known size the
- * buffer is allocated exactly once; without one the read grows until EOF, capped
- * so an unexpected huge file cannot exhaust this process.
+ * Read one whole remote file through an open SFTP channel. Known size allocates
+ * exactly once; unknown size grows until EOF under the same 25 MiB cap. Both go
+ * through the shared pipelined reader (window `SFTP_WINDOW`).
  */
 export async function readAllSftp(sftp, remotePath, size) {
-  const handle = await sftpCall(sftp, 'open', remotePath, 'r')
-  try {
-    if (Number.isFinite(size) && size >= 0) {
-      const total = Buffer.alloc(size)
-      let offset = 0
-      while (offset < total.length) {
-        const length = Math.min(READ_CHUNK_BYTES, total.length - offset)
-        const bytesRead = await sftpReadChunk(sftp, handle, total, offset, length, offset)
-        if (bytesRead <= 0) break
-        offset += bytesRead
-      }
-      return total.subarray(0, offset)
-    }
-    const chunks = []
-    let total = 0
-    let offset = 0
-    while (true) {
-      const buffer = Buffer.alloc(READ_CHUNK_BYTES)
-      const bytesRead = await sftpReadChunk(sftp, handle, buffer, 0, READ_CHUNK_BYTES, offset)
-      if (bytesRead <= 0) break
-      chunks.push(buffer.subarray(0, bytesRead))
-      total += bytesRead
-      offset += bytesRead
-      if (total > MAX_REMOTE_READ_BYTES) throw codedError('file-too-large', '文件太大，无法通过这个通道读取')
-    }
-    return Buffer.concat(chunks, total)
-  } finally {
-    try {
-      await sftpCall(sftp, 'close', handle)
-    } catch {
-      // ignore
-    }
-  }
+  return await sftpReadAll(sftp, String(remotePath), size, { maxBytes: MAX_REMOTE_READ_BYTES })
 }
 
-/** Remote file metadata over SFTP. */
+/** Remote file metadata over SFTP (shared channel). */
 export async function statRemoteFile(ssh, host, remotePath) {
-  const sftp = await openSftp(ssh, host)
-  try {
-    const attrs = await sftpCall(sftp, 'stat', String(remotePath))
-    return normalizeAttrs(attrs)
-  } finally {
-    closeSftp(sftp)
-  }
+  return await withSftp(ssh, host, async (sftp) => normalizeAttrs(await sftpCall(sftp, 'stat', String(remotePath))))
 }
 
 /** Read a remote file into memory with a hard byte cap for the JSON fallback. */
 export async function readRemoteBuffer(ssh, host, remotePath, { maxBytes = MAX_REMOTE_READ_BYTES } = {}) {
-  const sftp = await openSftp(ssh, host)
-  try {
+  return await withSftp(ssh, host, async (sftp) => {
     let attrs = null
     try {
       attrs = normalizeAttrs(await sftpCall(sftp, 'stat', String(remotePath)))
@@ -152,9 +142,7 @@ export async function readRemoteBuffer(ssh, host, remotePath, { maxBytes = MAX_R
     }
     const buffer = await readAllSftp(sftp, String(remotePath), attrs.size || 0)
     return { buffer, attrs }
-  } finally {
-    closeSftp(sftp)
-  }
+  })
 }
 
 /**
@@ -166,8 +154,7 @@ export async function readRemoteBuffer(ssh, host, remotePath, { maxBytes = MAX_R
 export async function readRemotePrefix(ssh, host, remotePath, { maxBytes = PREVIEW_MAX_BYTES } = {}) {
   const limit = Math.max(PREVIEW_MIN_BYTES, Math.min(Number(maxBytes) || PREVIEW_MAX_BYTES, PREVIEW_MAX_BYTES))
   const wanted = limit + 1
-  const sftp = await openSftp(ssh, host)
-  try {
+  return await withSftp(ssh, host, async (sftp) => {
     let attrs = null
     try {
       attrs = normalizeAttrs(await sftpCall(sftp, 'stat', String(remotePath)))
@@ -175,26 +162,9 @@ export async function readRemotePrefix(ssh, host, remotePath, { maxBytes = PREVI
       throw missingFileError()
     }
     if (attrs.dir) throw directoryError()
-    const handle = await sftpCall(sftp, 'open', String(remotePath), 'r')
-    try {
-      const buffer = Buffer.alloc(wanted)
-      let offset = 0
-      while (offset < wanted) {
-        const bytesRead = await sftpReadChunk(sftp, handle, buffer, offset, wanted - offset, offset)
-        if (bytesRead <= 0) break
-        offset += bytesRead
-      }
-      return { buffer: buffer.subarray(0, offset), attrs, limit }
-    } finally {
-      try {
-        await sftpCall(sftp, 'close', handle)
-      } catch {
-        // channel already closed
-      }
-    }
-  } finally {
-    closeSftp(sftp)
-  }
+    const buffer = await sftpReadRange(sftp, String(remotePath), 0, wanted)
+    return { buffer, attrs, limit }
+  })
 }
 
 /**
@@ -240,58 +210,66 @@ function destroyQuietly(stream) {
 }
 
 /**
- * Open one SSH read stream, optionally resuming at `start`. The caller owns the
- * stream; `close()` releases it idempotently and both the natural `close` and
- * `error` events release the SFTP channel too, so a leaked stream cannot pin a
- * channel open. Pre-stat (missing file / directory) belongs to the caller: the
- * files adapter already has the metadata from its own `statFor`.
+ * Open one SSH read stream on a shared-channel lease, optionally resuming at
+ * `start`. 真实 ssh2 走窗口预取流（PERF-01）；极简 fake 通道退回
+ * createReadStream，语义相同。`close()` 幂等释放引用，自然 close/error 同样
+ * 释放，泄漏的流不会一直占着共享通道。
  */
 export async function openRemoteReadStream(ssh, host, remotePath, { start = 0 } = {}) {
-  const sftp = await openSftp(ssh, host)
+  const lease = await acquireSftp(ssh, host)
   try {
-    // `start` is the resume offset: SFTP reads from there instead of byte 0.
-    const stream = Number(start) > 0
-      ? sftp.createReadStream(String(remotePath), { start: Number(start) })
-      : sftp.createReadStream(String(remotePath))
+    const offset = Number(start) > 0 ? Number(start) : 0
+    const stream = createSftpReadStream(lease.sftp, String(remotePath), {
+      start: offset,
+      window: SFTP_WINDOW,
+      chunkBytes: SFTP_CHUNK_BYTES
+    }) || (offset > 0
+      ? lease.sftp.createReadStream(String(remotePath), { start: offset })
+      : lease.sftp.createReadStream(String(remotePath)))
     let closed = false
     const close = () => {
       if (closed) return
       closed = true
       destroyQuietly(stream)
-      closeSftp(sftp)
+      lease.release()
     }
-    stream.once('close', () => closeSftp(sftp))
-    stream.once('error', () => closeSftp(sftp))
+    stream.once('close', () => lease.release())
+    stream.once('error', () => lease.release())
     return { stream, close }
   } catch (error) {
-    closeSftp(sftp)
+    lease.release()
     throw error
   }
 }
 
 /**
- * Open one SSH write stream. `flags: 'a'` appends a resumed `.part`; the default
- * `'w'` truncates. Same ownership and teardown rules as the read stream above.
+ * Open one SSH write stream on a shared-channel lease; `flags: 'a'` appends a
+ * resumed `.part`. 真实 ssh2 走流水线写（窗口 4），fake 通道退回
+ * createWriteStream。同样的幂等 close / 引用释放规则。
  */
 export async function openRemoteWriteStream(ssh, host, remotePath, { mode = 0o644, flags = 'w' } = {}) {
-  const sftp = await openSftp(ssh, host)
+  const lease = await acquireSftp(ssh, host)
   try {
-    const stream = sftp.createWriteStream(String(remotePath), { mode, flags })
+    const stream = createSftpWriteStream(lease.sftp, String(remotePath), { mode, flags })
+      || lease.sftp.createWriteStream(String(remotePath), { mode, flags })
     let closed = false
     const close = () => {
       if (closed) return
       closed = true
       destroyQuietly(stream)
-      closeSftp(sftp)
+      lease.release()
     }
-    stream.once('close', () => closeSftp(sftp))
-    stream.once('error', () => closeSftp(sftp))
+    stream.once('close', () => lease.release())
+    stream.once('error', () => lease.release())
     return { stream, close }
   } catch (error) {
-    closeSftp(sftp)
+    lease.release()
     throw error
   }
 }
+
+/** 测试/诊断：关掉本进程里所有包的共享 SFTP 通道。 */
+export { closeAllSftpSessions }
 
 export function psQuote(value) {
   return `'${String(value).replace(/'/gu, "''")}'`

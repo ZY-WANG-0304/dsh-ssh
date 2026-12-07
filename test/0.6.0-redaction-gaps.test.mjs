@@ -1,13 +1,17 @@
 // 0.6.0 W7-1（B-25 收尾）：既有脱敏实现之外剩下的几条边界。
 //
-// 覆盖四件事：
+// 覆盖六件事：
 //   1. `ssh-config` 的失败响应体：解析失败保持可读原因（`SSH config 不是普通
 //      文件` / `disk full`），本机绝对路径被抹掉；写入失败仍回 `config-write-failed`。
 //   2. `misc` 的 settings 写入与 bridge probe：读到带路径的底层错误时，响应体
 //      只抹路径，不把整句变成「未知错误」。
 //   3. `lib/native.js` 的 warn 日志行：retitle 失败、`workspaceRegistry` 注入
 //      失败都经过 `redactText`（断言出现 `[local path]`，且原始路径不在）。
-//   4. `publicHost().auth.secretStorage`：`auth.kind === 'agent'` 的设备不再
+//   4. `lib/native.js` 的三条 info 日志行（anchor re-attach、stale native row
+//      删除、native workspace 首次投影）同样抹掉本机路径，保留 id/名字。
+//   5. `lib/secrets.js` 的凭据后端失败日志：系统凭据库的报错会带本机路径，
+//      三条 warn 行都经过 `redactText`，errno 保留。
+//   6. `publicHost().auth.secretStorage`：`auth.kind === 'agent'` 的设备不再
 //      回落成 `'file'`（它根本不用密码），密码/私钥设备的行为不变。
 //
 // 前提复核（写在这里，供 reviewer 对照任务书）：任务书前提 1 说
@@ -24,6 +28,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 
 import { publicHost } from '../lib/routes/support.js'
+import { SecretStore } from '../lib/secrets.js'
 import { handleSshConfigApply, handleSshConfigRead } from '../lib/routes/ssh-config-routes.js'
 import { registerMiscRoutes } from '../lib/routes/misc.js'
 import { REDACTED_PATH } from '../lib/util.js'
@@ -279,6 +284,113 @@ test('native: a workspaceRegistry injection failure log line is redacted', async
   assert.equal(lines[0].includes(root), false, `log line leaks the store root: ${lines[0]}`)
   assert.match(lines[0], /\[local path\]/u)
   assert.match(lines[0], /inject failed/u)
+})
+
+// ---------------------------------------------------------------------------
+// 3b. lib/native.js 三条 info 日志行（SEC-08：attach / stale delete / 首次投影）
+// ---------------------------------------------------------------------------
+
+test('native: the three projection info lines are redacted and keep ids/names', async (t) => {
+  const root = await tempRoot(t, 'dsh-ssh-redact-gap-native-info-')
+  const native = await freshNative('w8-info')
+  const host = { id: 'h1', name: 'dev-1', host: '192.0.2.10', port: 22, username: 'alice' }
+  const workspace = { id: 'ws-gap-info', hostId: 'h1', name: 'proj', remotePath: '/srv/proj' }
+  const store = {
+    root,
+    hosts: [host],
+    workspaces: [workspace],
+    host: (id) => (id === 'h1' ? host : null),
+    workspace: (id) => (id === workspace.id ? workspace : null),
+    async patchWorkspace(id, patch) {
+      Object.assign(workspace, patch)
+    }
+  }
+  const anchor = native.anchorPath(store, workspace)
+  const stalePath = join(native.anchorRoot(store), 'ws-stale')
+  const deleted = []
+  const entity = {
+    id: 'native-gap-info',
+    path: anchor,
+    title: 'proj',
+    sessionIds: [],
+    async attachSession(id) {
+      this.sessionIds.push(id)
+    },
+    async setTitle(title) {
+      this.title = title
+    }
+  }
+  const registry = {
+    list: () => [{ id: entity.id, path: anchor, title: entity.title }, { id: 'native-gap-stale', path: stalePath }],
+    create: async () => entity,
+    get: () => entity,
+    async delete(id) {
+      deleted.push(id)
+    },
+    async listStoredHeaders() {
+      return [{ id: 'sess-gap-info', cwd: anchor, createdAt: '2026-01-01T00:00:00.000Z' }]
+    }
+  }
+  const log = logCapture()
+  const result = await native.reconcileNativeWorkspaces({
+    ctx: { get: (name) => (name === 'workspaceRegistry' ? registry : null) },
+    store,
+    log: log.write
+  })
+  assert.equal(result.available, true)
+  assert.deepEqual(deleted, ['native-gap-stale'])
+
+  const infos = log.lines.filter((row) => row.level === 'info').map((row) => row.line)
+  const byMarker = (marker) => infos.filter((line) => line.includes(marker))
+  const attach = byMarker('re-attached anchor session')
+  const stale = byMarker('removed stale native workspace')
+  const projected = byMarker('native workspace native-gap-info <-')
+  assert.equal(attach.length, 1, `expected one attach info: ${JSON.stringify(log.lines)}`)
+  assert.equal(stale.length, 1, `expected one stale info: ${JSON.stringify(log.lines)}`)
+  assert.equal(projected.length, 1, `expected one projection info: ${JSON.stringify(log.lines)}`)
+
+  for (const line of [attach[0], stale[0], projected[0]]) {
+    assert.equal(line.includes(root), false, `info line leaks the store root: ${line}`)
+    assert.equal(line.includes(anchor), false, `info line leaks the anchor path: ${line}`)
+    assert.match(line, /\[local path\]/u, `info line was not masked: ${line}`)
+  }
+  // The diagnostic half survives: ids and display names.
+  assert.match(attach[0], /sess-gap-info/u)
+  assert.match(stale[0], /native-gap-stale/u)
+  assert.match(projected[0], /native-gap-info/u)
+  assert.match(projected[0], /proj/u)
+})
+
+// ---------------------------------------------------------------------------
+// 3c. lib/secrets.js 凭据后端失败日志（SEC-08）
+// ---------------------------------------------------------------------------
+
+test('secrets: backend failure logs mask the local path and keep the errno', async () => {
+  const lines = []
+  const failure = () => Object.assign(
+    new Error(`EPERM: operation not permitted, open '${WINDOWS_PATH}'`),
+    { code: 'EPERM' }
+  )
+  const secrets = new SecretStore({
+    platform: 'win32',
+    run: async () => {
+      throw failure()
+    },
+    log: (level, line) => lines.push({ level, line: String(line) })
+  })
+
+  assert.equal(await secrets.write('h-gap', { password: 'pw' }), false)
+  assert.deepEqual([...(await secrets.writeMany([['h-gap', { password: 'pw' }]]))], [])
+  assert.equal(await secrets.remove('h-gap'), false)
+
+  assert.equal(lines.length, 3, `expected one warn per failing backend call: ${JSON.stringify(lines)}`)
+  for (const row of lines) {
+    assert.equal(row.level, 'warn')
+    assert.equal(row.line.includes(WINDOWS_PATH), false, `secret log line leaks the key path: ${row.line}`)
+    assert.equal(row.line.includes(POSIX_PATH), false)
+    assert.equal(row.line.includes(REDACTED_PATH), true, `secret log line was not masked: ${row.line}`)
+    assert.match(row.line, /EPERM/u, 'the errno is the diagnosis')
+  }
 })
 
 // ---------------------------------------------------------------------------

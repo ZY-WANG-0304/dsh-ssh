@@ -522,7 +522,9 @@ export async function attachAnchorSessions({ registry, ctx, entity, path, header
       await entity.attachSession(id)
       have.add(id)
       attached += 1
-      log('info', `re-attached anchor session ${id} to ${path}`)
+      // SEC-08: the anchor path is this machine's layout; the session id is
+      // the diagnosis.
+      log('info', redactText(`re-attached anchor session ${id} to ${path}`, context))
     } catch (error) {
       log('warn', redactText(`anchor session re-attach failed for ${id}: ${errorText(error)}`, context))
     }
@@ -558,7 +560,8 @@ export async function reconcileNativeWorkspaces({ ctx, store, log = () => {} }) 
       if (!path.startsWith(root) || known.has(path)) continue
       try {
         await registry.delete(String(entity.id))
-        log('info', `removed stale native workspace ${entity.id} (${entity.path})`)
+        // SEC-08: mask the anchor path, keep the native row id.
+        log('info', redactText(`removed stale native workspace ${entity.id} (${entity.path})`, store))
       } catch (error) {
         log('warn', redactText(`stale native workspace delete failed for ${entity.id}: ${errorText(error)}`, store))
       }
@@ -688,7 +691,7 @@ async function projectWorkspaceRows({ registry, ctx, store, log, headers, normal
         sessions: members,
         attached
       })
-      if (changed) log('info', `native workspace ${entity.id} <- ${workspace.name} (${path})`)
+      if (changed) log('info', redactText(`native workspace ${entity.id} <- ${workspace.name} (${path})`, store))
     } catch (error) {
       // The row keeps the actionable half (spec T): the code, both hints and the
       // stage that name the condition. `error` is the readable half and a row is

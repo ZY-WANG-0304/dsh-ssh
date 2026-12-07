@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Remote terminal",
-    "description": "Opens remote shell sessions on a device: the Host half owns one PTY per terminal and the right-sidebar terminal tab renders it with a bundled xterm. Needs the @looooong/dsh-ssh-core service and stays dormant when that service is missing or incompatible. Do not enable it together with the terminal UI of the aggregate @looooong/dsh-ssh package.",
+    "description": "Open a terminal on a remote device and run commands as if it were local.",
     "detail": "docs/DETAIL.md"
   }
 }

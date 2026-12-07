@@ -315,7 +315,8 @@ test('the jump-failure copy is paired and names the jump, not the target', () =>
   const zh = dictBlock('zh')
   const en = dictBlock('en')
   assert.match(zh, /'routes\.jumpErrorTitle': '跳板「\{name\}」的问题'/u)
-  assert.match(en, /'routes\.jumpErrorTitle': 'Problem with jump device「\{name\}」'/u)
+  // i18n-08: English copy uses ASCII quotes, never the Chinese 「」.
+  assert.match(en, /'routes\.jumpErrorTitle': 'Problem with jump device "\{name\}"'/u)
   assert.match(zh, /'routes\.jumpErrorNoName': '跳板的问题'/u)
   assert.match(en, /'routes\.jumpErrorNoName': 'Problem with the jump device'/u)
   // English copy must not read as a target-address problem.

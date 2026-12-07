@@ -242,14 +242,32 @@ function readWindow(input) {
 }
 
 /**
+ * E.2 keeps two failures code-free (missing file and unknown edit session): a
+ * 404 with the plain Chinese sentence and nothing else (docs/0.5.0-spec.md E.2).
+ * `sendJson` enriches every `{ok:false,error}` body through the catalog
+ * PATTERNS, which — now that `file-missing`/`edit-not-found` exist in the
+ * vendored `errors.js` — would attach a code to these deliberate plain answers.
+ * The classification table serves callers that surface a code; it must not
+ * override a route's code-free decision, so these answers write the body
+ * themselves (same headers as `sendJson`, no `enrichFailure`).
+ */
+function sendPlainJson(res, status, payload) {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(JSON.stringify(payload))
+}
+
+/**
  * Plain answers for the cases E.2 keeps code-free: a missing file is a 404 with
- * text only, an unknown edit session is a 404, and a directory is a 400. All
- * other failures keep their catalog code via `sendError`.
+ * text only, an unknown edit session is a 404; a directory stays on the coded
+ * path (`sendError`, `file-is-directory`). All other failures keep their
+ * catalog code.
  */
 function replyFailure(res, error) {
   const code = String(error?.code || '')
-  if (code === 'file-missing') return sendJson(res, 404, { ok: false, error: '文件不存在或不可读' })
-  if (code === 'edit-not-found') return sendJson(res, 404, { ok: false, error: '编辑会话不存在或已结束' })
+  if (code === 'file-missing') return sendPlainJson(res, 404, { ok: false, error: '文件不存在或不可读' })
+  if (code === 'edit-not-found') return sendPlainJson(res, 404, { ok: false, error: '编辑会话不存在或已结束' })
   if (code === 'file-is-directory') return sendJson(res, 400, { ok: false, error: error.message || '该路径是目录，不能当作文件打开' })
   // `outcome` is additive: '' for ordinary failures, 'unknown' when an editor
   // write may have landed. The client uses it to pick the right wording and to

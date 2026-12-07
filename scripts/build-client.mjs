@@ -20,20 +20,46 @@
 //     parts (bundle budget; see stripCodeIndent) -- a part whose scanner finds a
 //     literal spanning several lines is left untouched byte-for-byte, so
 //     template payloads (CSS/HTML/text) keep their whitespace;
+//   * the remaining block comments, trailing `//` comments, trailing whitespace
+//     and blank lines are dropped too (see stripJsCommentsAndBlankLines); the
+//     same template/string/regex-aware scanner guards it, and a part it cannot
+//     classify is kept byte-for-byte;
+//   * the stylesheet templates (the one payload the pass above must not touch)
+//     get their CSS block comments and blank separator lines dropped separately
+//     (see compactCssPart): only a template the build can prove is a static CSS
+//     sheet is edited, every other byte is kept, and the transform is verified
+//     by evaluating the sheet in a vm before the build accepts it;
+//   * the assembled bundle is parsed (vm.Script) before it is written, so a
+//     transform bug fails the build instead of shipping an unparseable client;
+//   * vendored UMD bodies are inlined as memoized lazy factories, so a 289 KB
+//     library is only compiled/executed when its part first calls it, not when
+//     the bundle loads (see vendorJs / renderLazyVendor);
 //   * the run is deterministic and idempotent (same input -> same bytes).
 //
-// The pure helpers (stripWholeLineComments, stripCodeIndent) are exported for
-// test/build-client-indent.test.mjs and do nothing on import; `build()` only runs
-// when this file is executed directly.
+// The pure helpers (stripWholeLineComments, stripCodeIndent,
+// stripJsCommentsAndBlankLines, renderLazyVendor) are exported for the build
+// tests and do nothing on import; `build()` only runs when this file is executed
+// directly. `build({ output })` writes somewhere else than the committed
+// `lib/client.js`, so a test can rebuild and byte-compare without touching the
+// tracked artifact.
 //
 // Vendored dependencies are inlined from node_modules at build time (the browser
 // bundle cannot resolve packages at runtime). Only marker lines are replaced:
-//   * `// @vendor: <package> <subpath> [as <binding>]` becomes
-//       const <binding> = (() => { const module = { exports: {} }; ... })()
-//     around the package's UMD build. The UMD factory sees a private
-//     module/exports pair, so it assigns module.exports and never touches
-//     `window`; `self` is aliased to `globalThis` so the same wrapper parses and
-//     evaluates in a browser and in Node.
+//   * `// @vendor: <package> <subpath> [as <binding>]` becomes a memoized lazy
+//     factory around the package's UMD build:
+//       const <binding> = (() => { let cached = null; return () => {
+//         if (cached) return cached
+//         const module = { exports: {} }; ...body...; cached = module.exports
+//         return cached
+//       } })()
+//     The UMD factory sees a private module/exports pair, so it assigns
+//     module.exports and never touches `window`; `self` is aliased to
+//     `globalThis` so the same wrapper parses and evaluates in a browser and in
+//     Node. The body only compiles and runs on the first `<binding>()` call, so
+//     the part decides when the library is loaded (the terminal vendor does it on
+//     the first terminal tab open). The aggregate `packages/client` twin still
+//     inlines the same markers eagerly (a plain module object), so callers that
+//     share these parts must accept either shape (`typeof binding === 'function'`).
 //   * `// @vendor-css: <package> <subpath>` marks a part that holds a
 //     `String.raw` placeholder; the build substitutes the CSS file's text into
 //     it (escaping the three sequences a raw template literal treats specially)
@@ -45,6 +71,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const partsDir = path.join(root, 'lib', 'client')
@@ -481,6 +508,599 @@ export function stripCodeIndent(source, name) {
   return { text, strippedBytes, strippedLines, skipped: null }
 }
 
+// ---------------------------------------------------------------------------
+// Bundle budget: block comments, trailing comments, trailing whitespace, blank
+// lines.
+//
+// The parts still carry the explanatory block comments, end-of-line comments and
+// blank separator lines the indentation pass above left alone. They are not
+// semantic, and removing them is only safe when the scanner can prove a comment
+// token is really a comment (not a URL in a string, a `//` in a regex class, a
+// CSS comment inside a multi-line template, ...), so the same
+// scanMultilineLiteral gate applies: a part with a line-spanning literal is
+// skipped byte-for-byte instead of edited.
+//
+// ASI is the one hazard of removing a block comment: a multi-line block comment
+// counts as a line terminator for automatic semicolon insertion, so its line
+// breaks are preserved (the comment text is dropped, the newlines stay) and
+// blank-line folding at the end never removes the last newline between two
+// non-empty lines. `return /* <newline> */ value` therefore still parses as
+// `return; value`.
+//
+// `skipped` is a reason string when the part is returned byte-for-byte unchanged.
+// The transform is idempotent (a cleaned part cleans to itself), which build()
+// asserts after applying it.
+//
+// @returns {{ text: string, removedBytes: number, skipped: string | null }}
+export function stripJsCommentsAndBlankLines(source, name) {
+  const unsafe = scanMultilineLiteral(source)
+  if (unsafe) {
+    return { text: source, removedBytes: 0, skipped: `line ${unsafe.line}: ${unsafe.why}` }
+  }
+
+  const exprStack = []
+  const pieces = []
+  let mode = 'code' // code | single | double | template | regex | block | line
+  let regexClass = false
+  let lastToken = ''
+  let at = 0
+  const keep = (text) => pieces.push(text)
+
+  while (at < source.length) {
+    const char = source[at]
+    if (mode === 'line') {
+      // A trailing `//` comment runs to the newline; keep the newline itself.
+      if (char === '\n') { mode = 'code'; keep('\n') }
+      at += 1
+      continue
+    }
+    if (mode === 'block') {
+      if (char === '*' && source[at + 1] === '/') { mode = 'code'; at += 2; continue }
+      // A line break inside a block comment is a line terminator for ASI; keep
+      // the break, drop the comment text on that line.
+      if (char === '\n') keep('\n')
+      at += 1
+      continue
+    }
+    if (mode === 'single' || mode === 'double') {
+      const quote = mode === 'single' ? "'" : '"'
+      if (char === '\\') {
+        keep(source.slice(at, at + 2))
+        at += 2
+        continue
+      }
+      keep(char)
+      if (char === quote) { mode = 'code'; lastToken = '<value>' }
+      at += 1
+      continue
+    }
+    if (mode === 'template') {
+      if (char === '\\') {
+        keep(source.slice(at, at + 2))
+        at += 2
+        continue
+      }
+      if (char === '`') { keep(char); mode = 'code'; lastToken = '<value>'; at += 1; continue }
+      if (char === '$' && source[at + 1] === '{') {
+        keep('${')
+        exprStack.push(1)
+        mode = 'code'
+        at += 2
+        continue
+      }
+      keep(char)
+      at += 1
+      continue
+    }
+    if (mode === 'regex') {
+      if (char === '\\') {
+        keep(source.slice(at, at + 2))
+        at += 2
+        continue
+      }
+      keep(char)
+      if (char === '[') regexClass = true
+      else if (char === ']') regexClass = false
+      else if (char === '/' && !regexClass) { mode = 'code'; lastToken = '<value>' }
+      at += 1
+      continue
+    }
+
+    // Ordinary code. Whitespace is kept (the line trim below drops it) but must
+    // not disturb `lastToken`: `return /re/` only reads the slash as a regex
+    // because the token before the run of spaces is `return`.
+    if (char === ' ' || char === '\t' || char === '\r') { keep(char); at += 1; continue }
+    if (char === '/' && source[at + 1] === '/') { mode = 'line'; at += 2; continue }
+    if (char === '/' && source[at + 1] === '*') {
+      mode = 'block'
+      at += 2
+      // An inline block comment separates two tokens (`a/*c*/b` -> `a b`); keep
+      // one space so removing the comment cannot merge them. At a line boundary
+      // the trailing-space trim below removes it again.
+      keep(' ')
+      continue
+    }
+    if (char === "'") { mode = 'single'; keep(char); at += 1; continue }
+    if (char === '"') { mode = 'double'; keep(char); at += 1; continue }
+    if (char === '`') { mode = 'template'; keep(char); at += 1; continue }
+    if (char === '/') {
+      if (regexCanStart(lastToken)) { mode = 'regex'; regexClass = false; keep(char); at += 1; continue }
+      lastToken = '/'
+      keep(char)
+      at += 1
+      continue
+    }
+    if (char === '=' && source[at + 1] === '>') { lastToken = '=>'; keep('=>'); at += 2; continue }
+    if (/[A-Za-z_$]/u.test(char)) {
+      let end = at + 1
+      while (end < source.length && /[A-Za-z0-9_$]/u.test(source[end])) end += 1
+      lastToken = source.slice(at, end)
+      keep(lastToken)
+      at = end
+      continue
+    }
+    if (/[0-9]/u.test(char)) {
+      let end = at + 1
+      while (end < source.length && /[0-9A-Za-z_.]/u.test(source[end])) end += 1
+      lastToken = '<value>'
+      keep(source.slice(at, end))
+      at = end
+      continue
+    }
+    if (exprStack.length > 0) {
+      if (char === '{') exprStack[exprStack.length - 1] += 1
+      else if (char === '}') {
+        if (exprStack[exprStack.length - 1] === 1) {
+          exprStack.pop()
+          mode = 'template'
+        } else exprStack[exprStack.length - 1] -= 1
+      }
+    }
+    lastToken = char
+    keep(char)
+    at += 1
+  }
+
+  if (mode !== 'code' && mode !== 'line') {
+    throw new Error(`lib/client/${name}: comment strip ended in "${mode}" at ${at} (scanMultilineLiteral accepted the part)`)
+  }
+  if (exprStack.length > 0) {
+    throw new Error(`lib/client/${name}: comment strip ended with template expression depth ${exprStack.length}`)
+  }
+
+  // Every literal closes on its own line here, so neither leading nor trailing
+  // whitespace on a line can be payload: trim both ends, then fold blank lines.
+  const text = pieces
+    .join('')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join('\n')
+  return { text, removedBytes: Buffer.byteLength(source) - Buffer.byteLength(text), skipped: null }
+}
+
+// ---------------------------------------------------------------------------
+// Bundle budget: CSS comments and blank lines inside the stylesheet templates.
+//
+// The stylesheet parts are the one payload the pass above must not touch: its
+// scanner gives up on any line-spanning literal (correctly -- that is CSS/HTML/
+// text data), so the sheets kept ~14 KB of explanatory CSS comments and their
+// blank separator lines in the shipped bundle. This pass edits only a template
+// literal the build can prove is a static stylesheet:
+//
+//   * `const <name>CSS = `...`` / `const <name>CSS = String.raw`...`` and
+//     `addCss(`...`)` / `addCss(String.raw`...`)` -- how every style part
+//     declares its sheet;
+//   * a template with a `${...}` substitution is left untouched (that is code
+//     building a string, not a static sheet);
+//   * vendored sheets are never seen here (`build()` skips parts with a
+//     `// @vendor` marker), so third-party license comments survive.
+//
+// Inside a body only CSS block comments and blank lines are dropped:
+//
+//   * the CSS scanner honours quoted strings, so `content: "a /* b */"` (and a
+//     `/*` in any other string) stays payload;
+//   * a comment between two non-space characters becomes one space, never
+//     nothing, so `a/*c*/b` cannot merge into a new token (`ab`);
+//   * no other whitespace is rewritten: custom-property values and the spaces
+//     inside a shorthand stay byte-identical; only trailing spaces and lines
+//     that are empty after the comment pass go away.
+//
+// Every edited template is verified before the build accepts it, and a mismatch
+// aborts the build instead of shipping a broken sheet:
+//   * the CSS body must contain no comment, no stray `*/` and no unterminated
+//     string; an unescaped backtick inside a CSS comment truncates the template
+//     early (the 0.6.0 P0 bug this repo shipped), and such a truncated body
+//     trips one of those checks;
+//   * the original and the compacted template are evaluated in an empty vm;
+//     after whitespace normalisation they must be identical, so the pass can
+//     only have removed comments/blank lines, never CSS text;
+//   * `{}`, `()`, `[]` must stay paired outside strings;
+//   * the body transform is idempotent (a cleaned body cleans to itself).
+
+/** Skips a quoted JS string that starts at `start`; returns the index after the closing quote. */
+function skipJsString(source, start, name) {
+  const quote = source[start]
+  let at = start + 1
+  while (at < source.length) {
+    const char = source[at]
+    if (char === '\\') { at += 2; continue }
+    if (char === quote) return at + 1
+    at += 1
+  }
+  throw new Error(`lib/client/${name}: a ${quote} string literal is never closed`)
+}
+
+/** Skips the template literal that starts at `start` (its opening backtick). */
+function skipJsTemplate(source, start, name) {
+  let at = start + 1
+  let substitution = false
+  while (at < source.length) {
+    const char = source[at]
+    if (char === '\\') { at += 2; continue }
+    if (char === '`') return { end: at, substitution }
+    if (char === '$' && source[at + 1] === '{') {
+      substitution = true
+      at = skipTemplateSubstitution(source, at + 2, name)
+      continue
+    }
+    at += 1
+  }
+  throw new Error(`lib/client/${name}: a template literal is never closed`)
+}
+
+/**
+ * Skips the body of a `${ ... }` substitution; returns the index after `}`.
+ *
+ * Strings, line/block comments and nested templates are skipped. A regular
+ * expression literal in the substitution is not modelled (no stylesheet part
+ * needs one); a `}` inside it would simply end the scan early, and the caller
+ * then reports "never closed" -- an aborted build, never a silent edit.
+ */
+function skipTemplateSubstitution(source, start, name) {
+  let at = start
+  let depth = 1
+  while (at < source.length) {
+    const char = source[at]
+    if (char === "'" || char === '"') { at = skipJsString(source, at, name); continue }
+    if (char === '/' && source[at + 1] === '/') {
+      const newline = source.indexOf('\n', at)
+      at = newline === -1 ? source.length : newline + 1
+      continue
+    }
+    if (char === '/' && source[at + 1] === '*') {
+      const end = source.indexOf('*/', at + 2)
+      if (end === -1) throw new Error(`lib/client/${name}: a block comment inside a template substitution is never closed`)
+      at = end + 2
+      continue
+    }
+    if (char === '`') { at = skipJsTemplate(source, at, name).end + 1; continue }
+    if (char === '{') depth += 1
+    else if (char === '}') {
+      depth -= 1
+      if (depth === 0) return at + 1
+    }
+    at += 1
+  }
+  throw new Error(`lib/client/${name}: a template substitution is never closed`)
+}
+
+/**
+ * Every template literal of one part with its source span.
+ *
+ * The scanner tracks quoted strings, regular expression literals, line/block
+ * comments and template substitutions, so a backtick inside any of them is not
+ * mistaken for a literal delimiter (a plain "find the next backtick" walk would
+ * mis-slice a part like `30-styles.js`, whose second template interpolates the
+ * first). Anything it cannot classify aborts the build instead of guessing.
+ */
+function findTemplateLiterals(source, name) {
+  const found = []
+  let mode = 'code' // code | line | block | single | double | regex
+  let regexClass = false
+  let lastToken = ''
+  let at = 0
+  while (at < source.length) {
+    const char = source[at]
+    if (mode === 'line') {
+      if (char === '\n') mode = 'code'
+      at += 1
+      continue
+    }
+    if (mode === 'block') {
+      if (char === '*' && source[at + 1] === '/') { mode = 'code'; at += 2; continue }
+      at += 1
+      continue
+    }
+    if (mode === 'single' || mode === 'double') {
+      if (char === '\\') { at += 2; continue }
+      if (char === (mode === 'single' ? "'" : '"')) { mode = 'code'; lastToken = '<value>' }
+      at += 1
+      continue
+    }
+    if (mode === 'regex') {
+      if (char === '\\') { at += 2; continue }
+      if (char === '[') regexClass = true
+      else if (char === ']') regexClass = false
+      else if (char === '/' && !regexClass) { mode = 'code'; lastToken = '<value>' }
+      at += 1
+      continue
+    }
+
+    // Ordinary code.
+    if (char === ' ' || char === '\t' || char === '\r' || char === '\n') { at += 1; continue }
+    if (char === "'") { mode = 'single'; at += 1; continue }
+    if (char === '"') { mode = 'double'; at += 1; continue }
+    if (char === '`') {
+      const template = skipJsTemplate(source, at, name)
+      found.push({ open: at, close: template.end, substitution: template.substitution })
+      at = template.end + 1
+      lastToken = '<value>'
+      continue
+    }
+    if (char === '/' && source[at + 1] === '/') { mode = 'line'; at += 2; continue }
+    if (char === '/' && source[at + 1] === '*') { mode = 'block'; at += 2; continue }
+    if (char === '/') {
+      if (regexCanStart(lastToken)) { mode = 'regex'; regexClass = false; at += 1; continue }
+      lastToken = '/'
+      at += 1
+      continue
+    }
+    if (char === '=' && source[at + 1] === '>') { lastToken = '=>'; at += 2; continue }
+    if (/[A-Za-z_$]/u.test(char)) {
+      let end = at + 1
+      while (end < source.length && /[A-Za-z0-9_$]/u.test(source[end])) end += 1
+      lastToken = source.slice(at, end)
+      at = end
+      continue
+    }
+    if (/[0-9]/u.test(char)) {
+      let end = at + 1
+      while (end < source.length && /[0-9A-Za-z_.]/u.test(source[end])) end += 1
+      lastToken = '<value>'
+      at = end
+      continue
+    }
+    lastToken = char
+    at += 1
+  }
+  if (mode !== 'code' && mode !== 'line') {
+    throw new Error(`lib/client/${name}: the stylesheet scanner ended in "${mode}"`)
+  }
+  return found
+}
+
+const CSS_DECLARATION = /(?:const|let|var)\s+([A-Za-z_$][\w$]*CSS|CSS)\s*=\s*(String\.raw\s*)?$/u
+const CSS_ADD_CALL = /addCss\(\s*(String\.raw\s*)?$/u
+
+/**
+ * Classifies the template literal at `open` as a stylesheet declaration.
+ * Returns `{ variable, raw }`, or null when the template is not a sheet.
+ */
+function cssTemplateKind(source, open) {
+  // Only the directly preceding declaration can match: both patterns are
+  // anchored at the template's opening backtick.
+  const preceding = source.slice(Math.max(0, open - 200), open)
+  const declaration = CSS_DECLARATION.exec(preceding)
+  if (declaration) return { variable: declaration[1], raw: Boolean(declaration[2]) }
+  const call = CSS_ADD_CALL.exec(preceding)
+  if (call) return { variable: '<inline>', raw: Boolean(call[1]) }
+  return null
+}
+
+const CSS_QUOTES = new Set(["'", '"'])
+
+/** Whether `char` can separate two CSS tokens (i.e. is not CSS whitespace). */
+function cssTokenChar(char) {
+  return char !== undefined && !/\s/u.test(char)
+}
+
+/** Returns the index after the CSS string that starts at `start`. */
+function cssStringEnd(text, start, name) {
+  const quote = text[start]
+  let at = start + 1
+  while (at < text.length) {
+    const char = text[at]
+    if (char === '\\') { at += 2; continue }
+    if (char === quote) return at + 1
+    at += 1
+  }
+  throw new Error(`lib/client/${name}: a CSS string opened at offset ${start} is never closed`)
+}
+
+/**
+ * Removes CSS block comments from a sheet (or from a raw template body).
+ *
+ * Quotes are honoured, so a `/*` inside a string is payload. A comment between
+ * two non-space characters becomes one space, never nothing, so two tokens can
+ * never merge; at a line boundary it is simply removed.
+ *
+ * An unterminated comment or a stray `*\/` throws: both mean the input is a
+ * truncated template -- the P0 failure mode where an unescaped backtick inside a
+ * CSS comment closed the template early.
+ */
+function stripCssComments(text, name) {
+  let out = ''
+  let at = 0
+  let comments = 0
+  let commentBytes = 0
+  while (at < text.length) {
+    const char = text[at]
+    if (char === '/' && text[at + 1] === '*') {
+      const end = text.indexOf('*/', at + 2)
+      if (end === -1) {
+        throw new Error(
+          `lib/client/${name}: a CSS comment opened at offset ${at} is never closed ` +
+            '(an unescaped backtick inside a CSS comment truncates the template -- ' +
+            'see test/client-styles-template.test.mjs)'
+        )
+      }
+      if (cssTokenChar(out[out.length - 1]) && cssTokenChar(text[end + 2])) out += ' '
+      comments += 1
+      commentBytes += Buffer.byteLength(text.slice(at, end + 2))
+      at = end + 2
+      continue
+    }
+    if (char === '*' && text[at + 1] === '/') {
+      throw new Error(`lib/client/${name}: a stray "*/" at offset ${at} -- the CSS template looks truncated`)
+    }
+    if (CSS_QUOTES.has(char)) {
+      const end = cssStringEnd(text, at, name)
+      out += text.slice(at, end)
+      at = end
+      continue
+    }
+    out += char
+    at += 1
+  }
+  return { text: out, comments, commentBytes }
+}
+
+/** Drops CSS comments, trailing whitespace and blank lines from one sheet body. */
+function compactCssTemplateBody(body, name) {
+  const stripped = stripCssComments(body, name)
+  const text = stripped.text
+    .split('\n')
+    .map((line) => line.replace(/[ \t\r]+$/u, ''))
+    .filter((line) => line.length > 0)
+    .join('\n')
+  return {
+    text,
+    comments: stripped.comments,
+    commentBytes: stripped.commentBytes,
+    removedBytes: Buffer.byteLength(body) - Buffer.byteLength(text)
+  }
+}
+
+/** Evaluates one template literal (exact source span, delimiters included) in an empty vm. */
+function evaluateCssTemplate(kind, span, name) {
+  const expression = `(${kind.raw ? 'String.raw' : ''}${span})`
+  return new vm.Script(expression, { filename: `lib/client/${name}:${kind.variable}` }).runInNewContext({})
+}
+
+/** CSS with every whitespace run folded to one space: comments-only comparison. */
+function comparableCss(css) {
+  return css.replace(/\s+/gu, ' ').trim()
+}
+
+/** `{}`, `()`, `[]` counts outside CSS strings; each pair must match. */
+function cssDelimiterCounts(text, name) {
+  const counts = { openCurly: 0, closeCurly: 0, openParen: 0, closeParen: 0, openBracket: 0, closeBracket: 0 }
+  let at = 0
+  while (at < text.length) {
+    const char = text[at]
+    if (CSS_QUOTES.has(char)) { at = cssStringEnd(text, at, name); continue }
+    if (char === '{') counts.openCurly += 1
+    else if (char === '}') counts.closeCurly += 1
+    else if (char === '(') counts.openParen += 1
+    else if (char === ')') counts.closeParen += 1
+    else if (char === '[') counts.openBracket += 1
+    else if (char === ']') counts.closeBracket += 1
+    at += 1
+  }
+  return counts
+}
+
+/** Proves a compacted sheet is the original one minus comments/blank lines, nothing else. */
+function assertCssCompaction(before, after, kind, name) {
+  const label = `lib/client/${name} (${kind.variable})`
+  const stripped = stripCssComments(before, name)
+  const expected = comparableCss(stripped.text)
+  const actual = comparableCss(after)
+  if (expected !== actual) {
+    throw new Error(
+      `${label}: the CSS compaction changed CSS text (expected ${expected.length} normalised chars, got ${actual.length})`
+    )
+  }
+  if (stripCssComments(after, name).comments > 0) throw new Error(`${label}: CSS comments survived the compaction`)
+  const counts = cssDelimiterCounts(after, name)
+  if (counts.openCurly !== counts.closeCurly || counts.openParen !== counts.closeParen || counts.openBracket !== counts.closeBracket) {
+    throw new Error(`${label}: CSS braces/parens/brackets are unbalanced after the compaction: ${JSON.stringify(counts)}`)
+  }
+}
+
+/**
+ * Compacts the stylesheet templates of one source part (bundle budget).
+ *
+ * Only a template the scanner can prove is a static CSS sheet is edited; every
+ * byte outside the removed comment/blank-line spans stays identical, including
+ * the source escapes (`\``) a plain template needs. A part with no such template
+ * is returned byte-for-byte.
+ *
+ * @returns {{
+ *   text: string, removedBytes: number, templates: number, comments: number,
+ *   commentBytes: number, substitutions: number
+ * }}
+ */
+export function compactCssPart(source, name) {
+  const literals = findTemplateLiterals(source, name)
+  const sheets = []
+  let substitutions = 0
+  for (const literal of literals) {
+    const kind = cssTemplateKind(source, literal.open)
+    if (!kind) continue
+    if (literal.substitution) { substitutions += 1; continue }
+    sheets.push({ ...literal, kind })
+  }
+  if (sheets.length === 0) {
+    return { text: source, removedBytes: 0, templates: 0, comments: 0, commentBytes: 0, substitutions }
+  }
+
+  let text = source
+  let removedBytes = 0
+  let templates = 0
+  let comments = 0
+  let commentBytes = 0
+  // Splicing back to front keeps every earlier span valid without an offset map.
+  for (let index = sheets.length - 1; index >= 0; index -= 1) {
+    const sheet = sheets[index]
+    const body = source.slice(sheet.open + 1, sheet.close)
+    const compacted = compactCssTemplateBody(body, name)
+    if (compacted.text === body) continue
+    if (compactCssTemplateBody(compacted.text, name).text !== compacted.text) {
+      throw new Error(`lib/client/${name}: the CSS compaction is not idempotent on ${sheet.kind.variable}`)
+    }
+    assertCssCompaction(
+      evaluateCssTemplate(sheet.kind, `\`${body}\``, name),
+      evaluateCssTemplate(sheet.kind, `\`${compacted.text}\``, name),
+      sheet.kind,
+      name
+    )
+    text = `${text.slice(0, sheet.open + 1)}${compacted.text}${text.slice(sheet.close)}`
+    removedBytes += compacted.removedBytes
+    templates += 1
+    comments += compacted.comments
+    commentBytes += compacted.commentBytes
+  }
+  if (Buffer.byteLength(source) - Buffer.byteLength(text) !== removedBytes) {
+    throw new Error(`lib/client/${name}: CSS compaction byte accounting drifted`)
+  }
+  return { text, removedBytes, templates, comments, commentBytes, substitutions }
+}
+
+/**
+ * Renders one vendored UMD body as a memoized lazy factory (see the header).
+ * `body` may carry its own indentation; only the wrapper lines use `indent`.
+ * Exported for the build test, which proves with a probe body that defining the
+ * binding executes nothing and that the first call executes exactly once.
+ */
+export function renderLazyVendor(body, { indent = '', binding = '__vendorLazy' } = {}) {
+  return [
+    `${indent}const ${binding} = (() => {`,
+    `${indent}  let cached = null`,
+    `${indent}  return () => {`,
+    `${indent}    if (cached) return cached`,
+    `${indent}    const module = { exports: {} };`,
+    `${indent}    const exports = module.exports;`,
+    `${indent}    const self = globalThis;`,
+    body,
+    `${indent}    cached = module.exports`,
+    `${indent}    return cached`,
+    `${indent}  }`,
+    `${indent}})()`
+  ].join('\n')
+}
+
 function vendorJs(partName, marker) {
   const [, indent, pkg, subpath, explicit] = marker
   const binding = explicit || derivedBinding(pkg, subpath)
@@ -489,20 +1109,34 @@ function vendorJs(partName, marker) {
     .replace(/^\/\/# sourceMappingURL=.*$/gmu, '')
     .replace(/\r\n/gu, '\n')
     .trimEnd()
-  const wrapped = [
+  const notice = [
     `${indent}// vendored ${pkg}@${version} (${subpath}) -- MIT, see THIRD_PARTY_NOTICES.md`,
-    `${indent}const ${binding} = (() => {`,
-    `${indent}  const module = { exports: {} };`,
-    `${indent}  const exports = module.exports;`,
-    `${indent}  const self = globalThis;`,
-    body,
-    `${indent}  return module.exports;`,
-    `${indent}})()`
+    `${indent}// lazy: the body below is compiled and evaluated on the first call to ${binding}(), not at client load`
   ]
-  return { binding, pkg, version, code: wrapped.join('\n') }
+  return { binding, pkg, version, code: [...notice, renderLazyVendor(body, { indent, binding })].join('\n') }
 }
 
-function build() {
+/**
+ * Regenerates the client bundle from `lib/client/*.js`.
+ *
+ * `output` and `log` are injectable so the build test can rebuild into a temp
+ * directory and byte-compare without touching the tracked artifact; the CLI call
+ * (`npm run build:client`) uses the defaults. `stripComments` toggles the F-04
+ * JS comment/blank-line pass and `stripCssComments` the F-04 stylesheet pass, so
+ * the build test can measure each byte gain by rebuilding the same tree with one
+ * of them off.
+ *
+ * The build parses the assembled bundle before writing it: a transform that
+ * produced unparseable text fails here instead of shipping a client that only
+ * dies in the browser.
+ *
+ * `budget` is the per-pass byte accounting printed by the CLI; the build test
+ * pins the CSS pass against it (`budget.cssBytes`) and against the measured
+ * difference of two builds of the same tree.
+ *
+ * @returns {{ output: string, bytes: number, budget: object }}
+ */
+export function build({ output = outFile, log = true, stripComments = true, stripCssComments = true } = {}) {
   const parts = readdirSync(partsDir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
     .map((entry) => entry.name)
@@ -513,7 +1147,19 @@ function build() {
   const vendored = []
   const bindings = new Map()
   const chunks = []
-  const budget = { bytes: 0, lines: 0, parts: [] }
+  const budget = {
+    bytes: 0,
+    lines: 0,
+    parts: [],
+    commentBytes: 0,
+    commentParts: 0,
+    commentSkipped: [],
+    cssBytes: 0,
+    cssComments: 0,
+    cssTemplates: 0,
+    cssParts: 0,
+    cssSubstitutions: 0
+  }
 
   /**
    * Several hand-written parts end without a trailing newline. The concatenation
@@ -595,6 +1241,23 @@ function build() {
     //    parts carry generated/third-party text and are left alone.
     if (!vendoredPart) source = stripWholeLineComments(source, name)
 
+    // 3b. Bundle budget: strip CSS block comments and blank lines out of the
+    //     stylesheet templates. Vendor sheets are skipped above (their license
+    //     notices must survive), and the pass only edits a template it can prove
+    //     is a static CSS sheet; it verifies every edit in a vm and aborts the
+    //     build on a mismatch.
+    if (stripCssComments && !vendoredPart) {
+      const compacted = compactCssPart(source, name)
+      if (compacted.templates > 0) {
+        source = compacted.text
+        budget.cssBytes += compacted.removedBytes
+        budget.cssComments += compacted.comments
+        budget.cssTemplates += compacted.templates
+        budget.cssParts += 1
+      }
+      budget.cssSubstitutions += compacted.substitutions
+    }
+
     // 4. Bundle budget: drop the indentation of code lines. Styles parts are pure
     //    payload (CSS inside multi-line templates) and are skipped outright, and
     //    any other part whose scanner finds a line-spanning literal is skipped
@@ -609,13 +1272,38 @@ function build() {
       if (stripCodeIndent(source, name).text !== source) {
         throw new Error(`lib/client/${name}: indentation strip is not idempotent`)
       }
+
+      // 5. Bundle budget: drop block comments, trailing comments, trailing
+      //    whitespace and blank lines. Same scanner gate as step 4; a part with a
+      //    line-spanning literal is kept byte-for-byte.
+      if (stripComments) {
+        const cleaned = stripJsCommentsAndBlankLines(source, name)
+        if (cleaned.skipped) {
+          budget.commentSkipped.push({ name, skipped: cleaned.skipped })
+        } else {
+          source = cleaned.text
+          budget.commentBytes += cleaned.removedBytes
+          budget.commentParts += 1
+          if (stripJsCommentsAndBlankLines(source, name).text !== source) {
+            throw new Error(`lib/client/${name}: comment strip is not idempotent`)
+          }
+        }
+      }
     }
 
     chunks.push(joinChunk(source))
   }
 
   const body = chunks.join('')
-  writeFileSync(outFile, body, 'utf8')
+  // Every transform above edits text the browser must still parse. Parse the
+  // assembled script before writing it, so a scanner bug aborts the build with
+  // the real line instead of shipping a bundle that only dies at load time.
+  try {
+    new vm.Script(body, { filename: 'lib/client.js' })
+  } catch (error) {
+    throw new Error(`lib/client.js does not parse after the build transforms:\n  ${error.message}`)
+  }
+  writeFileSync(output, body, 'utf8')
 
   const lineCount = body === '' ? 0 : body.split('\n').length - (body.endsWith('\n') ? 1 : 0)
   const js = vendored.filter((entry) => !entry.css)
@@ -624,20 +1312,40 @@ function build() {
     ...js.map((entry) => `${entry.pkg}@${entry.version}`),
     ...styles.map((entry) => `${entry.pkg}@${entry.version} css`)
   ]
-  console.log(`built lib/client.js from ${parts.length} parts (${lineCount} lines, ${Math.round(Buffer.byteLength(body) / 1024)} KiB)`)
-  if (details.length) console.log(`vendored: ${details.join(', ')}`)
+  if (log) {
+    const outputName = path.relative(root, output).split(path.sep).join('/')
+    console.log(
+      `built ${outputName} from ${parts.length} parts (${lineCount} lines, ${Math.round(Buffer.byteLength(body) / 1024)} KiB)`
+    )
+    if (details.length) console.log(`vendored: ${details.join(', ')}`)
 
-  const skipped = budget.parts.filter((entry) => entry.skipped)
-  for (const entry of budget.parts) {
-    if (entry.skipped) console.log(`bundle budget: kept lib/client/${entry.name} intact (${entry.skipped})`)
-    else if (entry.strippedBytes > 0) {
-      console.log(`bundle budget: lib/client/${entry.name} -${entry.strippedBytes} B of indentation on ${entry.strippedLines} line(s)`)
+    const skipped = budget.parts.filter((entry) => entry.skipped)
+    for (const entry of budget.parts) {
+      if (entry.skipped) console.log(`bundle budget: kept lib/client/${entry.name} intact (${entry.skipped})`)
+      else if (entry.strippedBytes > 0) {
+        console.log(`bundle budget: lib/client/${entry.name} -${entry.strippedBytes} B of indentation on ${entry.strippedLines} line(s)`)
+      }
+    }
+    for (const entry of budget.commentSkipped) {
+      console.log(`bundle budget: kept lib/client/${entry.name} comments intact (${entry.skipped})`)
+    }
+    console.log(
+      `bundle budget: stripped ${budget.bytes} B of indentation across ${budget.lines} line(s) ` +
+        `in ${budget.parts.length - skipped.length} part(s); ${skipped.length} part(s) kept intact`
+    )
+    console.log(
+      `bundle budget: stripped ${budget.commentBytes} B of comments/blank lines in ${budget.commentParts} part(s); ` +
+        `${budget.commentSkipped.length} part(s) kept intact`
+    )
+    console.log(
+      `bundle budget: stripped ${budget.cssBytes} B of CSS comments/blank lines ` +
+        `(${budget.cssComments} comment(s) in ${budget.cssTemplates} template(s) of ${budget.cssParts} part(s))`
+    )
+    if (budget.cssSubstitutions > 0) {
+      console.log(`bundle budget: kept ${budget.cssSubstitutions} CSS template(s) with \${...} substitutions intact`)
     }
   }
-  console.log(
-    `bundle budget: stripped ${budget.bytes} B of indentation across ${budget.lines} line(s) ` +
-      `in ${budget.parts.length - skipped.length} part(s); ${skipped.length} part(s) kept intact`
-  )
+  return { output, bytes: Buffer.byteLength(body), budget }
 }
 
 // `npm run build:client` executes this file; importing it (the fixture test) has

@@ -28,6 +28,7 @@
 // credential itself.
 
 import { spawn } from 'node:child_process'
+import { redactText } from './util.js'
 
 export const SECRET_SERVICE = 'dsh-ssh-remote'
 const OP_TIMEOUT_MS = 15000
@@ -399,7 +400,9 @@ export class SecretStore {
       })
       return true
     } catch (error) {
-      this.log('warn', `无法写入系统凭据库（${this.platform}）: ${error?.message || error}`)
+      // SEC-08: this module owns no store, but the backend error can name a
+      // local path or account; mask it before the line reaches the log sink.
+      this.log('warn', redactText(`无法写入系统凭据库（${this.platform}）: ${error?.message || error}`))
       return false
     }
   }
@@ -437,7 +440,7 @@ export class SecretStore {
         return written
       }
     } catch (error) {
-      this.log('warn', `无法批量写入系统凭据库（${this.platform}）: ${error?.message || error}`)
+      this.log('warn', redactText(`无法批量写入系统凭据库（${this.platform}）: ${error?.message || error}`))
       return written
     }
     for (const [id, value] of rows) {
@@ -466,7 +469,7 @@ export class SecretStore {
       return true
     } catch (error) {
       if (looksMissing(error)) return false
-      this.log('warn', `无法从系统凭据库删除 ${key}: ${error?.message || error}`)
+      this.log('warn', redactText(`无法从系统凭据库删除 ${key}: ${error?.message || error}`))
       return false
     }
   }

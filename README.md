@@ -87,7 +87,7 @@ SSH / WSL / Docker 三类统一入口，支持从 `~/.ssh/config` 导入。填�
 - **快速连接**：侧栏标题行的搜索图标打开，搜索设备、工作区、转发和常用命令，最近使用会记住。命令面板里是 `sshRemote.quickConnect`，**默认没有绑定快捷键**（需要的话在 DSH 快捷键设置里自己绑）。
 - **导入与多线路**：从 `~/.ssh/config` 搜索、预览、多选导入；一台设备可存多条地址/账号线路，按顺序切换。
 - **原生集成**：侧栏行的标题、悬浮、复制、aria 都是远端路径；工作区菜单用原生菜单，重命名与删除保留原生行为。
-- **错误与诊断**：连接类错误带阶段与下一步动作；诊断页只读地检查环境、运行时、服务、指纹和最近日志。
+- **错误与诊断**：连接类错误带阶段与下一步动作；诊断页只读地检查环境、运行时、服务、指纹和远端服务最近 40 行日志；设备详情页还能展开「最近日志」，看插件在本机记录的事件（最多 20 条，已脱敏）。
 - **稳定性（beta.2）**：桥接改为单一读者、按水位去重；强杀后 1 秒内收敛未闭合回合；传输断开不再误判回合失败；页面隐藏时停止轮询。
 
 ---
@@ -262,13 +262,17 @@ dsh-ssh-install --profile desktop
 ```bash
 git clone https://github.com/longguanhong0755/dsh-ssh
 cd dsh-ssh
+npm run check     # 全仓语法门禁（含拆分包），比 verify 快
 npm test          # 单元与回归测试，只用 node:test，没有测试框架依赖
-npm run verify    # CI 跑的全套：解析、测试、错误表、样式、客户端产物、打包清单
+npm run verify    # CI 跑的全套 10 道门禁：语法、错误表、样式、客户端与拆分包产物新鲜度/体积、fire-and-forget、定时器清理、测试、打包清单
+npm run e2e:fake  # 假 SSH/loopback 端到端（15 场景，不需要真机）
 ```
 
 界面代码拆在 `lib/client/` 下的若干 part 文件里，按文件名顺序拼成 `lib/client.js`（classic script，不用打包器）。改了任一部分先 `npm run build:client` 再提交，`npm run verify` 会在产物过期时失败并还原文件。每个 part 的第一行固定为 `// part: <name> -- <这段负责什么>`。
 
-两个容易漏的约定，脚本会拦：新增的错误码要 `npm run docs:errors` 同步到 `docs/errors.md`；新增的样式类要真的写进样式分片（`npm run styles` 检查，防止只改了引用没改选择器）。
+仓库同时带 `packages/` 下的拆分插件包（core、terminal、files）：它们的 Host/Client 源码在各自目录，产物 `client.js` 由包内构建脚本生成并有体积上限，改包内源码后按该包 README 的命令重建；`npm run verify` 会把每个包产物重建到临时目录逐字节比对。
+
+三个容易漏的约定，脚本会拦：新增的错误码要 `npm run docs:errors` 同步到 `docs/errors.md`；新增的样式类要真的写进样式分片（`npm run styles` 双向检查，防止只改了引用没改选择器，也防死样式）；新增界面文案的中英文 key 必须成对，基础字典分片不要直接改（`test/i18n-parity.test.mjs` 与 `test/i18n-client-keys.test.mjs` 检查）。
 
 ---
 

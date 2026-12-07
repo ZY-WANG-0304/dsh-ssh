@@ -11,21 +11,28 @@ const { useState, useEffect, useMemo, useRef, useCallback } = React
 const name = '@looooong/dsh-ssh-client'
 const NS = '@looooong/dsh-ssh-client'
 
-    // ── vendored terminal engine ───────────────────────────────────────────
+    // ── vendored terminal engine (C7/F-02: lazy) ────────────────────────────
     // The client is a classic browser script: there is no package resolution at
     // runtime, so `npm run build:client` inlines the UMD builds of the packages
     // the terminal UI needs. Each marker line below is build metadata: the build
-    // replaces it with an IIFE that evaluates that UMD bundle against a private
-    // `module`/`exports` pair (and a `self` alias of `globalThis`), so nothing
-    // ever leaks onto `window`.
+    // replaces it with a memoized lazy factory that evaluates that UMD bundle
+    // against a private `module`/`exports` pair (and a `self` alias of
+    // `globalThis`), so nothing ever leaks onto `window`.
+    //
+    // The factory body is only compiled and executed on the first call, and this
+    // part calls it from `loadTerminalVendor()` -- i.e. when 63 opens the first
+    // terminal tab, not when the plugin module loads. A session that never opens
+    // a terminal never pays for the ~289 KB xterm parse/eval. The aggregate
+    // packages/client twin inlines the same markers eagerly (a module object) and
+    // a hot-swapped older bundle may pass the same shape, so `terminalVendorModule`
+    // accepts a lazy factory or a ready module.
     //
     // Versions are pinned in package.json (devDependencies); the build verifies
     // the installed version against that pin and records it in a comment. Re-run
     // `npm run build:client` after changing the pin.
     //
     // Public part-scope names for the rest of the client:
-    //   XTerm    -- @xterm/xterm's `Terminal` class
-    //   FitAddon -- @xterm/addon-fit's `FitAddon` class
+    //   loadTerminalVendor() -- { XTerm, FitAddon }, loads the engine on first use
     // vendored @xterm/xterm@5.5.0 (lib/xterm.js) -- MIT, see THIRD_PARTY_NOTICES.md
     const __vendorXterm = (() => {
       const module = { exports: {} };
@@ -42,8 +49,18 @@ const NS = '@looooong/dsh-ssh-client'
 !function(e,t){"object"==typeof exports&&"object"==typeof module?module.exports=t():"function"==typeof define&&define.amd?define([],t):"object"==typeof exports?exports.FitAddon=t():e.FitAddon=t()}(self,(()=>(()=>{"use strict";var e={};return(()=>{var t=e;Object.defineProperty(t,"__esModule",{value:!0}),t.FitAddon=void 0,t.FitAddon=class{activate(e){this._terminal=e}dispose(){}fit(){const e=this.proposeDimensions();if(!e||!this._terminal||isNaN(e.cols)||isNaN(e.rows))return;const t=this._terminal._core;this._terminal.rows===e.rows&&this._terminal.cols===e.cols||(t._renderService.clear(),this._terminal.resize(e.cols,e.rows))}proposeDimensions(){if(!this._terminal)return;if(!this._terminal.element||!this._terminal.element.parentElement)return;const e=this._terminal._core,t=e._renderService.dimensions;if(0===t.css.cell.width||0===t.css.cell.height)return;const r=0===this._terminal.options.scrollback?0:e.viewport.scrollBarWidth,i=window.getComputedStyle(this._terminal.element.parentElement),o=parseInt(i.getPropertyValue("height")),s=Math.max(0,parseInt(i.getPropertyValue("width"))),n=window.getComputedStyle(this._terminal.element),l=o-(parseInt(n.getPropertyValue("padding-top"))+parseInt(n.getPropertyValue("padding-bottom"))),a=s-(parseInt(n.getPropertyValue("padding-right"))+parseInt(n.getPropertyValue("padding-left")))-r;return{cols:Math.max(2,Math.floor(a/t.css.cell.width)),rows:Math.max(1,Math.floor(l/t.css.cell.height))}}}})(),e})()));
       return module.exports;
     })()
-    const XTerm = __vendorXterm.Terminal
-    const FitAddon = __vendorFit.FitAddon
+    let terminalVendorCache = null
+    function terminalVendorModule(value) {
+      return typeof value === 'function' ? value() : value
+    }
+    function loadTerminalVendor() {
+      if (terminalVendorCache) return terminalVendorCache
+      const xterm = terminalVendorModule(__vendorXterm)
+      const fit = terminalVendorModule(__vendorFit)
+      const vendor = { XTerm: xterm.Terminal, FitAddon: fit.FitAddon }
+      terminalVendorCache = vendor
+      return vendor
+    }
 const DICT = {
 zh: {
 'panel.title': 'SSH 远程',
@@ -802,27 +819,59 @@ return text
 const FAILURE_EN = {
 'config-parse-failed': 'The SSH config file could not be parsed.',
 'config-write-failed': 'The SSH config file could not be written.',
+'edit-not-found': 'This edit session has ended.',
 'editor-unavailable': 'The local editor is not available.',
 'file-binary': 'This is a binary file and cannot be opened as text.',
+'file-is-directory': 'That path is a folder, not a file.',
+'file-missing': 'The file does not exist or cannot be read.',
 'file-remote-changed': 'The remote file changed on the server.',
 'file-too-large': 'The file is too large for this channel.',
 'forward-bind-failed': 'The local port could not be bound.',
 'forward-remote-denied': 'The remote server refused the port forward.',
 'known-host-not-found': 'That host-key record no longer exists.',
+'preflight-failed': 'The remote environment did not pass the install checks.',
+'proxy-hop-denied': 'The jump host refused the port forward.',
+'proxy-hop-failed': 'The jump device could not connect or forward to the target.',
 'proxy-hop-loop': 'The jump chain loops or is too long.',
 'proxy-jump-missing': 'The jump device for this route is missing.',
 'remote-authentication-failed': 'SSH authentication failed.',
+'remote-authentication-key-missing': 'The stored credential could not be read.',
 'remote-authentication-unsupported': 'The server asks for a verification method this plugin does not support.',
 'remote-connection-closed': 'The SSH connection closed unexpectedly.',
 'remote-connection-timeout': 'The SSH operation timed out.',
 'remote-host-key-changed': 'The host key does not match the recorded fingerprint.',
 'remote-host-not-found': 'The host name could not be resolved.',
 'remote-host-unreachable': 'The host is unreachable.',
+'route-all-failed': 'Every route to this device failed.',
 'route-none': 'This device has no usable route.',
+'runtime-disk-low': 'The remote home is low on disk space.',
+'runtime-install-failed': 'Installing the npm package failed.',
+'runtime-node-engine': 'The remote Node version is too old for this build.',
+'runtime-no-service-manager': 'The remote host has no systemd; the service must run under setsid.',
+'runtime-permission': 'The remote directory is not writable.',
+'runtime-port-in-use': 'The target port is already in use.',
+'runtime-registry-unreachable': 'The remote host cannot reach the npm registry.',
+'runtime-sudo-required': 'Installing the system service needs root or sudo.',
+'runtime-unsupported-platform': 'The remote service needs Linux systemd or setsid.',
+'runtime-version-invalid': 'The dsh version is not valid.',
+'source-server-lock-operation-failed': 'The remote install lock could not be created, read or removed.',
+'source-server-lock-recovery-required': 'The remote install lock state cannot be confirmed.',
+'source-server-lock-release-failed': 'The remote install lock could not be released.',
+'source-server-update-in-progress': 'Another desktop is updating the remote service.',
 'ssh-agent-unavailable': 'No usable ssh-agent was found.',
+'terminal-closed': 'This terminal is already closed.',
+'terminal-limit': 'The terminal limit for this device is reached.',
 'terminal-offline': 'The terminal could not reach the host.',
 'transfer-busy': 'Another transfer is still running.',
-'transfer-source-missing': 'The local source file is missing.'
+'transfer-cancelled': 'The transfer was cancelled.',
+'transfer-connection-lost': 'The connection dropped during the transfer.',
+'transfer-local-disk-full': 'The local disk is full.',
+'transfer-not-found': 'That transfer is no longer tracked.',
+'transfer-permission-denied': 'That path cannot be read or written.',
+'transfer-remote-disk-full': 'The remote disk is full.',
+'transfer-source-missing': 'The local source file is missing.',
+'transfer-target-changed': 'The source or target file changed during the transfer.',
+'transfer-verify-failed': 'The size check after the transfer did not match.'
 }
 const CJK_TEXT = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u{20000}-\u{2fa1f}]/u
 /** One sentence for a catalogued code this table has no line for. */
@@ -835,16 +884,28 @@ function rawFailureMessage(data, status) {
 return (data && (data.error || data.message)) || `HTTP ${status}`
 }
 /**
+* Whether the plugin UI is English. The one source of truth is
+* 12-i18n-lang.js `isEnglishUi()` (explicit choice, else navigator.language),
+* NOT the host page's `documentElement.lang`: branching on the host tag made
+* the same screen mix Chinese and English (i18n-02). The documentElement
+* fallback only keeps this part usable when it is pasted into an isolated
+* harness; in the bundle 12 always runs before 20.
+*/
+function failureUiIsEnglish() {
+if (typeof isEnglishUi === 'function') return isEnglishUi()
+return String(document.documentElement.lang || '').toLowerCase().startsWith('en')
+}
+/**
 * The message to show for a failed response. A sentence the Host wrote in
 * Chinese is left exactly as sent unless the UI is English, in which case the
-* code's own line replaces it (or one generic sentence when the code has no
-* line here). A message that is already English is never touched, so the
+* code's own line replaces it (or one generic sentence when the code is not
+* in the catalog). A message that is already English is never touched, so the
 * rewrite cannot silently drop a producer's own wording.
 */
 function apiFailureMessage(data, status) {
 const raw = rawFailureMessage(data, status)
 if (!CJK_TEXT.test(raw)) return raw
-if (!(document.documentElement.lang || '').startsWith('en')) return raw
+if (!failureUiIsEnglish()) return raw
 return FAILURE_EN[String(data?.code || '')] || FAILURE_EN_GENERIC
 }
 async function api(method, path, body) {
@@ -867,7 +928,7 @@ if (!response.ok || data.ok === false) {
 const failure = new Error(apiFailureMessage(data, response.status))
 failure.code = data?.code || ''
 failure.reason = data?.reason || ''
-failure.hint = (document.documentElement.lang || '').startsWith('en')
+failure.hint = failureUiIsEnglish()
 ? (data?.hintEn || data?.hint || '')
 : (data?.hint || data?.hintEn || '')
 failure.retryable = data?.retryable
@@ -928,7 +989,6 @@ if (timer) clearTimeout(timer)
 .sshR-btn.outline:hover:not(:disabled){border-color:var(--dsw-alias-border-l4);background:var(--dsw-alias-interactive-bg-hover)}
 
 .sshR-empty{border:1px dashed var(--ssh-border);border-radius:var(--ssh-radius);padding:32px;text-align:center;color:var(--ssh-muted);font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height)}
-.sshR-err{color:var(--ssh-danger);font-size:var(--dsw-font-xxs-12-font-size);margin-top:8px;white-space:pre-wrap;word-break:break-word}
 .sshR-errorBox{border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary) 30%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 5%,transparent);border-radius:var(--ssh-radius);padding:12px;margin-bottom:12px;font-size:var(--dsw-font-xxs-12-font-size);white-space:pre-wrap;word-break:break-word}
 
 .sshR-field{margin-bottom:12px}
@@ -1057,8 +1117,6 @@ if (timer) clearTimeout(timer)
 .rem-badge-success .rem-badge-dot{background:var(--dsw-alias-state-success-primary)}
 .rem-badge-progress{color:var(--dsw-alias-state-business-primary);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent)}
 .rem-badge-progress .rem-badge-dot{background:var(--dsw-alias-state-business-primary);animation:rem-pulse 2s cubic-bezier(.4,0,.6,1) infinite}
-.rem-badge-warning{color:var(--dsw-alias-state-warn-primary);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent)}
-.rem-badge-warning .rem-badge-dot{background:var(--dsw-alias-state-warn-primary)}
 .rem-badge-danger{color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent)}
 .rem-badge-danger .rem-badge-dot{background:var(--dsw-alias-state-error-primary)}
 .rem-badge-ssh{color:var(--rem-ssh-fg);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent)}
@@ -1203,7 +1261,6 @@ if (timer) clearTimeout(timer)
 .rem-browser-error{font-size:var(--dsw-font-s-14-font-size);color:var(--rem-danger)}
 .rem-error{display:flex;align-items:flex-start;gap:12px;border-radius:var(--dsw-radius-sm);background:var(--rem-danger-surface);padding:12px;font-size:var(--dsw-font-xxs-12-font-size);color:var(--rem-danger-fg)}
 .rem-error svg{width:16px;height:16px;margin-top:2px;flex-shrink:0}
-.rem-pill{position:fixed;left:16px;bottom:64px;z-index:55;display:flex;width:272px;flex-direction:column;gap:4px;font-family:var(--rem-font);font-size:var(--dsw-font-s-14-font-size);line-height:var(--dsw-font-s-14-line-height);color:var(--rem-fg)}
 
 .rem-scroll::-webkit-scrollbar,.rem-form-scroll::-webkit-scrollbar,.rem-connect-scroll::-webkit-scrollbar,.rem-dir-scroll::-webkit-scrollbar,.rem-browser-list::-webkit-scrollbar,.rem-log-box::-webkit-scrollbar{width:8px;height:8px}
 .rem-scroll::-webkit-scrollbar-track,.rem-form-scroll::-webkit-scrollbar-track,.rem-connect-scroll::-webkit-scrollbar-track,.rem-dir-scroll::-webkit-scrollbar-track,.rem-browser-list::-webkit-scrollbar-track,.rem-log-box::-webkit-scrollbar-track{background:transparent}
@@ -1225,10 +1282,6 @@ if (timer) clearTimeout(timer)
 .rem-switch span{display:block;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-switch-thumb);transform:translateX(0);transition:transform .12s ease}
 .rem-switch[aria-checked=true] span{transform:translateX(16px)}
 .rem-switch:disabled{opacity:.5;cursor:not-allowed}
-.rem-search{position:relative;display:flex;align-items:center;margin:0 0 8px}
-.rem-search svg{position:absolute;left:10px;color:var(--rem-muted);pointer-events:none}
-.rem-search input{width:100%;height:32px;border:1px solid var(--rem-input-border);border-radius:var(--dsw-radius-sm);background:var(--rem-input);padding:0 10px 0 32px;color:var(--rem-fg);font:inherit;font-size:var(--dsw-font-xs-13-font-size);outline:none}
-.rem-search input:focus{border-color:var(--rem-input-border-focus);background:var(--rem-input-focused)}
 
 .rem-btn.danger{color:var(--rem-danger)}
 
@@ -1541,8 +1594,8 @@ if (timer) clearTimeout(timer)
 .rem-kbd-keys{display:inline-flex;align-items:center;gap:4px}
 .rem-kbd-keys kbd{display:inline-flex;min-width:18px;height:18px;align-items:center;justify-content:center;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-1);padding:0 3px;font-family:inherit;font-size:var(--dsw-font-xxxs-11-font-size);line-height:1;color:var(--dsw-alias-label-tertiary)}
 
-/* Interactive atom fallbacks for Pill, SegmentedTabs, DisclosureRow and the
-   connection indicator: same track/fill tokens the shell uses for those. */
+/* Interactive atom fallbacks for Pill, SegmentedTabs and DisclosureRow: same
+   track/fill tokens the shell uses for those. */
 .rem-pillchip{display:inline-flex;height:24px;align-items:center;gap:4px;border-radius:999px;border:0.5px solid var(--dsw-alias-border-l3);background:transparent;padding:0 10px;font-family:inherit;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);color:var(--dsw-alias-label-secondary);cursor:pointer}
 .rem-pillchip:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .rem-pillchip[data-active=true]{background:var(--dsw-alias-bg-layer-1);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
@@ -1554,8 +1607,10 @@ if (timer) clearTimeout(timer)
 .rem-disclosure-head:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .rem-disclosure-title{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rem-disclosure-body{padding:4px 4px 4px 28px}
-.rem-conn-indicator{display:inline-flex;height:24px;align-items:center;gap:6px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;padding:0 6px;color:var(--dsw-alias-state-warn-primary);font-family:inherit;font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);cursor:pointer}
-.rem-conn-indicator:hover{background:var(--dsw-alias-interactive-bg-hover)}
+
+/* UI-A11Y-10: the copy primitive's failure notice. One reused element per
+   document, announced as an alert, removed by its own timer. */
+.sshR-copy-fail{position:fixed;right:16px;bottom:16px;z-index:70;box-sizing:border-box;max-width:min(360px,calc(100vw - 32px));padding:10px 14px;border:1px solid var(--dsw-alias-state-error-primary);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-elevation-panel);font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height)}
 
 /* ── A.7 shared layout vocabulary ───────────────────────────────────────
    Frozen class names the feature parts compose pages from. Values follow
@@ -1830,7 +1885,6 @@ if (timer) clearTimeout(timer)
 .sshR-panel-project-actions{display:flex;align-items:center;gap:0;flex:0 0 auto;opacity:.55;transition:opacity 130ms ease}
 .sshR-panel-project:hover .sshR-panel-project-actions,.sshR-panel-project:focus-within .sshR-panel-project-actions{opacity:1}
 .sshR-panel-project-actions button{min-width:28px;min-height:28px}
-.sshR-panel-project-empty{margin:2px 4px 6px}
 
 /* disclosure (logs, danger zone) */
 .sshR-panel-logs-wrap{margin-top:2px;min-width:0}
@@ -2240,7 +2294,12 @@ Object.assign(DICT.zh, {
 'common.daysAgo': '{count} 天前',
 'common.monthsAgo': '{count} 个月前',
 'common.yearsAgo': '{count} 年前',
-'common.empty': '暂无内容'
+'common.empty': '暂无内容',
+'common.copyFailed': '复制失败，请手动选中文本复制',
+'common.uptimeDays': '{count}天',
+'common.uptimeHours': '{count}小时',
+'common.uptimeMinutes': '{count}分',
+'common.uptimeSeconds': '{count}秒'
 })
 Object.assign(DICT.en, {
 'common.copy': 'Copy',
@@ -2252,7 +2311,12 @@ Object.assign(DICT.en, {
 'common.daysAgo': '{count} d ago',
 'common.monthsAgo': '{count} mo ago',
 'common.yearsAgo': '{count} yr ago',
-'common.empty': 'Nothing here'
+'common.empty': 'Nothing here',
+'common.copyFailed': 'Copy failed — select the text and copy it manually',
+'common.uptimeDays': '{count}d',
+'common.uptimeHours': '{count}h',
+'common.uptimeMinutes': '{count}m',
+'common.uptimeSeconds': '{count}s'
 })
 
 function loadDshPrimitives(load) {
@@ -2469,10 +2533,34 @@ onClick: props.onClick
 }
 
 function Field(props) {
+const generatedRef = useRef(null)
+const labelRef = useRef(null)
+if (generatedRef.current === null) generatedRef.current = `sshR-field-${Math.random().toString(36).slice(2, 10)}`
+if (labelRef.current === null) labelRef.current = `${generatedRef.current}-label`
+const rawChildren = Array.isArray(props.children) ? props.children : [props.children]
+const firstIndex = rawChildren.findIndex((child) => child && typeof child === 'object' && child.props)
+const first = firstIndex >= 0 ? rawChildren[firstIndex] : null
+const fieldId = props.htmlFor || (first && first.props.id) || generatedRef.current
+const labelId = labelRef.current
+const hintId = props.hint ? `${fieldId}-hint` : null
+const enhance = (child, isFirst) => {
+if (!isFirst || !child || typeof child !== 'object' || !child.props) return child
+const type = child.type
+if (typeof type === 'symbol') return child
+const plain = type === 'input' || type === 'select' || type === 'textarea'
+const next = { ...child.props }
+if (!next.id) next.id = fieldId
+if (hintId && !next['aria-describedby']) next['aria-describedby'] = hintId
+if (!plain && props.label && !next['aria-labelledby']) next['aria-labelledby'] = labelId
+const invalid = props.invalid == null ? next.invalid : props.invalid
+if (invalid != null && next['aria-invalid'] == null) next['aria-invalid'] = invalid ? 'true' : 'false'
+return h(type, next)
+}
+const enhanced = rawChildren.map((child, index) => enhance(child, index === firstIndex))
 return h('div', { className: 'sshR-field', style: props.style },
-props.label ? h('label', { htmlFor: props.htmlFor || undefined }, props.label) : null,
-props.children,
-props.hint ? h('p', { className: joinClasses(['sshR-hint', props.hintClassName]) }, props.hint) : null
+props.label ? h('label', { htmlFor: fieldId, id: labelId }, props.label) : null,
+Array.isArray(props.children) ? enhanced : enhanced[0],
+props.hint ? h('p', { id: hintId, className: joinClasses(['sshR-hint', props.hintClassName]) }, props.hint) : null
 )
 }
 
@@ -2770,10 +2858,16 @@ props.label ?? props.children
 }
 
 function HostPicker(props) {
-return h('div', { className: 'sshR-hostPick' }, (props.hosts || []).map((host) => h('button', {
+const selected = (host) => host.id === props.value || host.name === props.value
+return h('div', {
+className: 'sshR-hostPick',
+role: 'group',
+'aria-label': props.label || props['aria-label'] || undefined
+}, (props.hosts || []).map((host) => h('button', {
 key: host.id || host.name,
 type: 'button',
-className: joinClasses(['sshR-hostOption', host.id === props.value || host.name === props.value ? 'active' : null]),
+className: joinClasses(['sshR-hostOption', selected(host) ? 'active' : null]),
+'aria-pressed': selected(host) ? 'true' : 'false',
 onClick: () => props.onChange ? props.onChange(host.id || host.name) : undefined
 },
 h('span', { className: 'sshR-hostName' }, host.name),
@@ -2783,9 +2877,56 @@ h('span', { className: 'sshR-hostMeta' }, hostAuthLabel(host))
 }
 
 function ModalFallback(props) {
+const cardRef = useRef(null)
+const restoreRef = useRef(null)
+useEffect(() => {
+if (props.open === false) return undefined
+restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+const card = cardRef.current
+if (card && typeof card.querySelector === 'function') {
+const marked = card.querySelector('[data-autofocus="true"]')
+const fallbackTarget = card.querySelector('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[href],[tabindex]')
+const target = marked || fallbackTarget || card
+if (target && typeof target.focus === 'function') target.focus()
+}
+return () => {
+const previous = restoreRef.current
+restoreRef.current = null
+if (previous && typeof previous.focus === 'function') previous.focus()
+}
+}, [props.open])
 useEffect(() => {
 const onKey = (event) => {
-if (event.key === 'Escape' && props.onClose) props.onClose()
+if (event.key === 'Escape' && props.onClose) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+props.onClose()
+return
+}
+if (event.key !== 'Tab') return
+const card = cardRef.current
+if (!card || typeof card.querySelectorAll !== 'function') return
+const focusables = [...card.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])')]
+if (focusables.length === 0) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+if (typeof card.focus === 'function') card.focus()
+return
+}
+const first = focusables[0]
+const last = focusables[focusables.length - 1]
+const active = typeof document === 'undefined' ? null : document.activeElement
+const inside = Boolean(active && typeof card.contains === 'function' && card.contains(active))
+if (!inside) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+;(event.shiftKey ? last : first).focus()
+return
+}
+if (!event.shiftKey && active === last) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+first.focus()
+} else if (event.shiftKey && active === first) {
+if (typeof event.preventDefault === 'function') event.preventDefault()
+last.focus()
+}
 }
 window.addEventListener('keydown', onKey)
 return () => window.removeEventListener('keydown', onKey)
@@ -2799,10 +2940,12 @@ if (event.target === event.currentTarget && props.onClose) props.onClose()
 }
 },
 h('div', {
+ref: cardRef,
 className: joinClasses(['rem-dialog', 'rem-modal', props.wide ? 'wide' : null]),
 role: 'dialog',
 'aria-modal': 'true',
 'aria-label': title,
+tabIndex: -1,
 style: props.width ? { width: `min(${props.width}px, calc(100vw - 2rem))`, maxWidth: `min(${props.width}px, calc(100vw - 2rem))` } : undefined
 },
 h('div', { className: 'rem-body' },
@@ -2948,16 +3091,41 @@ props.open ? h('div', { className: 'rem-disclosure-body' }, props.children) : nu
 function SegmentedTabs(props) {
 if (DshUI && typeof DshUI.SegmentedTabs === 'function') return h(DshUI.SegmentedTabs, props)
 const items = props.items || []
+const listRef = useRef(null)
+const selectedIndex = items.findIndex((item) => item.value === props.value)
+const onKeyDown = (event) => {
+if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+if (items.length === 0) return
+event.preventDefault()
+const buttons = listRef.current && typeof listRef.current.querySelectorAll === 'function'
+? [...listRef.current.querySelectorAll('button')]
+: []
+if (buttons.length === 0) return
+const current = buttons.indexOf(typeof document === 'undefined' ? null : document.activeElement)
+let next = 0
+if (event.key === 'End') next = buttons.length - 1
+else if (event.key === 'ArrowLeft') next = current <= 0 ? buttons.length - 1 : current - 1
+else if (event.key === 'ArrowRight') next = (current + 1) % buttons.length
+const target = buttons[next]
+if (!target || target.disabled) return
+if (typeof target.focus === 'function') target.focus()
+const item = items[next]
+if (item && item.value !== props.value && props.onChange) props.onChange(item.value)
+}
 return h('div', {
+ref: listRef,
 className: joinClasses(['rem-seg-tabs', props.className]),
 role: 'tablist',
-'aria-label': props.label
-}, items.map((item) => h('button', {
+'aria-label': props.label,
+onKeyDown
+}, items.map((item, index) => h('button', {
 key: item.value,
 type: 'button',
 role: 'tab',
 className: 'rem-seg-tab',
 'aria-selected': item.value === props.value ? 'true' : 'false',
+'aria-controls': item.panelId || undefined,
+tabIndex: item.value === props.value || (selectedIndex < 0 && index === 0) ? 0 : -1,
 disabled: Boolean(item.disabled),
 onClick: () => props.onChange ? props.onChange(item.value) : undefined
 }, item.label)))
@@ -3003,17 +3171,42 @@ disabled: Boolean(props.disabled),
 className: props.className
 })
 }
+const fallbackListRef = useRef(null)
+const fallbackSelected = options.findIndex((option) => option.value === props.value)
+const onFallbackKeyDown = (event) => {
+if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+if (options.length === 0) return
+event.preventDefault()
+const buttons = fallbackListRef.current && typeof fallbackListRef.current.querySelectorAll === 'function'
+? [...fallbackListRef.current.querySelectorAll('button')]
+: []
+if (buttons.length === 0) return
+const current = buttons.indexOf(typeof document === 'undefined' ? null : document.activeElement)
+let next = 0
+if (event.key === 'End') next = buttons.length - 1
+else if (event.key === 'ArrowLeft') next = current <= 0 ? buttons.length - 1 : current - 1
+else if (event.key === 'ArrowRight') next = (current + 1) % buttons.length
+const target = buttons[next]
+if (!target || target.disabled) return
+if (typeof target.focus === 'function') target.focus()
+const option = options[next]
+if (option && option.value !== props.value && props.onChange) props.onChange(option.value)
+}
 return h('div', {
+ref: fallbackListRef,
 className: joinClasses(['rem-seg-tabs', props.className]),
 role: 'tablist',
-'aria-label': props.label
-}, options.map((option) => h('button', {
+'aria-label': props.label,
+onKeyDown: onFallbackKeyDown
+}, options.map((option, index) => h('button', {
 key: option.value,
 type: 'button',
 role: 'tab',
 className: 'rem-seg-tab',
 title: option.title || undefined,
 'aria-selected': option.value === props.value ? 'true' : 'false',
+'aria-controls': option.panelId || undefined,
+tabIndex: option.value === props.value || (fallbackSelected < 0 && index === 0) ? 0 : -1,
 disabled: Boolean(option.disabled) || Boolean(props.disabled),
 onClick: () => { if (props.onChange) props.onChange(option.value) }
 }, option.label)))
@@ -3040,24 +3233,6 @@ if (DshUI && typeof DshUI.ShortcutKeys === 'function') return h(DshUI.ShortcutKe
 const keys = props.keys || []
 return h('span', { className: joinClasses(['rem-kbd-keys', props.className]) },
 keys.map((key, index) => h('kbd', { key: index }, key)))
-}
-
-function ConnectionIndicator(props) {
-if (DshUI && typeof DshUI.ConnectionIndicator === 'function') return h(DshUI.ConnectionIndicator, props)
-if (!props.state) return null
-const connecting = props.state === 'connecting'
-return h('button', {
-type: 'button',
-className: 'rem-conn-indicator',
-'data-phase': props.state,
-'aria-label': connecting ? props.restartActionLabel : props.reconnectActionLabel,
-onClick: props.onReconnect
-},
-connecting
-? h(StateDot, { state: 'ongoing', size: 14 })
-: h(Icon, { name: 'rotate', size: 14 }),
-h('span', null, connecting ? props.connectingLabel : props.disconnectedLabel)
-)
 }
 
 function Menu(props) {
@@ -3246,7 +3421,7 @@ return t(key)
 function fmtBytes(bytes) {
 if (!Number.isFinite(bytes) || bytes <= 0) return '—'
 if (DshUI && typeof DshUI.fileSizeText === 'function') return DshUI.fileSizeText(bytes)
-const units = ['B', 'KB', 'MB', 'GB']
+const units = ['B', 'KiB', 'MiB', 'GiB']
 let value = bytes
 let index = 0
 while (value >= 1024 && index < units.length - 1) { value /= 1024; index += 1 }
@@ -3260,10 +3435,16 @@ const days = Math.floor(total / 86400)
 const hours = Math.floor((total % 86400) / 3600)
 const minutes = Math.floor((total % 3600) / 60)
 const secs = total % 60
-if (days > 0) return `${days}d ${hours}h`
-if (hours > 0) return `${hours}h ${minutes}m`
-if (minutes > 0) return `${minutes}m ${secs}s`
-return `${secs}s`
+const unit = (key, count) => t(key, { count })
+const parts = days > 0
+? [unit('common.uptimeDays', days), unit('common.uptimeHours', hours)]
+: hours > 0
+? [unit('common.uptimeHours', hours), unit('common.uptimeMinutes', minutes)]
+: minutes > 0
+? [unit('common.uptimeMinutes', minutes), unit('common.uptimeSeconds', secs)]
+: [unit('common.uptimeSeconds', secs)]
+const english = typeof isEnglishUi === 'function' ? isEnglishUi() : false
+return parts.join(english ? ' ' : '')
 }
 
 function fmtRelative(iso) {
@@ -3286,12 +3467,18 @@ if (hours < 24) return t('common.hoursAgo', { count: hours })
 return t('common.daysAgo', { count: Math.floor(hours / 24) })
 }
 
-async function copyText(text) {
+async function copyText(text, options = {}) {
+const silent = Boolean(options && options.silent)
 const value = text == null ? '' : String(text)
 if (!value) return false
+const fail = () => {
+if (!silent && typeof copyFailureNotice === 'function') copyFailureNotice()
+return false
+}
 if (DshUI && typeof DshUI.writeClipboard === 'function') {
 try {
-return await DshUI.writeClipboard(value)
+const ok = await DshUI.writeClipboard(value)
+if (ok) return true
 } catch (error) {
 }
 }
@@ -3313,9 +3500,32 @@ document.body.appendChild(area)
 area.select()
 const ok = document.execCommand('copy')
 document.body.removeChild(area)
-return ok
+return ok ? true : fail()
 } catch (error) {
-return false
+return fail()
+}
+}
+
+let copyFailureEl = null
+let copyFailureTimer = 0
+function copyFailureNotice() {
+try {
+if (typeof document === 'undefined' || !document.body) return
+if (!copyFailureEl || !copyFailureEl.parentNode) {
+copyFailureEl = document.createElement('div')
+copyFailureEl.className = 'sshR-copy-fail'
+copyFailureEl.setAttribute('role', 'alert')
+copyFailureEl.setAttribute('aria-live', 'assertive')
+document.body.appendChild(copyFailureEl)
+}
+copyFailureEl.textContent = t('common.copyFailed')
+if (copyFailureTimer) window.clearTimeout(copyFailureTimer)
+copyFailureTimer = window.setTimeout(() => {
+copyFailureTimer = 0
+if (copyFailureEl && copyFailureEl.parentNode) copyFailureEl.parentNode.removeChild(copyFailureEl)
+copyFailureEl = null
+}, 4000)
+} catch (error) {
 }
 }
 
@@ -4307,6 +4517,10 @@ Object.assign(DICT.zh, {
 'health.stale': '数据可能已过期',
 'health.justNow': '刚刚',
 'health.secondsAgo': '{count} 秒前',
+'health.durationDay': '{count}天',
+'health.durationHour': '{count}小时',
+'health.durationMinute': '{count}分',
+'health.durationSecond': '{count}秒',
 'health.diskMount': '根分区 {mount}',
 'service.stateLabel': '服务状态',
 'service.targetVersion': '目标版本',
@@ -4382,6 +4596,10 @@ Object.assign(DICT.en, {
 'health.stale': 'Data may be stale',
 'health.justNow': 'just now',
 'health.secondsAgo': '{count}s ago',
+'health.durationDay': '{count}d',
+'health.durationHour': '{count}h',
+'health.durationMinute': '{count}m',
+'health.durationSecond': '{count}s',
 'health.diskMount': 'Root {mount}',
 'service.stateLabel': 'Service state',
 'service.targetVersion': 'Target version',
@@ -4439,11 +4657,12 @@ Object.assign(DICT.en, {
 'routes.via': 'Jump device',
 'routes.viaDirect': 'Direct',
 'routes.viaHint': 'Direct connects straight to the target; a jump device connects first and forwards to this line.',
-'routes.jumpErrorTitle': 'Problem with jump device「{name}」',
+'routes.jumpErrorTitle': 'Problem with jump device "{name}"',
 'routes.jumpErrorNoName': 'Problem with the jump device'
 })
 
 const HEALTH_REFRESH_MS = 10000
+const HEALTH_SHARE_MS = 8000
 const HEALTH_SPARK_POINTS = 60
 
 function deviceOpsFailure(error) {
@@ -4564,6 +4783,31 @@ const number = Number(value)
 return Number.isFinite(number) ? number.toFixed(2) : '—'
 }
 
+function deviceHealthUptime(seconds) {
+if (!Number.isFinite(seconds) || seconds < 0) return '—'
+const total = Math.floor(seconds)
+const days = Math.floor(total / 86400)
+const hours = Math.floor((total % 86400) / 3600)
+const minutes = Math.floor((total % 3600) / 60)
+const secs = total % 60
+const unit = (key, count) => t(key, { count: String(count) })
+const parts = days > 0
+? [unit('health.durationDay', days), unit('health.durationHour', hours)]
+: hours > 0
+? [unit('health.durationHour', hours), unit('health.durationMinute', minutes)]
+: minutes > 0
+? [unit('health.durationMinute', minutes), unit('health.durationSecond', secs)]
+: [unit('health.durationSecond', secs)]
+const english = typeof isEnglishUi === 'function' ? isEnglishUi() : false
+return parts.join(english ? ' ' : '')
+}
+
+function deviceHealthMetricsUrl(hostId, { fresh = false, minAgeMs = 0 } = {}) {
+const id = encodeURIComponent(String(hostId || ''))
+const share = Number(minAgeMs) > 0 ? `&minAgeMs=${Math.floor(Number(minAgeMs))}` : ''
+return `/ssh-remote/hosts/metrics?id=${id}${fresh ? '&fresh=1' : ''}${share}`
+}
+
 const deviceHealthSpark = new Map()
 const deviceHealthSampleAt = new Map()
 
@@ -4643,12 +4887,12 @@ if (!sample) return
 setSpark(deviceHealthPush(hostId, sample))
 }, [hostId])
 
-const load = useCallback(async (fresh) => {
+const load = useCallback(async ({ fresh = false, minAgeMs = 0 } = {}) => {
 if (!hostId) return
 const current = ticket.current + 1
 ticket.current = current
 try {
-const data = await api('GET', `/ssh-remote/hosts/metrics?id=${encodeURIComponent(hostId)}${fresh ? '&fresh=1' : ''}`)
+const data = await api('GET', deviceHealthMetricsUrl(hostId, { fresh, minAgeMs }))
 if (ticket.current !== current) return
 setState({ phase: 'ready', sample: data, error: null })
 applySample(data)
@@ -4666,13 +4910,13 @@ useEffect(() => {
 ticket.current += 1
 setState({ phase: 'loading', sample: null, error: null })
 setSpark(deviceHealthValues(hostId))
-if (hostId) void load(true)
+if (hostId) void load({ fresh: true, minAgeMs: HEALTH_SHARE_MS })
 }, [hostId, load])
 
 useEffect(() => {
 if (!hostId || !visible) return undefined
 const timer = window.setInterval(() => {
-void load(true).catch((error) => pollFailure(error, 'health'))
+void load({ fresh: true, minAgeMs: HEALTH_SHARE_MS }).catch((error) => pollFailure(error, 'health'))
 }, HEALTH_REFRESH_MS)
 return () => window.clearInterval(timer)
 }, [hostId, visible, load])
@@ -4729,14 +4973,14 @@ kind: 'outline',
 loading: state.phase === 'loading',
 title: t('common.refresh'),
 icon: h(Icon, { name: 'rotate', size: 12 }),
-onClick: () => { void load(true) }
+onClick: () => { void load({ fresh: true }) }
 }, t('common.refresh'))
 )
 ),
 h('div', { className: 'sshR-health-grid' },
 card('uptime', t('health.uptime'),
 sample && sample.uptimeSec !== null && sample.uptimeSec !== undefined && Number.isFinite(Number(sample.uptimeSec))
-? fmtUptime(Number(sample.uptimeSec))
+? deviceHealthUptime(Number(sample.uptimeSec))
 : '—',
 ''),
 card('load', t('health.load'), loadValue,
@@ -4756,7 +5000,7 @@ state.error
 message: state.error.message,
 detail: state.error.hint,
 code: state.error.code,
-onRetry: () => { void load(true) }
+onRetry: () => { void load({ fresh: true }) }
 })
 : null,
 stale && sample?.error
@@ -5490,7 +5734,6 @@ Object.assign(DICT.zh, {
 'panel.knownHostsUnavailable': '已知主机列表尚未就绪，稍后再试',
 'panel.settings': '设置',
 'panel.settingsUnavailable': '设置入口尚未就绪',
-'panel.refresh': '刷新',
 'panel.refreshTitle': '刷新设备列表',
 'panel.refreshing': '正在刷新',
 'panel.loading': '正在连接本机服务…',
@@ -5612,10 +5855,9 @@ Object.assign(DICT.en, {
 'panel.emptyImport': 'Import from SSH config',
 'panel.knownHosts': 'Known hosts',
 'panel.knownHostsCount': 'Known hosts ({count})',
-'panel.knownHostsUnavailable': 'Known hosts will be available once the dialog lands',
+'panel.knownHostsUnavailable': 'The known hosts list is not ready yet; try again later.',
 'panel.settings': 'Settings',
 'panel.settingsUnavailable': 'The settings entry is not ready yet',
-'panel.refresh': 'Refresh',
 'panel.refreshTitle': 'Refresh the device list',
 'panel.refreshing': 'Refreshing',
 'panel.loading': 'Connecting to the local plugin service…',
@@ -5685,6 +5927,7 @@ Object.assign(DICT.en, {
 
 const PANEL_POLL_FALLBACK_MS = 5000
 const PANEL_REFRESH_THROTTLE_MS = 800
+const PANEL_VISIBILITY_HEARTBEAT_MS = 30000
 const PANEL_SORT_KEYS = ['attention', 'name', 'recent', 'projects']
 const PANEL_ATTENTION_LIMIT = 4
 
@@ -5777,9 +6020,6 @@ return panelDataOf(snapshot).hosts.find((host) => host.id === hostId) || null
 }
 function panelWorkspacesOf(snapshot, hostId) {
 return panelDataOf(snapshot).workspaces.filter((workspace) => workspace.hostId === hostId)
-}
-function panelWorkspaceOf(snapshot, workspaceId) {
-return panelDataOf(snapshot).workspaces.find((workspace) => workspace.id === workspaceId) || null
 }
 // Projects of one device, most recently opened first (spec B.6 projects
 // block); the first entry is also what the list row's terminal action uses.
@@ -6097,9 +6337,13 @@ const onVisibility = () => {
 reportVisibility()
 if (pollRetain <= 0) return
 if (typeof document !== 'undefined' && document.hidden) {
+// Hidden: stop the poll *and* the visibility heartbeat, so the Host's
+// per-window entry expires by itself and background polling stops.
 clearPoll()
+clearHeartbeat()
 return
 }
+armHeartbeat()
 void refresh({ force: true }).then(() => schedulePoll())
 }
 const bindVisibility = () => {
@@ -6115,9 +6359,11 @@ document.removeEventListener('visibilitychange', onVisibility)
 
 // The server cannot see the browser tab. Report only evidence it can act
 // on; a duplicate report (same mounted/visible pair) is dropped locally so
-// a burst of visibility events never becomes a request burst.
+// a burst of visibility events never becomes a request burst. `force` is
+// for the 30 s heartbeat below, which must refresh the Host's timestamp
+// even when nothing changed.
 let lastVisibilityReport = ''
-const reportVisibility = () => {
+const reportVisibility = (options = {}) => {
 const documentVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
 const windowVisible = typeof window === 'undefined' || !window.document?.hidden
 const payload = visibilityPayload({ mounted: pollRetain > 0, documentVisible, windowVisible })
@@ -6125,13 +6371,39 @@ const payload = visibilityPayload({ mounted: pollRetain > 0, documentVisible, wi
 // extra field; an older client simply omits it.
 payload.clientId = clientId
 const key = `${payload.mounted}:${payload.visible}`
-if (key === lastVisibilityReport) return
+if (!options.force && key === lastVisibilityReport) return
 lastVisibilityReport = key
 try {
 void api('POST', '/ssh-remote/runtime/visibility', payload).catch(() => {})
 } catch {
 // Visibility is telemetry for the poller; it must never break the UI.
 }
+}
+
+// P1: a visible panel has to keep refreshing its Host-side report, or the
+// 60 s per-window TTL expires and the background poller stops while the
+// window is still on screen. The heartbeat is one small request every
+// PANEL_VISIBILITY_HEARTBEAT_MS and only runs while the surface is mounted
+// and the page visible; hide and teardown clear it, so a hidden or closed
+// window stops reporting and the Host prunes it as before.
+let heartbeatTimer = null
+const clearHeartbeat = () => {
+if (heartbeatTimer !== null) {
+clearTimeout(heartbeatTimer)
+heartbeatTimer = null
+}
+}
+const armHeartbeat = () => {
+clearHeartbeat()
+if (pollRetain <= 0) return
+if (typeof document !== 'undefined' && document.hidden) return
+heartbeatTimer = setTimeout(() => {
+heartbeatTimer = null
+if (pollRetain <= 0) return
+if (typeof document !== 'undefined' && document.hidden) return
+reportVisibility({ force: true })
+armHeartbeat()
+}, PANEL_VISIBILITY_HEARTBEAT_MS)
 }
 
 // Release one poll retain through a closure rather than a bare sibling
@@ -6142,6 +6414,7 @@ const releasePoll = () => {
 pollRetain = Math.max(0, pollRetain - 1)
 if (pollRetain === 0) {
 clearPoll()
+clearHeartbeat()
 unbindVisibility()
 reportVisibility()
 }
@@ -6224,6 +6497,7 @@ startPolling() {
 pollRetain += 1
 bindVisibility()
 reportVisibility()
+armHeartbeat()
 if (pollRetain === 1) {
 schedulePoll()
 }
@@ -6448,6 +6722,7 @@ return snapshot
 
 Object.assign(DICT.zh, {
 'z.phase.workspace': '打开工作区目录',
+'z.hostKeySeen': '主机密钥指纹 {fingerprint}',
 'z.install.updateNote': '远端当前为 dsh {from}，将替换为本机的 dsh {to}。工作区、任务、设置和登录信息都会保留。',
 'z.project.create': '创建工作区',
 'z.project.name': '工作区名称',
@@ -6467,6 +6742,7 @@ Object.assign(DICT.zh, {
 })
 Object.assign(DICT.en, {
 'z.phase.workspace': 'Open workspace folder',
+'z.hostKeySeen': 'Host key fingerprint {fingerprint}',
 'z.install.updateNote': 'The remote runs dsh {from}; it will be replaced with dsh {to} from this computer. Workspaces, tasks, settings and sign-in data are kept.',
 'z.project.create': 'Create workspace',
 'z.project.name': 'Workspace name',
@@ -6486,11 +6762,15 @@ Object.assign(DICT.en, {
 })
 Object.assign(DICT.zh, {
 'z.authAgent': '使用 ssh-agent',
-'z.authAgentHint': '使用本机 ssh-agent 里已加载的私钥认证，插件不保存任何私钥或口令。请先启动 ssh-agent 并 ssh-add 加载私钥。'
+'z.authAgentHint': '使用本机 ssh-agent 里已加载的私钥认证，插件不保存任何私钥或口令。请先启动 ssh-agent 并 ssh-add 加载私钥。',
+'z.authKey': '私钥',
+'z.authPassword': '密码'
 })
 Object.assign(DICT.en, {
 'z.authAgent': 'Use ssh-agent',
-'z.authAgentHint': 'Authenticate with a key already loaded in the local ssh-agent; the plugin stores no key or passphrase. Start ssh-agent and add your key with ssh-add first.'
+'z.authAgentHint': 'Authenticate with a key already loaded in the local ssh-agent; the plugin stores no key or passphrase. Start ssh-agent and add your key with ssh-add first.',
+'z.authKey': 'Key',
+'z.authPassword': 'Password'
 })
 
 function emptyHostForm() {
@@ -6539,57 +6819,6 @@ hostKeyMode: host.hostKeyMode || 'accept-new',
 assetInstallMode: host.assetInstallMode || 'local-download-upload'
 }
 }
-function hostStatusFor(host, workspaces, expectedVersion = '') {
-if (host?.serviceState === 'stopped') {
-return { tone: 'neutral', label: t('device.status.stopped'), online: false }
-}
-if (host?.disconnectedAt) {
-return { tone: 'neutral', label: t('device.status.disconnected'), online: false }
-}
-if (host?.updating) {
-return { tone: 'progress', label: t('device.status.updating'), online: false }
-}
-const related = workspaces.filter((workspace) => workspace.hostId === host.id)
-if (related.some((workspace) => workspace.status?.state === 'running')) {
-return withVersionStatus(host, related, expectedVersion, { tone: 'success', label: t('device.status.online'), online: true })
-}
-if (host?.connState === 'connected') {
-return withVersionStatus(host, related, expectedVersion, { tone: 'success', label: t('device.status.online'), online: true })
-}
-if (related.some((workspace) => workspace.status?.state === 'starting')) {
-return { tone: 'progress', label: t('device.status.connecting'), online: false }
-}
-if (related.some((workspace) => workspace.status?.state === 'error')) {
-return { tone: 'danger', label: t('device.status.failed'), online: false }
-}
-if (host?.connState === 'connecting' || !host?.connState) {
-return { tone: 'progress', label: t('device.status.connecting'), online: false }
-}
-return { tone: 'neutral', label: t('device.status.offline'), online: false }
-}
-
-function withVersionStatus(host, related, expectedVersion, online) {
-const deployed = String(host?.runtimeVersion || related.find((row) => row.dshVersion)?.dshVersion || '')
-const wanted = String(expectedVersion || '')
-if (deployed && wanted && deployed !== wanted) {
-return { tone: 'warning', label: t('device.status.needsUpdate'), online: true }
-}
-return online
-}
-
-function formatRelativeDeviceTime(iso) {
-const time = new Date(iso).getTime()
-if (!iso || Number.isNaN(time)) return ''
-const delta = Math.max(0, Date.now() - time)
-if (delta < 60_000) return t('device.justNow')
-if (delta < 3_600_000) return t('device.minutesAgo', { count: Math.floor(delta / 60_000) })
-if (delta < 86_400_000) return t('device.hoursAgo', { count: Math.floor(delta / 3_600_000) })
-if (delta < 172_800_000) return t('device.yesterday')
-const date = new Date(time)
-const pad = (value) => String(value).padStart(2, '0')
-return `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
 function formatLogClock(iso) {
 const date = new Date(iso)
 if (!iso || Number.isNaN(date.getTime())) return ''
@@ -6606,22 +6835,6 @@ className: 'rem-switch',
 disabled: Boolean(disabled),
 onClick: () => onChange?.(!checked)
 }, h('span', { 'aria-hidden': 'true' }))
-}
-
-function formatDeviceTime(iso) {
-const date = new Date(iso)
-if (!iso || Number.isNaN(date.getTime())) return ''
-const pad = (value) => String(value).padStart(2, '0')
-const now = new Date()
-const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
-const sameDay = date.getFullYear() === now.getFullYear()
-&& date.getMonth() === now.getMonth()
-&& date.getDate() === now.getDate()
-return sameDay ? clock : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`
-}
-
-function deviceTileIcon(kind) {
-return kind === 'wsl' ? 'monitor' : kind === 'docker' ? 'box' : 'cloud'
 }
 
 const PANEL_ATTENTION_ACTION_LABEL = {
@@ -7191,6 +7404,8 @@ Object.assign(DICT.en, {
 'settings.hostKeyHint': 'Default "Trust on first use" (accept-new): the host key is remembered on first connect, and any later change is rejected. "Strict" (verify) accepts only an already known key. Only choose "Off" (off) if you fully understand the risk.'
 })
 
+let hostFormUid = 0
+
 function PanelHostForm({ mode = 'edit', host = null, onClose, onSaved } = {}) {
 const initial = host && typeof hostToForm === 'function'
 ? hostToForm(host)
@@ -7200,6 +7415,12 @@ const [busy, setBusy] = useState(false)
 const [error, setError] = useState(null)
 const update = (patch) => setForm((old) => ({ ...old, ...patch }))
 const isCreate = mode === 'create'
+const uidRef = useRef(0)
+if (!uidRef.current) {
+hostFormUid += 1
+uidRef.current = hostFormUid
+}
+const fieldId = (name) => `sshR-host-form-${uidRef.current}-${name}`
 const kinds = [{ value: 'ssh', label: t('z.ssh') }]
 if (typeof supportsWsl === 'function' && supportsWsl()) kinds.push({ value: 'wsl', label: t('z.wsl') })
 kinds.push({ value: 'docker', label: t('z.docker') })
@@ -7263,8 +7484,9 @@ onChange: (kind) => update({ kind })
 }))
 : null,
 h('div', { className: 'sshR-panel-form-stack' },
-h(Field, { label: t('settings.deviceName') },
+h(Field, { label: t('settings.deviceName'), htmlFor: fieldId('name') },
 h(Input, {
+id: fieldId('name'),
 value: form.name || '',
 autoFocus: isCreate,
 invalid: Boolean(form.id && !String(form.name || '').trim()),
@@ -7273,15 +7495,17 @@ onChange: (value) => update({ name: value })
 ),
 form.kind === 'ssh'
 ? h('div', { className: 'sshR-panel-form-grid sshR-panel-form-grid-port' },
-h(Field, { label: t('settings.host') },
+h(Field, { label: t('settings.host'), htmlFor: fieldId('host') },
 h(Input, {
+id: fieldId('host'),
 value: form.host || '',
 placeholder: t('z.hostPlaceholder'),
 onChange: (value) => update({ host: value })
 })
 ),
-h(Field, { label: t('settings.port') },
+h(Field, { label: t('settings.port'), htmlFor: fieldId('port') },
 h(Input, {
+id: fieldId('port'),
 value: form.port || '',
 inputMode: 'numeric',
 placeholder: '22',
@@ -7293,15 +7517,17 @@ onChange: (value) => update({ port: value })
 ),
 form.kind === 'wsl' && (typeof supportsWsl !== 'function' || supportsWsl())
 ? h('div', { className: 'sshR-panel-form-grid' },
-h(Field, { label: t('z.wslDistro') },
+h(Field, { label: t('z.wslDistro'), htmlFor: fieldId('wsl-distro') },
 h(Input, {
+id: fieldId('wsl-distro'),
 value: form.distro || '',
 placeholder: t('z.wslDefaultDistro'),
 onChange: (value) => update({ distro: value })
 })
 ),
-h(Field, { label: t('z.wslUser') },
+h(Field, { label: t('z.wslUser'), htmlFor: fieldId('wsl-user') },
 h(Input, {
+id: fieldId('wsl-user'),
 value: form.wslUser || '',
 placeholder: t('z.wslDefaultUser'),
 onChange: (value) => update({ wslUser: value })
@@ -7310,8 +7536,9 @@ onChange: (value) => update({ wslUser: value })
 )
 : null,
 form.kind === 'docker'
-? h(Field, { label: t('z.dockerContainer') },
+? h(Field, { label: t('z.dockerContainer'), htmlFor: fieldId('container') },
 h(Input, {
+id: fieldId('container'),
 value: form.container || '',
 placeholder: t('z.dockerContainerPlaceholder'),
 onChange: (value) => update({ container: value })
@@ -7319,8 +7546,9 @@ onChange: (value) => update({ container: value })
 )
 : null,
 form.kind === 'ssh'
-? h(Field, { label: t('settings.username') },
+? h(Field, { label: t('settings.username'), htmlFor: fieldId('username') },
 h(Input, {
+id: fieldId('username'),
 value: form.username || '',
 placeholder: t('z.usernamePlaceholder'),
 onChange: (value) => update({ username: value })
@@ -7343,8 +7571,9 @@ form.kind === 'ssh' && form.authKind === 'agent'
 ? h('p', { className: 'rem-hint' }, t('z.authAgentHint'))
 : null,
 form.kind === 'ssh' && form.authKind === 'password'
-? h(Field, { label: t('z.password') },
+? h(Field, { label: t('z.password'), htmlFor: fieldId('password') },
 h(PasswordInput, {
+id: fieldId('password'),
 value: form.password || '',
 placeholder: form.id ? t('settings.keepSavedSecret') : t('z.passwordPlaceholder'),
 onChange: (value) => update({ password: value })
@@ -7353,15 +7582,17 @@ onChange: (value) => update({ password: value })
 : null,
 form.kind === 'ssh' && form.authKind === 'key'
 ? h('div', { className: 'sshR-panel-form-grid' },
-h(Field, { label: t('z.privateKey') },
+h(Field, { label: t('z.privateKey'), htmlFor: fieldId('private-key') },
 h(Input, {
+id: fieldId('private-key'),
 value: form.privateKeyPath || '',
 placeholder: t('z.keyPlaceholder'),
 onChange: (value) => update({ privateKeyPath: value })
 })
 ),
-h(Field, { label: t('z.passphrase') },
+h(Field, { label: t('z.passphrase'), htmlFor: fieldId('passphrase') },
 h(PasswordInput, {
+id: fieldId('passphrase'),
 value: form.passphrase || '',
 placeholder: t('z.passphrasePlaceholder'),
 onChange: (value) => update({ passphrase: value })
@@ -7724,6 +7955,12 @@ diagModal
 function HostsPane(props = {}) {
 return h(PanelRoot, { ...props, surface: props.surface || 'settings' })
 }
+Object.assign(DICT.zh, {
+'panel.projects.openUnavailable': '暂时不能打开：这个项目还没有在 DSH 里建立工作区'
+})
+Object.assign(DICT.en, {
+'panel.projects.openUnavailable': 'Cannot open yet: this project has no DSH workspace'
+})
 function PanelDisclosure({ title, open, onToggle, children, className, count } = {}) {
 return h('div', { className: `sshR-panel-disclosure${className ? ` ${className}` : ''}` },
 h('button', {
@@ -7831,6 +8068,16 @@ onAction?.(item.id)
 )
 }
 
+function projectOpenHint(workspace, sectionUid, index) {
+const canOpen = Boolean(workspace?.nativeWorkspaceId)
+return {
+canOpen,
+hintId: canOpen ? '' : `sshR-panel-project-open-hint-${sectionUid}-${index}`
+}
+}
+
+let projectsSectionUid = 0
+
 function ProjectsSection({
 host,
 workspaces = [],
@@ -7853,6 +8100,11 @@ const [renameValue, setRenameValue] = useState('')
 const [removing, setRemoving] = useState(null)
 const [busy, setBusy] = useState(false)
 const [error, setError] = useState(null)
+const sectionUidRef = useRef(0)
+if (!sectionUidRef.current) {
+projectsSectionUid += 1
+sectionUidRef.current = projectsSectionUid
+}
 const projects = workspaces
 const shown = expanded ? projects : projects.slice(0, 5)
 const menuProject = projects.find((workspace) => workspace.id === menuWorkspaceId) || null
@@ -7910,9 +8162,10 @@ onClick: () => onOpenTerminalHome()
 })
 )
 : h('ul', { className: 'sshR-panel-project-list', role: 'list' },
-shown.map((workspace) => {
+shown.map((workspace, index) => {
 const status = workspace.status?.state
 const lastOpened = workspace.lastOpenedAt ? fmtRelative(workspace.lastOpenedAt) : ''
+const openState = projectOpenHint(workspace, sectionUidRef.current, index)
 return h('li', { key: workspace.id, role: 'listitem', className: 'sshR-panel-project' },
 h('button', {
 type: 'button',
@@ -7935,14 +8188,18 @@ status
 ? h('span', { 'data-tone': status === 'error' ? 'error' : status === 'running' ? 'success' : undefined }, stateLabel(status))
 : null,
 h('span', null, lastOpened ? t('panel.projects.lastOpened', { time: lastOpened }) : t('panel.projects.never'))
-)
+),
+openState.hintId
+? h('span', { id: openState.hintId, className: 'sshR-caption' }, t('panel.projects.openUnavailable'))
+: null
 ),
 h('span', { className: 'sshR-panel-project-actions' },
 h(Btn, {
 kind: 'ghost',
 size: 'sm',
-title: workspace.nativeWorkspaceId ? t('panel.projects.open') : t('z.openFailed'),
-disabled: !workspace.nativeWorkspaceId,
+title: openState.canOpen ? t('panel.projects.open') : undefined,
+disabled: !openState.canOpen,
+'aria-describedby': openState.hintId || undefined,
 onClick: () => onOpenWorkspace?.(workspace)
 }, t('panel.projects.open')),
 h(IconBtn, {
@@ -8064,6 +8321,12 @@ h('p', { className: 'sshR-panel-modal-desc' }, t('panel.projects.removeBody', { 
 )
 }
 
+function deviceInfoLogs(data) {
+if (Array.isArray(data?.logs)) return data.logs.slice(-20)
+if (Array.isArray(data?.host?.logs)) return data.host.logs.slice(-20)
+return []
+}
+
 function DeviceLogs({ host, info, onFlash } = {}) {
 const [open, setOpen] = useState(false)
 const logs = Array.isArray(info?.logs) ? info.logs.slice(-20) : []
@@ -8183,7 +8446,7 @@ if (!alive) return
 setInfo({
 status: 'ready',
 host: data?.host || null,
-logs: Array.isArray(data?.logs) ? data.logs : [],
+logs: deviceInfoLogs(data),
 error: data?.error ? panelErrorOf(data.error) : null
 })
 })
@@ -8416,23 +8679,7 @@ return h('div', { className: 'sshR-panel-surface' },
 h(PanelRoot, { surface: 'settings' })
 )
 }
-const panelNavListeners = new Set()
 let panelNavOpener = null
-
-function subscribePanelNav(listener) {
-if (typeof listener !== 'function') return () => {}
-panelNavListeners.add(listener)
-return () => panelNavListeners.delete(listener)
-}
-
-function emitPanelNav(event) {
-for (const listener of [...panelNavListeners]) {
-try {
-listener(event)
-} catch {
-}
-}
-}
 
 function navigatePanel(options = {}) {
 const deviceId = options.deviceId === undefined || options.deviceId === null ? '' : String(options.deviceId)
@@ -8440,7 +8687,6 @@ const section = options.section === undefined || options.section === null ? '' :
 if (deviceId) panelStore.navigate({ deviceId, section })
 else if (section) panelStore.setSection(section)
 else panelStore.showList()
-emitPanelNav({ deviceId, section })
 }
 
 function openPanel(options = {}) {
@@ -8461,6 +8707,16 @@ return () => {
 if (panelNavOpener === opener) panelNavOpener = null
 }
 }
+Object.assign(DICT.zh, {
+'diag.hostKey': '主机密钥指纹',
+'z.hostKeyTrust': '信任新的主机密钥指纹',
+'diag.copyFailed': '复制失败：请手动选中报告内容复制，或换一个允许剪贴板的环境。'
+})
+Object.assign(DICT.en, {
+'diag.hostKey': 'Host key fingerprint',
+'z.hostKeyTrust': 'Trust the new host key fingerprint',
+'diag.copyFailed': 'Could not copy; select the report and copy it manually, or use an environment that allows clipboard access.'
+})
 const DIAG_STATE_LABEL = {
 ok: 'diag.state.ok',
 warn: 'diag.state.warn',
@@ -8493,12 +8749,12 @@ stateLabel
 }
 
 function DiagnosticsDialog({ host, onClose }) {
-const [state, setState] = useState({ phase: 'loading', data: null, error: '', errorStage: '', errorAction: '', retryable: true, copied: false })
+const [state, setState] = useState({ phase: 'loading', data: null, error: '', errorStage: '', errorAction: '', retryable: true, copied: false, copyError: '' })
 const load = async () => {
-setState({ phase: 'loading', data: null, error: '', errorStage: '', errorAction: '', retryable: true, copied: false })
+setState({ phase: 'loading', data: null, error: '', errorStage: '', errorAction: '', retryable: true, copied: false, copyError: '' })
 try {
 const data = await api('GET', `/ssh-remote/diagnostics?id=${encodeURIComponent(host.id)}`)
-setState({ phase: 'ready', data: data.diagnostics, error: '', errorStage: '', errorAction: '', retryable: true, copied: false })
+setState({ phase: 'ready', data: data.diagnostics, error: '', errorStage: '', errorAction: '', retryable: true, copied: false, copyError: '' })
 } catch (error) {
 setState({
 phase: 'failed',
@@ -8507,7 +8763,8 @@ error: errorMessage(error),
 errorStage: errorStageOf(error),
 errorAction: errorActionOf(error),
 retryable: error?.retryable !== false,
-copied: false
+copied: false,
+copyError: ''
 })
 }
 }
@@ -8517,12 +8774,13 @@ const copy = async () => {
 if (!state.data) return
 const report = [state.data]
 const text = JSON.stringify(report, null, 2)
+let ok = false
 try {
-await navigator.clipboard.writeText(text)
-setState((old) => ({ ...old, copied: true }))
-} catch {
-setState((old) => ({ ...old, copied: false }))
+ok = typeof copyText === 'function' ? await copyText(text, { silent: true }) : false
+} catch (error) {
+ok = false
 }
+setState((old) => ({ ...old, copied: ok, copyError: ok ? '' : t('diag.copyFailed') }))
 }
 
 const body = (() => {
@@ -8586,6 +8844,7 @@ title: t('diag.title'),
 wide: true,
 onClose,
 footer: h('div', { className: 'rem-diag-foot' },
+h('span', { className: 'sshR-caption', role: 'status', 'aria-live': 'polite' }, state.copyError),
 h('div', { className: 'rem-diag-foot-right' },
 h('button', {
 type: 'button',
@@ -8699,6 +8958,19 @@ sshDialogEmit()
 }, timeout)
 }
 return id
+}
+
+function copyDialogText(value) {
+const text = String(value || '')
+if (!text) return
+Promise.resolve()
+.then(() => copyText(text, { silent: true }))
+.then((ok) => {
+if (!ok) sshDialogToast(t('z.copyFailed'), { tone: 'error' })
+})
+.catch(() => {
+sshDialogToast(t('z.copyFailed'), { tone: 'error' })
+})
 }
 
 function ensureSshDialogRoot() {
@@ -8921,10 +9193,11 @@ dialogId: entry.id,
 isTop: index === stack.length - 1
 })
 }),
+h('div', { className: 'sshR-sr-only', role: 'status', 'aria-live': 'polite' },
+toasts.length > 0 ? toasts[toasts.length - 1].text : ''),
 toasts.length > 0 ? h('div', {
 className: 'sshR-dialog-toast-host',
-role: 'status',
-'aria-live': 'polite'
+'aria-hidden': 'true'
 }, toasts.map((toast) => h('div', {
 key: toast.id,
 className: 'sshR-dialog-toast',
@@ -9441,7 +9714,7 @@ role: 'option',
 'data-active': row.alias === activeAlias ? 'true' : 'false',
 'data-selected': selected.has(row.alias) ? 'true' : 'false',
 'data-disabled': disabled ? 'true' : 'false',
-title: disabledReason || undefined,
+'aria-describedby': disabled ? `sshR-import-opt-${index}-reason` : undefined,
 onClick: (event) => {
 setActiveAlias(row.alias)
 const target = event && event.target
@@ -9468,7 +9741,10 @@ h('span', { className: 'sshR-import-row-title' }, row.alias),
 h('span', { className: 'sshR-import-row-sub' },
 `${row.user ? `${row.user}@` : ''}${row.host || row.alias}:${row.port || 22}`)
 ),
-h('span', { className: 'sshR-import-row-tags' }, statusTag(row))
+h('span', { className: 'sshR-import-row-tags' }, statusTag(row)),
+disabled
+? h('span', { id: `sshR-import-opt-${index}-reason`, className: 'sshR-sr-only' }, disabledReason)
+: null
 )
 })
 
@@ -9763,7 +10039,8 @@ Object.assign(DICT.zh, {
 'import.result.close': '关闭',
 'import.toast.done': '导入完成：新增 {added}、更新 {updated}、跳过 {skipped}',
 'import.toast.synced': '同步完成：新增 {added}、更新 {updated}、跳过 {skipped}',
-'import.reason.unchanged': '地址未变化'
+'import.reason.unchanged': '地址未变化',
+'z.copyFailed': '复制失败：请手动选中文本复制。'
 })
 Object.assign(DICT.en, {
 'import.title.add': 'Import SSH config',
@@ -9828,7 +10105,8 @@ Object.assign(DICT.en, {
 'import.result.close': 'Close',
 'import.toast.done': 'Import finished: added {added}, updated {updated}, skipped {skipped}',
 'import.toast.synced': 'Sync finished: added {added}, updated {updated}, skipped {skipped}',
-'import.reason.unchanged': 'Address unchanged'
+'import.reason.unchanged': 'Address unchanged',
+'z.copyFailed': 'Could not copy; select the text and copy it manually.'
 })
 
 exports.DialogRoot = DialogRoot
@@ -9896,13 +10174,17 @@ if (copyTimer.current) clearTimeout(copyTimer.current)
 }, [])
 
 const copyEntry = async (entry) => {
+if (!entry.fingerprint) return
 let ok = false
 try {
-ok = await copyText(entry.fingerprint)
+ok = await copyText(entry.fingerprint, { silent: true })
 } catch (error) {
 ok = false
 }
-if (!ok) return
+if (!ok) {
+sshDialogToast(t('knownHosts.copyFailed'), { tone: 'error' })
+return
+}
 setCopiedKey(entry.hostKey)
 if (copyTimer.current) clearTimeout(copyTimer.current)
 copyTimer.current = setTimeout(() => setCopiedKey(''), 1500)
@@ -10034,14 +10316,15 @@ h('span', { className: 'sshR-known-addrsub' },
 ),
 h('div', { className: 'sshR-known-fp' },
 h('span', { className: 'sshR-known-fp-text', title: entry.fingerprint || '' }, entry.fingerprint || t('common.none')),
-h(IconBtn, {
+entry.fingerprint
+? h(IconBtn, {
 name: copiedKey === entry.hostKey ? 'check' : 'copy',
 title: copiedKey === entry.hostKey ? t('knownHosts.copied') : t('knownHosts.copy'),
 'aria-label': copiedKey === entry.hostKey ? t('knownHosts.copied') : t('knownHosts.copy'),
 size: 14,
-disabled: !entry.fingerprint,
 onClick: () => void copyEntry(entry)
-}),
+})
+: null,
 copiedKey === entry.hostKey ? h('span', { className: 'sshR-known-copied' }, t('knownHosts.copied')) : null
 ),
 h('span', { className: 'sshR-known-algo', title: entry.algorithm || '' }, entry.algorithm || t('common.none')),
@@ -10221,6 +10504,7 @@ Object.assign(DICT.zh, {
 'knownHosts.lastSeenShort': '最近',
 'knownHosts.copy': '复制指纹',
 'knownHosts.copied': '已复制',
+'knownHosts.copyFailed': '复制指纹失败：请手动选中指纹文本复制。',
 'knownHosts.confirm': '确认指纹',
 'knownHosts.confirmAria': '确认这台设备的主机密钥指纹',
 'knownHosts.confirm.title': '确认主机密钥指纹？',
@@ -10273,6 +10557,7 @@ Object.assign(DICT.en, {
 'knownHosts.lastSeenShort': 'Last seen',
 'knownHosts.copy': 'Copy fingerprint',
 'knownHosts.copied': 'Copied',
+'knownHosts.copyFailed': 'Could not copy the fingerprint; select the text and copy it manually.',
 'knownHosts.confirm': 'Confirm fingerprint',
 'knownHosts.confirmAria': 'Confirm the host key fingerprint of this device',
 'knownHosts.confirm.title': 'Confirm this host key fingerprint?',
@@ -10456,6 +10741,8 @@ Object.assign(DICT.zh, {
 'terminal.copy': '复制',
 'terminal.paste': '粘贴',
 'terminal.clear': '清屏',
+'terminal.screenReaderOn': '开启屏幕阅读器模式',
+'terminal.screenReaderOff': '关闭屏幕阅读器模式',
 'terminal.invalidAddress': '终端地址无效',
 'terminal.limit': '终端数量已达上限',
 'terminal.offline': '无法连接设备',
@@ -10475,6 +10762,8 @@ Object.assign(DICT.en, {
 'terminal.copy': 'Copy',
 'terminal.paste': 'Paste',
 'terminal.clear': 'Clear',
+'terminal.screenReaderOn': 'Enable screen reader mode',
+'terminal.screenReaderOff': 'Disable screen reader mode',
 'terminal.invalidAddress': 'Invalid terminal address',
 'terminal.limit': 'Terminal limit reached',
 'terminal.offline': 'Could not reach the device',
@@ -10923,31 +11212,43 @@ if (kind === 'relative') return { kind, query: '', target: '', message: t('z.bro
 return { kind, query: '', target: value, message: '' }
 }
 
+function remoteBrowserErrorHint(error) {
+const source = error || {}
+const english = typeof isEnglishUi === 'function' ? isEnglishUi() : false
+const hint = english ? (source.hintEn || source.hint) : (source.hint || source.hintEn)
+const detail = typeof errorDetailOf === 'function' ? errorDetailOf(source) : ''
+return [hint ? String(hint) : '', detail ? String(detail) : ''].filter(Boolean).join(' · ')
+}
+
 function RemoteBrowser({ hostId, value, onChange, request, allowMissing = false, onNavState }) {
 const [listing, setListing] = useState(null)
 const [loading, setLoading] = useState(false)
-const [error, setError] = useState('')
+const [error, setError] = useState(null)
 const [draft, setDraft] = useState(value || '~')
 const [query, setQuery] = useState('')
 const [notice, setNotice] = useState('')
 const [showHidden, setShowHidden] = useState(false)
 
 const load = useCallback(async (path) => {
-if (!hostId) return
-setLoading(true); setError(''); setQuery(''); setNotice('')
+if (!hostId) return false
+setLoading(true); setError(null); setQuery(''); setNotice('')
 try {
 const data = await api('GET', `/ssh-remote/remote/list?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path || '~')}`)
 setListing(data)
 setDraft(data.path)
 onChange(data.path)
 onNavState?.(true)
+return true
 } catch (err) {
-setError(errorMessage(err))
+setError(err && typeof err === 'object' ? err : { message: errorMessage(err) })
 onNavState?.(false)
+return false
 } finally {
 setLoading(false)
 }
-}, [hostId])
+}, [hostId, onChange, onNavState])
+
+const retry = useCallback(() => { void load(draft || value || '~') }, [draft, value, load])
 
 useEffect(() => {
 if (hostId) void load(value || '~')
@@ -11005,14 +11306,20 @@ onClick: () => setShowHidden((old) => !old)
 }, showHidden ? t('z.browserHideHidden') : t('z.browserShowHidden'))
 )
 ),
-error ? h('div', { className: 'rem-browser-error' }, t('z.folder.errorUnavailable')) : null,
+error ? h(ErrorRow, {
+message: errorMessage(error),
+detail: remoteBrowserErrorHint(error) || undefined,
+code: error && error.code ? String(error.code) : undefined,
+onRetry: retry,
+className: 'rem-browser-error'
+}) : null,
 notice ? h('div', { className: 'rem-browser-error', role: 'alert' }, notice) : null,
 h('div', { className: 'rem-browser-list' },
 listing?.parent ? h('button', { type: 'button', className: 'rem-browser-row rem-browser-up', onClick: () => void load(listing.parent) },
 h(Icon, { name: 'folder', size: 16 }),
 h('span', null, t('z.browserParent'))
 ) : null,
-loading ? h('div', { className: 'rem-browser-empty' }, t('z.browserLoading')) : null,
+loading ? h('div', { className: 'rem-browser-empty', role: 'status', 'aria-busy': 'true' }, t('z.browserLoading')) : null,
 !loading && entries.length === 0
 ? h('div', { className: 'rem-browser-empty' }, query ? t('z.browserFilterEmpty', { query }) : t('z.browserNoSubdirs'))
 : null,
@@ -11043,7 +11350,6 @@ minus: [['path', { d: 'M5 12h14' }]],
 loader: [['path', { d: 'M21 12a9 9 0 1 1-6.219-8.56' }]],
 alert: [['path', { d: 'm21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3' }], ['path', { d: 'M12 9v4' }], ['path', { d: 'M12 17h.01' }]],
 info: [['circle', { cx: 12, cy: 12, r: 10 }], ['path', { d: 'M12 16v-4' }], ['path', { d: 'M12 8h.01' }]],
-externalLink: [['path', { d: 'M15 3h6v6' }], ['path', { d: 'M10 14 21 3' }], ['path', { d: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6' }]],
 eye: [['path', { d: 'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0' }], ['circle', { cx: 12, cy: 12, r: 3 }]],
 gitBranch: [['line', { x1: 6, y1: 3, x2: 6, y2: 15 }], ['circle', { cx: 18, cy: 6, r: 3 }], ['circle', { cx: 6, cy: 18, r: 3 }], ['path', { d: 'M18 9a9 9 0 0 1-9 9' }]],
 eyeOff: [['path', { d: 'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49' }], ['path', { d: 'M14.084 14.158a3 3 0 0 1-4.242-4.242' }], ['path', { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143' }], ['path', { d: 'm2 2 20 20' }]],
@@ -11053,9 +11359,6 @@ chevronRight: [['path', { d: 'm9 18 6-6-6-6' }]],
 chevronLeft: [['path', { d: 'm15 18-6-6 6-6' }]],
 server: [['rect', { x: 2, y: 2, width: 20, height: 8, rx: 2, ry: 2 }], ['rect', { x: 2, y: 14, width: 20, height: 8, rx: 2, ry: 2 }], ['path', { d: 'M6 6h.01' }], ['path', { d: 'M6 18h.01' }]],
 cloud: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }]],
-cloudOff: [['path', { d: 'M10.94 5.274A7 7 0 0 1 15.71 10h1.79a4.5 4.5 0 0 1 4.222 6.057' }], ['path', { d: 'M18.796 18.796A4.5 4.5 0 0 1 17.5 19H9a7 7 0 0 1-5.66-11.06' }], ['path', { d: 'm2 2 20 20' }]],
-cloudAlert: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }], ['path', { d: 'M12 12v4' }], ['path', { d: 'M12 19h.01' }]],
-cloudX: [['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }], ['path', { d: 'm15 11-4 4' }], ['path', { d: 'm11 11 4 4' }]],
 more: [['path', { d: 'M5 12h.01' }], ['path', { d: 'M12 12h.01' }], ['path', { d: 'M19 12h.01' }]],
 squareTerminal: [['path', { d: 'm7 11 2-2-2-2' }], ['path', { d: 'M11 13h4' }], ['rect', { width: 18, height: 18, x: 3, y: 3, rx: 2 }]],
 box: [['path', { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' }], ['path', { d: 'm3.3 7 8.7 5 8.7-5' }], ['path', { d: 'M12 22V12' }]],
@@ -11066,7 +11369,6 @@ trash: [['path', { d: 'M3 6h18' }], ['path', { d: 'M19 6v14c0 1-1 2-2 2H7c-1 0-2
 copy: [['rect', { width: 14, height: 14, x: 8, y: 8, rx: 2, ry: 2 }], ['path', { d: 'M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2' }]],
 power: [['path', { d: 'M12 2v10' }], ['path', { d: 'M18.4 6.6a9 9 0 1 1-12.77.04' }]],
 rotate: [['path', { d: 'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' }], ['path', { d: 'M3 3v5h5' }]],
-scrollText: [['path', { d: 'M15 12h-5' }], ['path', { d: 'M15 8h-5' }], ['path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }], ['path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }]]
 }
 function Icon({ name, size = 14, className }) {
 const children = (ICONS[name] || []).map(([tag, attrs], index) => h(tag, { key: index, ...attrs }))
@@ -11115,10 +11417,6 @@ return h('p', { className: 'rem-field-err' }, h(Icon, { name: 'alert', size: 14 
 
 function EyeIcon({ off }) {
 return h(Icon, { name: off ? 'eyeOff' : 'eye', size: 16 })
-}
-
-function FolderIcon({ size = 14 }) {
-return h(Icon, { name: 'folder', size })
 }
 
 function emptyConnectForm() {
@@ -11324,8 +11622,36 @@ return t('z.phaseSub.workspaceReading', { path: ctx.path })
 return ''
 }
 
-function AnchoredMenu({ open, anchorRef, width, align = 'start', className, onClose, children, estimatedHeight = 280 }) {
+function anchoredMenuNextIndex(length, current, key) {
+if (!Number.isFinite(length) || length <= 0) return -1
+const size = Math.floor(length)
+if (key === 'Home') return 0
+if (key === 'End') return size - 1
+if (key === 'ArrowDown') return current < 0 ? 0 : (current + 1) % size
+if (key === 'ArrowUp') return current < 0 ? size - 1 : (current - 1 + size) % size
+return -1
+}
+
+const ANCHORED_MENU_ITEMS = '[role="menuitem"]:not([disabled]),[role="option"]:not([disabled]),button:not([disabled])'
+
+function AnchoredMenu({
+open,
+anchorRef,
+width,
+align = 'start',
+className,
+onClose,
+children,
+estimatedHeight = 280,
+role = 'menu',
+ariaLabel,
+ariaLabelledby,
+menuId,
+autoFocus = true
+}) {
 const [box, setBox] = useState(null)
+const menuRef = useRef(null)
+const focusDoneRef = useRef(false)
 useEffect(() => {
 if (!open) { setBox(null); return undefined }
 const update = () => {
@@ -11349,10 +11675,49 @@ window.removeEventListener('resize', update)
 window.removeEventListener('scroll', update, true)
 }
 }, [open, anchorRef, width, align, estimatedHeight])
+useEffect(() => {
+if (!open) { focusDoneRef.current = false; return undefined }
+if (!box) return undefined
+const menu = menuRef.current
+if (!menu) return undefined
+if (autoFocus && !focusDoneRef.current) {
+focusDoneRef.current = true
+const first = typeof menu.querySelector === 'function' ? menu.querySelector(ANCHORED_MENU_ITEMS) : null
+if (first && typeof first.focus === 'function') first.focus()
+}
+const focusAnchor = () => {
+const anchor = anchorRef && anchorRef.current
+if (anchor && typeof anchor.focus === 'function') anchor.focus()
+}
+const onKey = (event) => {
+if (event.key === 'Escape' || event.key === 'Tab') {
+if (event.key === 'Escape' && typeof event.preventDefault === 'function') event.preventDefault()
+if (onClose) onClose()
+focusAnchor()
+return
+}
+if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return
+const items = typeof menu.querySelectorAll === 'function' ? [...menu.querySelectorAll(ANCHORED_MENU_ITEMS)] : []
+if (items.length === 0) return
+const current = items.indexOf(typeof document === 'undefined' ? null : document.activeElement)
+const next = anchoredMenuNextIndex(items.length, current, event.key)
+if (next < 0) return
+if (typeof event.preventDefault === 'function') event.preventDefault()
+const target = items[next]
+if (target && typeof target.focus === 'function') target.focus()
+}
+document.addEventListener('keydown', onKey)
+return () => document.removeEventListener('keydown', onKey)
+}, [open, box, autoFocus, anchorRef, onClose])
 if (!open || !box) return null
 return h('div', {
+ref: menuRef,
+id: menuId,
 className: `rem-floating-menu${className ? ` ${className}` : ''}`,
 style: box,
+role,
+'aria-label': ariaLabel || undefined,
+'aria-labelledby': ariaLabelledby || undefined,
 'data-rem-popover': 'true',
 onMouseDown: (event) => event.stopPropagation()
 }, children)
@@ -11404,11 +11769,30 @@ const TERMINAL_INPUT_RETRY_MS = 400
 const TERMINAL_INPUT_BACKLOG_LIMIT = 128 * 1024
 const TERMINAL_LONG_WAIT_MS = 15000
 const TERMINAL_SHORT_WAIT_MS = 1000
-const TERMINAL_SHORT_POLL_GAP_MS = 1000
+const TERMINAL_SHORT_POLL_GAP_MS = 6000
 const TERMINAL_POLL_LIMIT = 4
 const TERMINAL_RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 10000]
 const TERMINAL_REQUEST_TIMEOUT_MS = 15000
 const TERMINAL_READ_TIMEOUT_SLACK_MS = 10000
+const TERMINAL_SCREEN_READER_STORE = 'dsh-ssh-remote.terminal-screen-reader'
+
+function terminalScreenReaderEnabled() {
+try {
+return window.localStorage.getItem(TERMINAL_SCREEN_READER_STORE) === '1'
+} catch {
+return false
+}
+}
+
+function terminalSetScreenReaderEnabled(enabled) {
+const on = Boolean(enabled)
+try {
+if (on) window.localStorage.setItem(TERMINAL_SCREEN_READER_STORE, '1')
+else window.localStorage.removeItem(TERMINAL_SCREEN_READER_STORE)
+} catch {
+}
+return on
+}
 
 const terminalPollers = new Map()
 const terminalPollState = {
@@ -11431,8 +11815,7 @@ return String(error?.code || '') === 'terminal-closed' || Number(error?.status) 
 }
 
 function terminalHintText(data) {
-const zh = !String(document?.documentElement?.lang || '').toLowerCase().startsWith('en')
-const value = zh && typeof data?.hint === 'string' ? data.hint : data?.hintEn
+const value = !isEnglishUi() && typeof data?.hint === 'string' ? data.hint : data?.hintEn
 return typeof value === 'string' ? value : ''
 }
 
@@ -12192,7 +12575,11 @@ function terminalContextMenuItems(hasSelection) {
 return [
 { id: 'copy', label: t('terminal.copy'), disabled: !hasSelection },
 { id: 'paste', label: t('terminal.paste') },
-{ id: 'clear', label: t('terminal.clear') }
+{ id: 'clear', label: t('terminal.clear') },
+{
+id: 'screenReader',
+label: terminalScreenReaderEnabled() ? t('terminal.screenReaderOff') : t('terminal.screenReaderOn')
+}
 ]
 }
 
@@ -12483,6 +12870,16 @@ if (term) { try { term.reset() } catch { /* disposed */ } }
 void createSession()
 }
 
+let vendor = null
+try {
+vendor = loadTerminalVendor()
+} catch (error) {
+console.warn('[dsh-ssh-remote] terminal engine failed to load', error)
+setLiveStatus({ kind: 'failed', detail: terminalErrorText(error), retry: false })
+return () => { alive = false }
+}
+const { XTerm, FitAddon } = vendor
+
 const settings = terminalFontSettings(host)
 term = new XTerm({
 cursorBlink: true,
@@ -12491,6 +12888,7 @@ fontFamily: settings.fontFamily,
 minimumContrastRatio: 4.5,
 scrollback: 5000,
 allowProposedApi: false,
+screenReaderMode: terminalScreenReaderEnabled(),
 theme: terminalThemeFromCss(host)
 })
 fitAddon = new FitAddon()
@@ -12688,6 +13086,11 @@ return
 }
 if (id === 'clear') {
 try { target.clear() } catch { /* disposed */ }
+return
+}
+if (id === 'screenReader') {
+const enabled = terminalSetScreenReaderEnabled(!terminalScreenReaderEnabled())
+try { target.options.screenReaderMode = enabled } catch { /* disposed */ }
 }
 }
 
@@ -12972,6 +13375,7 @@ type: 'button',
 role: 'option',
 className: 'rem-select-item',
 'data-selected': isLocal ? 'true' : 'false',
+'aria-selected': isLocal ? 'true' : 'false',
 onClick: () => chooseDevice('local')
 },
 isLocal ? h('span', { className: 'rem-select-check' }, h(Icon, { name: 'check', size: 14 })) : null,
@@ -12984,12 +13388,13 @@ role: 'option',
 className: 'rem-select-item',
 'data-device-id': row.id,
 'data-selected': deviceId === row.id ? 'true' : 'false',
+'aria-selected': deviceId === row.id ? 'true' : 'false',
 onClick: () => chooseDevice(row.id)
 },
 deviceId === row.id ? h('span', { className: 'rem-select-check' }, h(Icon, { name: 'check', size: 14 })) : null,
 h(DeviceLabel, { label: row.name, status: statusOf(row) })
 )),
-hosts.length > 0 ? h('div', { key: 'sep', className: 'rem-select-sep' }) : null,
+hosts.length > 0 ? h('div', { key: 'sep', className: 'rem-select-sep', role: 'presentation' }) : null,
 h('button', {
 key: 'add',
 type: 'button',
@@ -13058,7 +13463,7 @@ onChange: (event) => setName(event.target.value)
 })
 ),
 h('div', { className: 'rem-create-field' },
-h('span', { className: 'sshR-fieldLabel' }, t('z.project.device')),
+h('span', { className: 'sshR-fieldLabel', id: 'rem-project-device-label' }, t('z.project.device')),
 h('div', { className: 'rem-select-wrap', ref: menuRef },
 h('button', {
 type: 'button',
@@ -13067,6 +13472,9 @@ ref: deviceButtonRef,
 className: 'rem-select-trigger',
 'data-testid': 'virtual-project-device',
 'aria-expanded': menuOpen ? 'true' : 'false',
+'aria-haspopup': 'listbox',
+'aria-controls': 'rem-project-device-menu',
+'aria-labelledby': 'rem-project-device-label',
 disabled: busy || Boolean(jobId),
 onClick: () => setMenuOpen((old) => !old)
 },
@@ -13080,8 +13488,12 @@ h(Icon, { name: 'chevronDown', size: 14 })
 )
 ),
 existingBlock,
-h('div', { className: 'rem-folders' },
-h('span', { className: 'sshR-fieldLabel' }, t('z.project.folders')),
+h('div', {
+className: 'rem-folders',
+role: 'group',
+'aria-labelledby': 'rem-project-folders-label'
+},
+h('span', { className: 'sshR-fieldLabel', id: 'rem-project-folders-label' }, t('z.project.folders')),
 roots.length > 0
 ? h('div', { className: 'rem-folder-list', 'data-testid': 'virtual-project-roots' },
 roots.map((path) => h('div', { key: path, className: 'rem-folder-row', 'data-testid': 'virtual-project-root-row' },
@@ -13250,6 +13662,10 @@ h(AnchoredMenu, {
 open: menuOpen,
 anchorRef: deviceButtonRef,
 className: 'rem-select-menu',
+role: 'listbox',
+menuId: 'rem-project-device-menu',
+ariaLabelledby: 'rem-project-device-label',
+onClose: () => setMenuOpen(false),
 children: deviceMenuItems
 }),
 jobId ? h(JobModal, {
@@ -13360,6 +13776,8 @@ Object.assign(DICT.zh, {
 'forwards.open': '打开',
 'forwards.delete': '删除',
 'forwards.deleteTitle': '删除这条规则？',
+'forwards.deleteBody': '删除后这条规则会从设备上移除；正在运行的隧道会先停止。',
+'forwards.copyUnavailable': '这条规则还没有可用地址，先启动规则再复制。',
 'forwards.autoStart': '设备连接时自动启动',
 'forwards.auto': '自动',
 'forwards.autoPort': '自动端口',
@@ -13386,8 +13804,6 @@ Object.assign(DICT.zh, {
 'forwards.invalidRemotePort': '远端端口需为 1–65535 的整数',
 'forwards.invalidRemoteHost': '远端地址不能为空，且不能包含空格',
 'forwards.invalidLabel': '标签最多 64 个字符',
-'forwards.saveFailed': '保存失败',
-'forwards.actionFailed': '操作失败：{message}',
 'forwards.removeFailed': '删除失败',
 'forwards.retry': '重试',
 'forwards.hintBindFailed': '本机端口被占用；可改用「自动」端口，或换一个 39400–39800 之外的端口。',
@@ -13419,6 +13835,8 @@ Object.assign(DICT.en, {
 'forwards.open': 'Open',
 'forwards.delete': 'Delete',
 'forwards.deleteTitle': 'Delete this rule?',
+'forwards.deleteBody': 'The rule is removed from this device; a running tunnel is stopped first.',
+'forwards.copyUnavailable': 'This rule has no usable address yet; start it before copying.',
 'forwards.autoStart': 'Start when the device connects',
 'forwards.auto': 'Auto',
 'forwards.autoPort': 'auto port',
@@ -13445,8 +13863,6 @@ Object.assign(DICT.en, {
 'forwards.invalidRemotePort': 'Remote port must be an integer from 1 to 65535',
 'forwards.invalidRemoteHost': 'Remote host cannot be empty or contain spaces',
 'forwards.invalidLabel': 'Label is limited to 64 characters',
-'forwards.saveFailed': 'Could not save',
-'forwards.actionFailed': 'Action failed: {message}',
 'forwards.removeFailed': 'Could not delete',
 'forwards.retry': 'Retry',
 'forwards.hintBindFailed': 'That local port is in use; use an auto port or pick one outside 39400-39800.',
@@ -13679,8 +14095,15 @@ h('button', {
 type: 'button',
 role: 'menuitem',
 className: 'sshR-menu-item',
-disabled: !address,
-onClick: () => { setMenuOpen(false); if (props.onCopy) props.onCopy(row) }
+'aria-disabled': address ? undefined : 'true',
+onClick: () => {
+setMenuOpen(false)
+if (!address) {
+if (props.onCopyUnavailable) props.onCopyUnavailable(row)
+return
+}
+if (props.onCopy) props.onCopy(row)
+}
 }, h(Icon, { name: 'copy', size: 14 }), h('span', { className: 'sshR-truncate' }, t('forwards.copyAddress'))),
 canOpen ? h('button', {
 type: 'button',
@@ -13802,6 +14225,8 @@ h('span', null, t('forwards.pickTitle')),
 h(Btn, {
 kind: 'ghost',
 size: 'sm',
+title: t('common.close'),
+'aria-label': t('common.close'),
 icon: h(Icon, { name: 'x', size: 12 }),
 onClick: () => setPicker(null)
 })
@@ -14070,8 +14495,31 @@ void runAction('start', rule)
 
 const removeRule = useCallback(async (rule) => {
 const data = await runAction('remove', rule)
-if (!data) return
+if (!data) return { ok: false, message: t('forwards.removeFailed') }
+return { ok: true }
 }, [runAction])
+
+const requestRemoveRule = useCallback((rule) => {
+if (!rule?.id) return
+pushSshDialog({
+render: SshConfirmDialog,
+props: {
+title: t('forwards.deleteTitle'),
+body: h('p', { className: 'sshR-dialog-confirm-text' },
+t('forwards.deleteBody'),
+' ',
+h('span', { className: 'sshR-caption' }, forwardDescription(rule))),
+danger: true,
+confirmLabel: t('forwards.delete'),
+cancelLabel: t('common.cancel'),
+onConfirm: () => removeRule(rule)
+}
+})
+}, [removeRule])
+
+const explainCopyUnavailable = useCallback(() => {
+showToast(t('forwards.copyUnavailable'), 'warn')
+}, [showToast])
 
 const updateAutoStart = useCallback((rule, next) => {
 void runAction('update', rule, { patch: { autoStart: Boolean(next) } })
@@ -14080,7 +14528,7 @@ void runAction('update', rule, { patch: { autoStart: Boolean(next) } })
 const copyRuleAddress = useCallback(async (rule) => {
 const address = forwardAccessAddress(rule)
 if (!address) return
-const ok = await copyText(address)
+const ok = await copyText(address, { silent: true })
 showToast(ok ? t('forwards.copied') : t('forwards.copyFailed'), ok ? 'success' : 'error')
 }, [showToast])
 
@@ -14171,9 +14619,10 @@ error: rowErrors[row.id] || '',
 onToggle: toggleRule,
 onRetry: retryRule,
 onEdit: (rule) => startEditor('edit', rule),
-onRemove: removeRule,
+onRemove: requestRemoveRule,
 onAutoStart: updateAutoStart,
 onCopy: copyRuleAddress,
+onCopyUnavailable: explainCopyUnavailable,
 onOpen: openRule,
 onDismissError: () => setRowError(row.id, '')
 }))
@@ -14182,7 +14631,8 @@ onDismissError: () => setRowError(row.id, '')
 return h('div', { className: 'sshR-stack sshR-ports' },
 header,
 rows.length > 0 ? h('p', { className: 'sshR-ports-note' }, t('forwards.localOnly')) : null,
-toast ? h('div', { className: 'sshR-ports-toast', 'data-tone': toast.tone, role: 'status' },
+h('div', { className: 'sshR-sr-only', role: 'status', 'aria-live': 'polite' }, toast ? toast.text : ''),
+toast ? h('div', { className: 'sshR-ports-toast', 'data-tone': toast.tone, 'aria-hidden': 'true' },
 h(Icon, { name: toast.tone === 'error' ? 'alert' : (toast.tone === 'success' ? 'check' : 'info'), size: 14 }),
 h('span', { className: 'sshR-truncate' }, toast.text)
 ) : null,
@@ -15751,7 +16201,7 @@ h('pre', { className: 'rem-pre' }, displayError || ''),
 h('button', {
 type: 'button',
 className: 'rem-btn rem-btn-ghost rem-btn-sm',
-onClick: () => navigator.clipboard?.writeText(String(displayError || ''))
+onClick: () => copyDialogText(displayError)
 }, t('z.copyError'))
 ),
 h('div', { className: 'rem-status-actions' },
@@ -15794,7 +16244,7 @@ logOpen
 ? h('button', {
 type: 'button',
 className: 'rem-log-copy',
-onClick: () => navigator.clipboard?.writeText(String(displayLines || ''))
+onClick: () => copyDialogText(displayLines)
 }, t('z.copyLog') || t('job.copyLog'))
 : null,
 logOpen
@@ -16007,6 +16457,7 @@ knownHosts: 'known hosts fingerprint trust 已知 主机 指纹',
 settings: 'settings preferences options 设置 偏好',
 panel: 'panel open sidebar 面板 打开 侧栏'
 }
+const QUICK_FORWARDS_TTL_MS = 30000
 
 function quickIsEditableTarget(target) {
 if (!target || typeof target !== 'object') return false
@@ -16235,10 +16686,37 @@ function quickForwardCanOpen(row) {
 return Boolean(row && row.direction !== 'remote' && quickForwardBoundPort(row) > 0)
 }
 
+function quickForwardsHostKey(hosts) {
+const ids = []
+for (const host of Array.isArray(hosts) ? hosts : []) {
+if (host && host.id) ids.push(String(host.id))
+}
+return ids.sort().join('|')
+}
+
+function quickForwardsNeeded(query, hostCount) {
+if (!(Number(hostCount) > 0)) return false
+return String(query == null ? '' : query).trim().length > 0
+}
+
+function quickForwardsCacheHit(cache, hostKey, now, ttl) {
+if (!cache || !cache.key || cache.key !== hostKey) return false
+const age = Number(now) - Number(cache.at)
+const maxAge = Number.isFinite(Number(ttl)) ? Number(ttl) : QUICK_FORWARDS_TTL_MS
+return Number.isFinite(age) && age >= 0 && age < maxAge
+}
+
+let quickForwardsCache = { key: '', at: 0, rows: [], pending: null }
+
 function quickLoadForwards(hosts) {
 const list = Array.isArray(hosts) ? hosts.filter((host) => host && host.id) : []
 if (!list.length || typeof api !== 'function') return Promise.resolve([])
-return Promise.all(list.map((host) => api('GET', `/ssh-remote/forwards?hostId=${encodeURIComponent(host.id)}`)
+const key = quickForwardsHostKey(list)
+if (quickForwardsCache.key === key && quickForwardsCache.pending) return quickForwardsCache.pending
+if (quickForwardsCacheHit(quickForwardsCache, key, Date.now(), QUICK_FORWARDS_TTL_MS)) {
+return Promise.resolve(quickForwardsCache.rows)
+}
+const pending = Promise.all(list.map((host) => api('GET', `/ssh-remote/forwards?hostId=${encodeURIComponent(host.id)}`)
 .then((data) => {
 const rows = Array.isArray(data && data.forwards) ? data.forwards : []
 return rows
@@ -16247,6 +16725,16 @@ return rows
 })
 .catch(() => [])))
 .then((groups) => groups.reduce((all, rows) => all.concat(rows), []))
+.then((rows) => {
+quickForwardsCache = { key, at: Date.now(), rows, pending: null }
+return rows
+})
+.catch(() => {
+quickForwardsCache = { key, at: Date.now(), rows: [], pending: null }
+return []
+})
+quickForwardsCache = { key, at: Date.now(), rows: quickForwardsCache.rows, pending }
+return pending
 }
 
 function quickWarn(error) {
@@ -16476,6 +16964,28 @@ return false
 }
 }
 
+function quickSignatureOf(values) {
+return values
+.map((value) => (value === undefined || value === null ? '' : String(value)))
+.join('\u0001')
+}
+
+function quickHostSignature(host) {
+const item = host || {}
+return quickSignatureOf([
+item.id, item.name, item.host, item.username, item.port, item.kind, item.distro,
+item.user, item.container, item.connState, item.connError, item.serviceState,
+item.updating ? 1 : 0, item.disconnectedAt
+])
+}
+
+function quickWorkspaceSignature(workspace) {
+const item = workspace || {}
+return quickSignatureOf([
+item.id, item.name, item.remotePath, item.hostId, item.hostName,
+item.nativeWorkspaceId, item.status, item.dshVersion
+])
+}
 function quickDeviceItems(hosts, workspaces) {
 const rows = []
 for (const host of hosts) {
@@ -16601,6 +17111,7 @@ const [activeId, setActiveId] = useState('')
 const [forwardRows, setForwardRows] = useState([])
 const [recentIds, setRecentIds] = useState(quickReadRecent)
 const [retrying, setRetrying] = useState(false)
+const dataRef = useRef({ hosts: [], workspaces: [] })
 
 const data = quickSnapshotData(snapshot)
 const hosts = data.hosts
@@ -16608,7 +17119,10 @@ const workspaces = data.workspaces
 const ready = Boolean(snapshot && snapshot.data)
 const failed = !ready && snapshot && snapshot.status === 'error'
 const showRetry = failed || retrying
-const hostKey = hosts.map((host) => (host && host.id) || '').join('|')
+const hostKey = hosts.map(quickHostSignature).join('|')
+const workspaceKey = workspaces.map(quickWorkspaceSignature).join('|')
+const needsForwards = quickForwardsNeeded(query, hosts.length)
+dataRef.current = { hosts, workspaces }
 
 useEffect(() => {
 const store = quickPanelStore()
@@ -16635,10 +17149,7 @@ void Promise.resolve(store.refresh({ force: true })).catch(() => {})
 
 useEffect(() => {
 let cancelled = false
-if (!hosts.length) {
-setForwardRows([])
-return () => { cancelled = true }
-}
+if (!needsForwards) return () => { cancelled = true }
 quickLoadForwards(hosts)
 .then((rows) => {
 if (!cancelled) setForwardRows(rows)
@@ -16647,7 +17158,7 @@ if (!cancelled) setForwardRows(rows)
 if (!cancelled) setForwardRows([])
 })
 return () => { cancelled = true }
-}, [hostKey])
+}, [needsForwards, hostKey])
 
 useEffect(() => {
 const input = panelRef.current && panelRef.current.querySelector('input')
@@ -16704,11 +17215,12 @@ return () => window.removeEventListener('keydown', onKeyDown, true)
 }, [])
 
 const inventory = useMemo(() => {
-return quickDeviceItems(hosts, workspaces)
-.concat(quickProjectItems(workspaces, hosts))
+const current = dataRef.current
+return quickDeviceItems(current.hosts, current.workspaces)
+.concat(quickProjectItems(current.workspaces, current.hosts))
 .concat(quickForwardItems(forwardRows))
-.concat(quickCommandItems(ready || failed, hosts.length))
-}, [snapshot, forwardRows, ready, failed])
+.concat(quickCommandItems(ready || failed, current.hosts.length))
+}, [hostKey, workspaceKey, forwardRows, ready, failed])
 
 const groups = useMemo(() => {
 const needle = String(query || '').trim()
@@ -17068,8 +17580,8 @@ Object.assign(DICT.en, {
 'quick.openAddress': 'Open address',
 'quick.addressCopied': 'Copied {address}',
 'quick.copyFailed': 'Could not copy {address}',
-'quick.reconnectStarted': 'Reconnecting {count} device(s)',
-'quick.reconnectFailed': '{count} device(s) failed to reconnect'
+'quick.reconnectStarted': 'Reconnecting devices: {count}',
+'quick.reconnectFailed': 'Devices that failed to reconnect: {count}'
 })
 
 exports.QuickConnectOverlay = QuickConnectOverlay
@@ -17252,22 +17764,6 @@ listener(rowMeta)
 } catch {
 }
 }
-}
-
-function rowDisplayPath(workspace) {
-return String(workspace?.displayPath || workspace?.displayCwd || workspace?.remotePath || '').trim()
-}
-
-function rowDisplayCwd(workspace) {
-return String(workspace?.displayCwd || workspace?.displayPath || workspace?.remotePath || '').trim()
-}
-
-function rowDeviceLabel(workspace) {
-return String(workspace?.deviceLabel || workspace?.deviceName || workspace?.hostName || '').trim()
-}
-
-function rowDisplayTitle(workspace) {
-return String(workspace?.displayName || workspace?.name || rowDisplayPath(workspace) || workspace?.id || '').trim()
 }
 
 const rowDialogFlow = {
@@ -17485,6 +17981,46 @@ listener()
 }
 }
 
+function transferUiIsEnglish() {
+if (typeof isEnglishUi === 'function') {
+try {
+return isEnglishUi() === true
+} catch {
+}
+}
+try {
+return typeof document !== 'undefined' &&
+String((document.documentElement && document.documentElement.lang) || '').toLowerCase().startsWith('en')
+} catch {
+return false
+}
+}
+
+const TRANSFER_CJK_TEXT = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u
+const TRANSFER_ERROR_EN = {
+'transfer-busy': 'Another transfer is still running.',
+'transfer-cancelled': 'The transfer was cancelled.',
+'transfer-connection-lost': 'The SSH connection was lost during the transfer.',
+'transfer-local-disk-full': 'Not enough space on this machine.',
+'transfer-not-found': 'That transfer task no longer exists or has expired.',
+'transfer-permission-denied': 'Permission denied on the transfer path.',
+'transfer-remote-disk-full': 'Not enough space on the remote device.',
+'transfer-source-missing': 'The source file is missing or unreadable.',
+'transfer-target-changed': 'The source or target file changed during the transfer.',
+'transfer-verify-failed': 'The transferred file did not match the expected size.'
+}
+
+function transferErrorText(error) {
+const item = error || {}
+const message = String(item.message || '')
+if (!transferUiIsEnglish()) return message || t('transfers.failedFallback')
+const code = String(item.code || '')
+const mapped = code ? TRANSFER_ERROR_EN[code] : ''
+if (mapped) return mapped
+if (message && !TRANSFER_CJK_TEXT.test(message)) return message
+return t('transfers.failedFallback')
+}
+
 
 function transferStateKey(state) {
 const known = {
@@ -17577,8 +18113,7 @@ return 'neutral'
 
 function transferErrorHint(error) {
 if (!error) return ''
-const english = typeof document !== 'undefined' &&
-String((document.documentElement && document.documentElement.lang) || '').startsWith('en')
+const english = transferUiIsEnglish()
 const hint = english ? (error.hintEn || error.hint) : (error.hint || error.hintEn)
 return String(hint || '')
 }
@@ -17762,7 +18297,7 @@ meta.map((text, index) => h('span', { key: index, className: 'sshR-transfer-meta
 ) : null,
 failed ? h(ErrorRow, {
 className: 'sshR-transfer-error',
-message: String(error.message || t('transfers.failedFallback')),
+message: transferErrorText(error),
 detail: transferErrorHint(error) || undefined,
 code: String(error.code || '') || undefined
 }) : null
@@ -18266,7 +18801,7 @@ h(LocalBrowser, { value: localDir, onChange: setLocalDir })
 h('div', { className: 'sshR-upload-files' }, filesBar, fileBody),
 failure ? h(ErrorRow, {
 className: 'sshR-upload-error',
-message: failure.message,
+message: transferErrorText(failure),
 detail: failure.hint || undefined
 }) : null,
 foot
@@ -18478,10 +19013,24 @@ const text = String(value || '')
 return text ? text.slice(0, 8) : '—'
 }
 
+function filesUiIsEnglish() {
+if (typeof isEnglishUi === 'function') {
+try {
+return isEnglishUi() === true
+} catch {
+}
+}
+try {
+return typeof document !== 'undefined' &&
+String((document.documentElement && document.documentElement.lang) || '').toLowerCase().startsWith('en')
+} catch {
+return false
+}
+}
+
 /** Catalog hints travel bilingual; pick the one matching the UI language. */
 function localizedHint(source) {
-const english = typeof document !== 'undefined' && String(document.documentElement.lang || '').toLowerCase().startsWith('en')
-return english
+return filesUiIsEnglish()
 ? String(source?.hintEn || source?.hint || '')
 : String(source?.hint || source?.hintEn || '')
 }
@@ -18680,6 +19229,37 @@ const base = coords ? coords.path.split('/').filter(Boolean).pop() : ''
 return base || t('files.previewTitle')
 }
 
+function remoteEntryName(entry) {
+const item = entry || {}
+const relative = String(item.relPath || item.name || '')
+if (relative) return relative
+const absolute = String(item.path || '')
+if (!absolute) return ''
+return absolute.split(/[\\/]+/u).filter(Boolean).pop() || ''
+}
+
+function remoteJoinPath(dir, name) {
+const base = String(dir == null ? '' : dir)
+const tail = String(name == null ? '' : name)
+if (!tail) return base
+if (/^[/\\]/u.test(tail) || /^[A-Za-z]:[\\/]/u.test(tail)) return tail
+if (!base) return tail
+const trimmed = base === '/' ? '/' : base.replace(/[\\/]+$/u, '')
+const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/'
+return trimmed.endsWith(sep) ? trimmed + tail : trimmed + sep + tail
+}
+
+function remoteEntryPath(dir, entry) {
+return remoteJoinPath(dir, remoteEntryName(entry))
+}
+
+function remoteListEntries(data, dirPath) {
+const source = Array.isArray(data && data.entries) ? data.entries : []
+return source
+.map((entry) => ({ name: remoteEntryName(entry), dir: entry && entry.dir === true }))
+.filter((entry) => Boolean(entry.name))
+}
+
 function remoteTreeRows(root, levels, expanded, limits) {
 const source = levels || {}
 const open = expanded instanceof Set ? expanded : new Set(Array.isArray(expanded) ? expanded : [])
@@ -18707,9 +19287,10 @@ return
 }
 const shown = entries.slice(0, pageOf(path))
 for (const entry of shown) {
-const isOpen = entry.dir === true && open.has(entry.path)
-rows.push({ kind: 'entry', entry, depth, expanded: isOpen })
-if (isOpen) walk(entry.path, depth + 1)
+const entryPath = remoteEntryPath(path, entry)
+const isOpen = entry.dir === true && open.has(entryPath)
+rows.push({ kind: 'entry', entry, path: entryPath, depth, expanded: isOpen })
+if (isOpen) walk(entryPath, depth + 1)
 }
 if (entries.length > shown.length) {
 rows.push({ kind: 'more', path, depth, remaining: entries.length - shown.length })
@@ -18740,6 +19321,7 @@ return -1
 function RemoteFileRow(props) {
 const row = props.row || {}
 const entry = row.entry || {}
+const rowPath = String(row.path || '')
 const depth = Number(row.depth) || 0
 const active = props.active === true
 const tabStop = props.tabStop === true ? 0 : -1
@@ -18751,13 +19333,13 @@ return h('button', {
 type: 'button',
 className: 'dsh-ssh-files-row',
 style,
-title: entry.path,
+title: rowPath,
 role: 'treeitem',
 'aria-level': depth + 1,
 'aria-expanded': row.expanded ? 'true' : 'false',
 tabIndex: tabStop,
-onFocus: () => props.onFocus(entry.path),
-onClick: () => props.onToggle(entry.path)
+onFocus: () => props.onFocus(rowPath),
+onClick: () => props.onToggle(rowPath)
 },
 h('span', { className: 'dsh-ssh-files-caret' }, h(Icon, { name: 'chevronRight', size: 16 })),
 icon,
@@ -18768,13 +19350,13 @@ return h('button', {
 type: 'button',
 className: 'dsh-ssh-files-row',
 style,
-title: entry.path,
+title: rowPath,
 role: 'treeitem',
 'aria-level': depth + 1,
 'aria-current': active ? 'true' : undefined,
 tabIndex: tabStop,
-onFocus: () => props.onFocus(entry.path),
-onClick: () => props.onOpen(entry.path)
+onFocus: () => props.onFocus(rowPath),
+onClick: () => props.onOpen(rowPath)
 },
 h('span', { className: 'dsh-ssh-files-caret' }),
 icon,
@@ -18855,7 +19437,7 @@ setLevels((prev) => ({
 }))
 try {
 const data = await api('GET', `/ssh-remote/remote/list?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}`)
-setLevels((prev) => ({ ...prev, [path]: { status: 'ready', entries: data.entries || [] } }))
+setLevels((prev) => ({ ...prev, [path]: { status: 'ready', entries: remoteListEntries(data, path) } }))
 } catch (error) {
 setLevels((prev) => ({ ...prev, [path]: { status: 'failed', error: error.message } }))
 } finally {
@@ -18917,6 +19499,45 @@ const treeRows = useMemo(
 [hostId, root, levels, expanded, treeLimits]
 )
 
+const treeModel = useMemo(() => {
+let first = ''
+const actionable = new Set()
+for (const row of treeRows) {
+if (row.kind === 'entry') {
+actionable.add(row.path)
+if (!first) first = row.path
+} else if (row.kind === 'more') {
+const moreKey = `more:${row.path}`
+actionable.add(moreKey)
+if (!first) first = moreKey
+}
+}
+return { first, actionable }
+}, [treeRows])
+const tabTarget = focusPath && treeModel.actionable.has(focusPath) ? focusPath : treeModel.first
+const rows = useMemo(() => treeRows.map((row) => {
+if (row.kind === 'entry') {
+return h(RemoteFileRowMemo, {
+key: row.path,
+row,
+active: !row.entry.dir && row.path === activePath,
+tabStop: remoteTreeTabStop(row.path, tabTarget, treeModel.first) === 0,
+onFocus: focusRow,
+onToggle: toggle,
+onOpen: openFile
+})
+}
+return remoteTreeRowExtra(row, {
+focusPath: tabTarget,
+firstActionable: treeModel.first,
+onFocus: focusRow,
+onRetry: retryLevel,
+onShowMore: showMore
+})
+}), [treeRows, activePath, tabTarget, treeModel, focusRow, toggle, openFile, retryLevel, showMore])
+const rootLevel = root ? levels[root] : null
+const treeBusy = Boolean(root) && (!rootLevel || rootLevel.status === 'loading')
+
 if (!hostId || !root) {
 return h('div', { className: 'dsh-ssh-files' },
 h('div', { className: 'dsh-ssh-files-tree' },
@@ -18925,39 +19546,6 @@ h('p', { className: 'dsh-ssh-files-note', role: 'alert' }, t('files.failed'))
 )
 }
 
-let firstActionable = ''
-const actionable = new Set()
-for (const row of treeRows) {
-if (row.kind === 'entry') {
-actionable.add(row.entry.path)
-if (!firstActionable) firstActionable = row.entry.path
-} else if (row.kind === 'more') {
-const moreKey = `more:${row.path}`
-actionable.add(moreKey)
-if (!firstActionable) firstActionable = moreKey
-}
-}
-const tabTarget = focusPath && actionable.has(focusPath) ? focusPath : firstActionable
-const rows = treeRows.map((row) => {
-if (row.kind === 'entry') {
-return h(RemoteFileRowMemo, {
-key: row.entry.path,
-row,
-active: !row.entry.dir && row.entry.path === activePath,
-tabStop: remoteTreeTabStop(row.entry.path, tabTarget, firstActionable) === 0,
-onFocus: focusRow,
-onToggle: toggle,
-onOpen: openFile
-})
-}
-return remoteTreeRowExtra(row, {
-focusPath: tabTarget,
-firstActionable,
-onFocus: focusRow,
-onRetry: retryLevel,
-onShowMore: showMore
-})
-})
 const onTreeKeyDown = (event) => {
 const key = String((event && event.key) || '')
 const tree = event.currentTarget
@@ -18978,6 +19566,15 @@ if (node && key === 'ArrowRight' && expanded === 'false') {
 event.preventDefault()
 node.click()
 return
+}
+if (node && key === 'ArrowRight' && expanded === 'true') {
+const level = Number(node.getAttribute('aria-level')) || 1
+const child = items[current + 1]
+if (child && (Number(child.getAttribute('aria-level')) || 1) > level) {
+event.preventDefault()
+if (typeof child.focus === 'function') child.focus()
+return
+}
 }
 if (node && key === 'ArrowLeft' && expanded === 'true') {
 event.preventDefault()
@@ -19024,7 +19621,12 @@ remoteDir: root,
 onClose: () => setUploadOpen(false)
 })
 : null,
-h('div', { role: 'tree', 'aria-label': t('files.title'), onKeyDown: onTreeKeyDown }, rows)
+h('div', {
+role: 'tree',
+'aria-label': t('files.title'),
+'aria-busy': treeBusy ? 'true' : undefined,
+onKeyDown: onTreeKeyDown
+}, rows)
 ),
 h('div', { className: 'dsh-ssh-files-queue' },
 h(TransferQueue, {
@@ -20345,9 +20947,11 @@ stopHoverPatch()
 }
 
 async function waitForJob(jobId) {
+let cursor = null
 for (let attempt = 0; attempt < 600; attempt += 1) {
-const data = await api('GET', `/ssh-remote/jobs?id=${encodeURIComponent(jobId)}`)
+const data = await api('GET', jobPollUrl(jobId, cursor))
 const job = data.job || data
+cursor = job && job.incremental === true && typeof job.cursor === 'number' ? job.cursor : null
 if (job && job.state && job.state !== 'running') {
 if (job.state !== 'succeeded') throw new Error(job.error || t('row.removeFailed'))
 return job

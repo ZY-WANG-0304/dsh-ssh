@@ -119,7 +119,7 @@
       'common.cancel': 'Cancel',
       'common.loading': 'Loading…',
       'common.save': 'Save',
-      'files.binary': 'Cannot preview a binary file',
+      'files.binary': 'Could not preview a binary file',
       'files.empty': 'Empty folder',
       'files.failed': 'Could not load this folder',
       'files.retry': 'Retry',

@@ -1,5 +1,21 @@
 # Changelog
 
+## 未发布（iter/0.6.0 优化迭代，版本号与发布由 root 决定）
+
+> 本节记录 0.6.0-next.6 之后、尚未发布的迭代工作（Wave 1/2）。**未升版本、未发布、未推送 tag**；完整门禁需在集成后由 root 跑一次 `npm run verify`。历史 next.6 及更早段落保持原样。
+
+- **门禁与 CI**：`npm run verify` 扩到 10 道门禁，按 fail-fast 顺序执行——全仓语法（`scripts/check.mjs` 现在覆盖 `packages/`，跳过 `vendor/` 与生成产物，并校验 client 分片首行）、根 bundle 重建后逐字节比对 + 体积上限、三个拆分包产物重建比对 + 各自体积上限（`scripts/verify-package-budgets.mjs`）、错误表、样式双向覆盖、fire-and-forget、timer/observer/listener 清理、单测、tarball 泄漏、tarball 体积趋势。CI 三个 job 加硬超时与同 ref 取消策略；ubuntu+windows 在 verify 后跑 `npm run e2e:fake`，macOS 仅 nightly 跑 verify + `npm run sandbox:soak`。`test/install-lock.test.mjs` 的真实 shell 用例并发化（本机约 19 s），断言收紧为「恰好一个赢家 + 失败方 fail-closed 到受控错误码」。
+- **任务（job）轮询**：`/ssh-remote/jobs` 新增可选 `since` 增量游标（400 行任务轮询响应体 34,355 B → 482 B），响应带 `cursor`/`lost`/`incremental` 能力位；旧入口与旧客户端保持整包读取。已结束任务内存有界（最多 20 条、10 分钟惰性回收），`dispose()` 会 abort 正在跑的任务并停 watchdog，任务日志/错误在写入时脱敏。
+- **只读轮询瘦身**：`/hosts` 与 `/overview` 默认不再内联 `hosts[].logs`（`?logs=1` 兼容回退），设备详情页改在打开/手动刷新时读 `/hosts/info` 顶层 `logs`（最近 20 条、已脱敏、不轮询）；`/hosts/metrics` 支持可选 `minAgeMs` 共享窗口（自动轮询 8s 内复用同一次采样，手动刷新仍强制采样）；后台设备探测改为单次握手 + 10s 预算，离线/静置设备按失败与状态不变次数做有界轮询退避，用户动作立即恢复。
+- **可见性与生命周期**：客户端可见性上报带每窗口 `clientId`，服务端按窗口合并并让 60s 无心跳的报告自动失效（旧客户端回退到固定 `legacy` 槽）；插件卸载先 `await` forwards/editor 的异步 dispose，再销毁池并 flush store。
+- **客户端性能**：设备列表派生结果按快照缓存、启动请求 4 → 2、hover 路径补丁的地图按 rowMeta 版本缓存并对无关 DOM 变更零建图、行装饰器 5s tick 走 6s 新鲜度缓存、快速连接 `/forwards` 改为按需懒加载（首开 0 请求、30s TTL）、文件树行元素按模型 memo、传输队列/文件页 await 状态与英文错误文案修正。
+- **状态与凭据**：`state.json` 启动不再同步水合系统凭据（入口默认 `secretsMode:'lazy'`，连接前按设备读一次）；状态读取 realpath 加进程内 30s 缓存；一次 batch/一次防抖窗口只写一份文件，原子写 fsync + rename 重试 + 临时文件清理；迁移先备份 `.bak-vN`、更高版本只读；`/overview` 的 workspace→host 查找改 Map。
+- **安全加固**：`npmRegistry` 输入按 URL 形状校验；本机命令改为逐参数转义、去掉 `shell:true`；systemd unit/启停脚本在生成边界单行化；SSH 用户名/主机在输入边界拒绝控制字符；known-hosts 的 `hostKey` 限长/单行、错误体与日志截断；插件同步 diff 只返回 `localDirName`，不再返回本机绝对目录；脱敏计划/RegExp 按内容缓存（warm 调用约 731 µs → 64–98 µs），失败体与日志脱敏范围扩大。
+- **协议向后兼容增量**：`/remote/list` 每项新增 `relPath`（旧客户端/旧 Host 回退 `path`）；`ERROR_CATALOG` 新增 `file-missing`/`file-is-directory`/`edit-not-found`，英文兜底 `FAILURE_EN` 补齐到与目录全量一致（55 条）；i18n 基础字典删除 172 对死 key、去掉重复定义并修正 7 条英文值，新增 `test/i18n-client-keys.test.mjs` 门禁（冻结文件改动为一次 root 显式授权）。
+- **拆分包**：生成式 `vendor/` 从 35 个文件增至 **36** 个（host-core 30 / terminal 3 / files 3；host-core 新增 `sftp-io.js`，files 适配器复用而不再维护第三份 SFTP 实现）；`packages/files/client.js` 改为构建期按类名证据裁剪复制来的聚合样式（源分片仍逐字一致），**229,699 → 190,429 B**；三个拆分包产物新增“临时目录重建逐字节新鲜度 + 硬体积上限”门禁（files 196,608 B、terminal 376,832 B、client 1,258,291 B）。
+- **文档**：`docs/0.5.0-spec.md` 新增 §0.7 记录上述向后兼容增量并更新门禁/CI/错误码状态；`AGENTS.md`、`README.md`、`README.en.md`、`docs/plugin-architecture.md`、`docs/core-service-contract.md`、`docs/release.md`、`packages/*/README.md` 同步现状。
+- **限制**：以上改动没有连接真实主机、没有在真实 split profile 激活（B-45），`npm run reload` 在打包 Desktop 上仍受 `browserAccess=false` 的 403 限制（B-46），`e2e:fake` 的 SFTP APPEND 行为不能替代真实 sshd 验收（B-39）；完整 `npm run verify` 由 root 集成时统一跑。
+
 ## 0.6.0-next.6（预发布，已公开发布至 next）
 
 - **发布状态与诊断更正（2026-12-04）**：远端 `main` 已快进到发布提交 `9f207f7`，与 `v0.6.0-next.6` 同源；`publish.yml` 的 run `47287972769` attempt 1 在 `npm publish` 失败。撤回此前「npm Trusted Publishing 只接受默认分支 tag」及将默认分支位置认定为根因的断言；同源后仍失败，不能将合并写成发布修复。

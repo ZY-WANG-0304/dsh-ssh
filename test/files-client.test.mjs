@@ -20,6 +20,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { buildStylesheet } from '../packages/files/scripts/build-client.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
@@ -49,7 +50,10 @@ const STYLE_PARTS = new Map([
   ['36-styles-transfers.js', 'CSS_TRANSFERS']
 ])
 const jsPartNames = partNames.filter((name) => !STYLE_PARTS.has(name))
-const styleText = [...STYLE_PARTS].map(([name, symbol]) => new Function(`${readPart(name)}; return ${symbol}`)()).join('\n')
+// F-01: the bundle mounts the *filtered* sheet. `31/32-styles-*` still carry the
+// aggregate CSS verbatim, so the expected text has to come from the build's own
+// stylesheet helper, not from the raw copied shards.
+const styleText = buildStylesheet({ dir: PARTS_DIR })
 
 // ── 1. a vm sandbox that behaves like the Web shell ───────────────────────
 
@@ -431,7 +435,7 @@ test('apply 注册 2 个真实 tab 类型、4 次 slot、关闭处理器与 sshR
   assert.equal(typeof tree.title, 'function')
   assert.equal(tree.title(), '文件')
   assert.equal(preview.title(fileAddress), 'README.md')
-  assert.equal(preview.title('dsh-resource://ssh-file/'), '文件预览')
+  assert.equal(preview.title('dsh-resource://ssh-file/'), '预览')
 
   // (2) four slot injections: body then title, both keys, real components.
   assert.equal(calls.slots.length, 4)
@@ -487,7 +491,12 @@ test('apply 后 head 里恰好一个样式节点，组合出四块 CSS（无裸�
   assert.equal(nodes.length, 1)
   assert.equal(nodes[0].attributes['data-dsh-ssh-css'], 'dsh-ssh-files')
   const css = nodes[0].textContent
-  assert.ok(css.length > 90_000, `combined stylesheet looks too small: ${css.length} bytes`)
+  // F-01 trimmed the copied aggregate sheet: the two copied shards now embed
+  // ~35.7 KiB instead of ~82.5 KiB, so the mounted sheet is ~51 KiB. The lower
+  // bound catches a missing shard, the upper bound catches the trim silently
+  // reverting to verbatim copies.
+  assert.ok(css.length > 45_000, `combined stylesheet looks too small: ${css.length} bytes`)
+  assert.ok(css.length < 60_000, `combined stylesheet was not trimmed: ${css.length} bytes`)
   // One selector from each of the four style shards proves all of them were joined.
   for (const selector of ['.dsh-ssh-files{', '.dsh-ssh-files-row{', '.rem-browser{', '.sshR-field{', '.sshR-transfers{']) {
     assert.ok(css.includes(selector), `the combined stylesheet is missing ${selector}`)

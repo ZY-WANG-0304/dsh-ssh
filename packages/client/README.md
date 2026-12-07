@@ -22,6 +22,8 @@ The package-local script reads the ordered text slices from `../../lib/client/*.
 
 The root package's exact xterm pins and installed `node_modules` are used for deterministic vendoring. Build requires those pinned dependencies to already be installed at the repository root; this package build does not install dependencies.
 
+`client.js` is a committed build artifact: `npm run verify` rebuilds it into a temp directory, byte-compares it with the committed file and enforces the same 1,258,291-byte cap as the aggregate bundle (`scripts/verify-package-budgets.mjs`).
+
 ## Suggested static verification
 
 After building, run `node --check client.js` and inspect that the bundle registers exactly `@looooong/dsh-ssh-client`, contains no `@looooong/dsh-ssh` loader registration, and retains the expected `react` and `react-dom/client` requires. These checks do not test UI rendering or Host endpoint availability.

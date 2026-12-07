@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "远程文件",
-    "description": "在设备上浏览、预览和编辑文件：Host 半通过 core 的文件接口提供 21 条 /ssh-remote 文件路由（远端浏览、本机选择、预览下载、可续传的传输队列），并用本机编辑器桥接把改好的副本回传。依赖 @looooong/dsh-ssh-core 服务；该服务缺失或版本不兼容时保持未启用。不要与 @looooong/dsh-ssh 聚合插件自带的文件界面同时启用。",
+    "description": "在远程设备上浏览、预览和编辑文件。把文件下载到本机，用顺手的编辑器改完自动回传。",
     "detail": "docs/DETAIL.md"
   }
 }
