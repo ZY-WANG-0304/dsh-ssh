@@ -10,6 +10,11 @@
 // private key / private-key / key / credential）。凭据消息保持无码（由凭据生产者
 // 自己带码的路径不受影响），文件面板的真实文案继续归类。这里断言的是
 // `classifyMessage`/`enrichFailure` 的外部行为，与 test/errors.test.mjs 的风格一致。
+//
+// 0.6.0 Wave 5B P3：收窄最初用的是单字负向 lookbehind（`[私钥密钥凭据凭证证书]`），
+// 于是「数据」「证据」「说明书」里的「据」「书」也被当成凭据限定词，把
+// `数据文件不存在` 这类正常文件句一起挡掉了。现在限定词按双字词匹配（空格写法同样
+// 按词），凭据域保持无码，同时把普通文件名还给文件面板。
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
@@ -74,6 +79,44 @@ test('F2: 文件面板/编辑器的真实文件错误仍归类 file-missing', ()
   // sshd 配置里的 `Include 文件不存在` 也是真实文件域错误；它只进
   // GET /ssh-config 的 errors 数组、不经 enrichFailure，但归类保持原样。
   assert.equal(classifyMessage('Include 文件不存在'), 'file-missing')
+})
+
+test('P3 (W5B): 单字误伤修好——「数据/证据/说明书」文件句重新归类 file-missing', () => {
+  // 旧实现按单字回看，「数据」「证据」「说明书」的末字（据/书）落在凭据字类里，
+  // 这三类正常文件名因此拿不到码。双字词守卫下它们必须重新命中。
+  const ordinaryFileMessages = [
+    '数据文件不存在',
+    '证据文件不存在',
+    '说明书文件不存在',
+    '数据文件不可读',
+    // 「授权」不含凭据字，但同样是普通限定词，保证守卫没有扩成误伤面。
+    '授权文件不存在',
+    // 英文对照：data/evidence 从来就不在凭据词表里，必须继续命中。
+    'data file not found',
+    'evidence file not found'
+  ]
+  for (const message of ordinaryFileMessages) {
+    assert.equal(classifyMessage(message), 'file-missing', message)
+  }
+
+  // 反向：守卫换成双字词后，凭据域（含空格写法）仍然一条都不被认领。
+  const credentialWords = [
+    '私钥文件不存在',
+    '密钥文件不存在',
+    '凭据文件不存在',
+    '凭证文件不存在',
+    '证书文件不存在',
+    '私钥 文件不存在',
+    '密钥 文件不存在',
+    '凭据 文件不存在',
+    '凭证 文件不存在',
+    '证书 文件不存在'
+  ]
+  for (const message of credentialWords) {
+    assert.equal(classifyMessage(message), '', message)
+  }
+  // 收窄没有拆成多条规则：file-missing 仍只由这一条产出，hint 唯一。
+  assert.equal(fileMissingRuleCount(), 1)
 })
 
 test('F2: 只收窄 file-missing 这一条规则，其它错误码的归类不变', () => {

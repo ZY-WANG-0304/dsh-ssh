@@ -10,10 +10,14 @@
 //      fails the cheap syntax gate instead of the slow suite;
 //   2. the two committed client artifacts (`lib/client.js` and its on-demand
 //      terminal-vendor chunk `lib/client.xterm.js`, C7/F-02) are exactly what
-//      `scripts/build-client.mjs` produces -- a stale artifact is restored and
-//      the run fails, so a part edit can never ship without its generated entry;
-//      their size caps (spec appendix A#16 plus the W4 chunk budget) are checked
-//      here too, because they are properties of those artifacts;
+//      `scripts/build-client.mjs` produces -- a stale artifact, a build that
+//      stopped emitting the chunk, or a *failed* build (which can leave the
+//      bundle rewritten while the chunk is stale, w5a-chunk F2 / buildstrip B2)
+//      restores the committed pair and fails the run, so a part edit can never
+//      ship without its generated entry and a broken build cannot dirty the
+//      working tree; their size caps (spec appendix A#16 plus the W4 chunk
+//      budget) are checked here too, because they are properties of those
+//      artifacts;
 //   3. the three split-package bundles (`packages/{files,terminal,client}/
 //      client.js`) are rebuilt into a temp dir and byte-compared against the
 //      committed artifacts, then checked against their own hard caps (audit
@@ -29,12 +33,15 @@
 //      the mechanical form of the 0.5.x rule in AGENTS.md §11: "客户端新增
 //      timer/observer/listener/retry 必须有 disposer；禁止裸 setInterval 无清理";
 //   8. the test corpus keeps its floors (read from `test/`: file count, assertion
-//      count and a cap on static skip sites), the suite passes (`node --test
+//      count counted with comments stripped, a cap on static skip sites and no
+//      assertion-free test file), every required regression file (Wave 4's seven
+//      dedicated suites plus each gate test) still exists with at least its
+//      per-file test/assertion floor, the suite passes (`node --test
 //      "test/**/*.{cjs,mjs,js}"`, scoped so the gitignored local-only `analysis/`
 //      scratch dir can never fail the gate), and the suite's TAP summary is
 //      checked against a test-count floor and a skip cap (audit fake-green):
-//      turning a red test into a skip or deleting a test file now fails the gate
-//      instead of quietly shrinking it;
+//      turning a red test into a skip, deleting one required file, or gutting it
+//      now fails the gate instead of quietly shrinking it;
 //   9. the npm tarball contains no local state, analysis notes or client parts;
 //  10. the tarball stays under the file-count / packed / unpacked size caps: the
 //      package ships to every user, so a stray directory (vendor copies,
@@ -58,17 +65,18 @@ import { execSync, spawn, spawnSync } from 'node:child_process'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { build as buildClientBundle } from './build-client.mjs'
 import { parsePackManifest } from './verify-pack-manifest.mjs'
 import { checkPackageBundles, checkPackageFreshness, checkTarballBudget, formatPackageBundles } from './verify-package-budgets.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-// Tarball budget. Measured on 0.6.0-next.6: 101 files / 1,115,671 B packed /
-// 3,063,440 B unpacked. The caps leave room for a release's worth of docs and
-// locale files while still failing on an accidental `vendor/` copy, screenshot
-// dump or dependency tree. Raising a cap needs a deliberate budget change in
-// review, never a "make verify green" edit: the literals below are pinned by
-// `test/gate-tarball-budget.test.mjs`.
+// Tarball budget. Measured at the Wave 5 closeout (0.6.0-next.6, 2026-12-08):
+// 102 files / 1,153,583 B packed / 3,170,379 B unpacked. The caps leave room
+// for a release's worth of docs and locale files while still failing on an
+// accidental `vendor/` copy, screenshot dump or dependency tree. Raising a cap
+// needs a deliberate budget change in review, never a "make verify green" edit:
+// the literals below are pinned by `test/gate-tarball-budget.test.mjs`.
 const PACK_FILE_LIMIT = 130
 const PACK_PACKED_LIMIT = 1_310_720 // 1.25 MiB
 const PACK_UNPACKED_LIMIT = 3_407_872 // 3.25 MiB
@@ -76,38 +84,77 @@ const PACK_UNPACKED_LIMIT = 3_407_872 // 3.25 MiB
 // Test-suite floors (audit fake-green). A green suite says "nothing failed"; it
 // cannot say whether the suite still exists. Without these floors, turning a
 // red test into `{ skip: true }`, gutting its assertions or deleting its file
-// keeps `npm run verify` green. Measured on the wave-4 baseline (2026-12-08,
-// HEAD 83de3d1): 2,635 tests (2,634 pass / 1 platform skip), 192 test files,
-// 13,106 `assert.` calls and 10 static skip sites (7 `t.skip(`, 3 `{ skip:`).
-// The margins are deliberately small: the gate catches a suite that shrank, it
-// does not freeze the exact numbers. Lowering a floor or raising a cap is a
-// gate change that must be justified in review and reflected in
-// `test/gate-test-floors.test.mjs` -- never a way to make a red suite green.
+// keeps `npm run verify` green. The floors were set on the wave-4 baseline
+// (2026-12-08, HEAD 83de3d1: 2,635 tests, 192 test files, 13,106 `assert.`
+// calls, 10 static skip sites) and are deliberately left unchanged at the Wave
+// 5 closeout, which measures 2,798 tests (2,797 pass / 1 platform skip), 209
+// test files, 13,985 `assert.` calls and the same 10 static skip sites
+// (7 `t.skip(`, 3 `{ skip:`). The margins were deliberately small when the
+// floors were set: the gate catches a suite that shrank, it does not freeze the
+// exact numbers; Wave 5 growth has only widened them, and raising a floor to
+// today's count would make routine test refactors red for no gain. Lowering a
+// floor or raising a cap is a gate change that must be justified in review and
+// reflected in `test/gate-test-floors.test.mjs` -- never a way to make a red
+// suite green.
 export const TEST_FLOORS = Object.freeze({
-  tests: 2600, // baseline 2,635: room for ~35 incidental test consolidations
+  tests: 2600, // set on the 2,635-test wave-4 baseline; Wave 5 measures 2,798
   skipped: 15, // baseline 1 platform skip: room for a few more platform-only skips
-  files: 185, // baseline 192: a whole-file deletion is one bad "fix" away
-  assertions: 12_000, // baseline 13,106: does not trip on refactors, catches gutted tests
+  files: 185, // set on the 192-file wave-4 baseline; Wave 5 measures 209
+  assertions: 12_000, // set on the 13,106-assertion wave-4 baseline; Wave 5 measures 13,985
   // Baseline 10 outside the gate tests, which describe these shapes on purpose
   // and are covered by the runtime skip cap instead.
   staticSkipSites: 15
+})
+
+// Required regression files (audit w5a-testmut E1/E2/E3/E7/E8). The aggregate
+// floors above only catch a suite that *shrank overall*: with 20 spare files and
+// 1,600 spare assertions, deleting a whole Wave 4 regression file -- or gutting
+// it into one empty test -- stayed green. Each entry below is the file's
+// measured minimum: the file must exist and keep at least this many `test(`
+// declarations and `assert.` calls (comments do not count). Wave 5B files I own
+// are pinned at the exact measured count; four files another Wave 5B task was
+// still extending when this table was written carry a one-test / ~10% assertion
+// margin (documented here so a later edit does not mistake it for drift). New
+// tests may raise a minimum; deleting/gutting a test file fails the cheap corpus
+// step before the slow suite, and the same table is duplicated as a literal pin
+// in `test/gate-test-floors.test.mjs`, so editing one copy alone goes red too.
+export const REQUIRED_TEST_FILES = Object.freeze({
+  'test/0.6.0-security-static-gate.test.mjs': Object.freeze({ tests: 5, assertions: 25 }),
+  'test/0.6.0-w4-origin-fence.test.mjs': Object.freeze({ tests: 13, assertions: 63 }),
+  'test/0.6.0-w4-splitsec.test.mjs': Object.freeze({ tests: 12, assertions: 81 }),
+  'test/0.6.0-w4-quick-signature.test.mjs': Object.freeze({ tests: 5, assertions: 29 }),
+  'test/0.6.0-w4-prune-timer.test.mjs': Object.freeze({ tests: 4, assertions: 31 }),
+  'test/0.6.0-w4-journal-race.test.mjs': Object.freeze({ tests: 2, assertions: 8 }),
+  'test/0.6.0-w4-errors-pattern.test.mjs': Object.freeze({ tests: 3, assertions: 17 }),
+  'test/0.6.0-w4-batchmv-adversarial.test.mjs': Object.freeze({ tests: 7, assertions: 46 }),
+  'test/gate-classes-reverse.test.mjs': Object.freeze({ tests: 11, assertions: 44 }),
+  'test/gate-client-chunk.test.mjs': Object.freeze({ tests: 12, assertions: 66 }),
+  'test/gate-package-freshness.test.mjs': Object.freeze({ tests: 1, assertions: 6 }),
+  'test/gate-package-size.test.mjs': Object.freeze({ tests: 11, assertions: 45 }),
+  'test/gate-static-coverage.test.mjs': Object.freeze({ tests: 11, assertions: 46 }),
+  'test/gate-test-floors.test.mjs': Object.freeze({ tests: 20, assertions: 89 }),
+  'test/gate-tarball-budget.test.mjs': Object.freeze({ tests: 8, assertions: 22 }),
+  'test/0.6.0-w5b-survivors.test.mjs': Object.freeze({ tests: 3, assertions: 15 }),
+  'test/0.6.0-w5b-verify-gates.test.mjs': Object.freeze({ tests: 5, assertions: 25 })
 })
 
 // Client-artifact caps in bytes (spec appendix A#16 and the C7/F-02 chunk split).
 //
 // Root-approved 0.6.0-W4 budget change (2026-12-08): once the ~290 KB terminal
 // vendor moved out of the first-screen bundle into an on-demand chunk, the
-// bundle cap was tightened from 1,258,291 B to 1,000,000 B (measured 843,375 B,
-// 156,625 B / 15.7% headroom) and the chunk got its own 320,000 B cap (measured
-// 292,054 B, 27,946 B / 8.7% headroom). The tightening is the point of the
-// change: the old cap would hide a bundle that silently regrew the vendor bytes.
-// These are reviewed budgets -- raising either number is a budget change in
-// review, never a "make verify green" edit -- and both literals are pinned by
-// `test/gate-client-chunk.test.mjs`. The aggregate `packages/client` copy still
-// inlines the vendor eagerly and keeps its own separate cap (see
+// bundle cap was tightened from 1,258,291 B to 1,000,000 B and the chunk got
+// its own 320,000 B cap. The tightening is the point of the change: the old cap
+// would hide a bundle that silently regrew the vendor bytes. Measured at the
+// Wave 5 closeout (2026-12-08): bundle 843,773 B (156,227 B / 15.6% headroom),
+// chunk 292,328 B (27,672 B / 8.6% headroom); when the W4 caps were set the
+// same pair measured 843,375 B / 156,625 B (15.7%) and 292,054 B / 27,946 B
+// (8.7%). These are reviewed budgets -- raising either number is a budget
+// change in review, never a "make verify green" edit -- and both literals are
+// pinned by `test/gate-client-chunk.test.mjs`. The aggregate `packages/client`
+// copy still inlines the vendor eagerly and keeps its own separate cap (see
 // `scripts/verify-package-budgets.mjs`).
-export const BUNDLE_LIMIT = 1_000_000 // ~976.6 KiB; measured 843,375 B -> 156,625 B headroom (15.7%)
-export const CHUNK_LIMIT = 320_000 // 312.5 KiB; measured 292,054 B -> 27,946 B headroom (8.7%)
+export const BUNDLE_LIMIT = 1_000_000 // ~976.6 KiB; measured 843,773 B -> 156,227 B headroom (15.6%)
+export const CHUNK_LIMIT = 320_000 // 312.5 KiB; measured 292,328 B -> 27,672 B headroom (8.6%)
 
 /** Thrown by a failing gate; the CLI wrapper turns it into `process.exitCode` so pipes flush. */
 class VerifyAbort extends Error {
@@ -119,7 +166,7 @@ class VerifyAbort extends Error {
 }
 
 /**
- * Parses the TAP trailer `node --test` writes (`# tests 2635`, `# pass 2634`,
+ * Parses the TAP trailer `node --test` writes (`# tests 2798`, `# pass 2797`,
  * `# skipped 1`, ...). Returns null when the trailer is missing, so the caller
  * fails loudly instead of reading "no tests" as a pass.
  * @param {string} tap
@@ -187,11 +234,73 @@ function countMatches(text, pattern) {
 }
 
 /**
+ * Removes comments from a test module so the corpus counts evidence in code,
+ * not prose. Commenting out every `assert.` line used to leave the assertion
+ * count unchanged (`\bassert\.` matched the comment text too), so gutting a
+ * test through its own comments kept the floor green (w5a-testmut E4).
+ *
+ * Conservative by design: whole-line `//` and `/* ... *\/` comments are dropped,
+ * a trailing `//` is cut only when it starts outside a string, and a line whose
+ * quote/template is still open at end of line is kept verbatim. Miscounting a
+ * comment as code would only weaken the floor by one assertion; removing code
+ * would be worse, so the fallback is always "keep the line".
+ */
+function stripTestComments(text) {
+  const kept = []
+  let inBlock = false
+  for (const raw of text.split('\n')) {
+    const trimmed = raw.trim()
+    if (inBlock) {
+      const close = trimmed.indexOf('*/')
+      if (close >= 0) {
+        inBlock = false
+        const rest = trimmed.slice(close + 2).trim()
+        if (rest) kept.push(rest)
+      }
+      continue
+    }
+    if (trimmed.startsWith('/*')) {
+      const close = trimmed.indexOf('*/', 2)
+      if (close < 0) {
+        inBlock = true
+        continue
+      }
+      const rest = trimmed.slice(close + 2).trim()
+      if (rest) kept.push(rest)
+      continue
+    }
+    if (trimmed.startsWith('//')) continue
+    let cut = -1
+    let quote = ''
+    for (let index = 0; index < raw.length; index += 1) {
+      const char = raw[index]
+      if (quote) {
+        if (char === '\\') index += 1
+        else if (char === quote) quote = ''
+        continue
+      }
+      if (char === "'" || char === '"' || char === '`') quote = char
+      else if (char === '/' && raw[index + 1] === '/') {
+        cut = index
+        break
+      }
+    }
+    if (quote) {
+      kept.push(raw)
+      continue
+    }
+    kept.push(cut >= 0 ? raw.slice(0, cut) : raw)
+  }
+  return kept.join('\n')
+}
+
+/**
  * Static floor data for the test corpus: every `.cjs`/`.mjs`/`.js` under
- * `test/` (the same set the suite glob runs), the number of `assert.` calls and
- * the number of static skip sites (`t.skip(`, `test.skip(`, `describe.skip(`,
- * `it.skip(`, `{ skip:`), outside the gate tests that fixture these shapes. A
- * cheap read of `test/`, no test re-run.
+ * `test/` (the same set the suite glob runs), per-file `test(`/`assert.` counts
+ * (comments stripped) for the required-file floor, and the number of static
+ * skip sites (`t.skip(`, `test.skip(`, `describe.skip(`, `it.skip(`, `{ skip:`),
+ * outside the gate tests that fixture these shapes. A cheap read of `test/`, no
+ * test re-run.
  * @param {{ root?: string }} [options]
  */
 export function measureTestCorpus({ root: scanRoot = root } = {}) {
@@ -213,18 +322,39 @@ export function measureTestCorpus({ root: scanRoot = root } = {}) {
   walk(testDir, '')
   let assertions = 0
   let staticSkipSites = 0
+  const perFile = {}
   for (const name of names) {
-    const text = readFileSync(path.join(testDir, name), 'utf8')
-    assertions += countMatches(text, /\bassert\./gu)
+    const source = readFileSync(path.join(testDir, name), 'utf8')
+    const code = stripTestComments(source)
+    const fileAssertions = countMatches(code, /\bassert\./gu)
+    assertions += fileAssertions
+    const relative = `test/${name}`
+    perFile[relative] = {
+      tests: countMatches(code, /^\s*test\s*\(/gmu),
+      assertions: fileAssertions
+    }
     // `test/gate-*.test.mjs` describes and fixtures these exact shapes on
     // purpose (that is how the counting is tested at all), so counting their
     // own text would double-count. A gate test that really skips still trips
     // the runtime skip cap in checkTestSummary().
     if (!/^gate-[^/]+\.test\.mjs$/u.test(path.basename(name))) {
-      staticSkipSites += countMatches(text, /\bt\.skip\(|\b(?:test|describe|it)\.skip\(|\{\s*skip:/gu)
+      staticSkipSites += countMatches(code, /\bt\.skip\(|\b(?:test|describe|it)\.skip\(|\{\s*skip:/gu)
     }
   }
-  return { files: names.length, assertions, staticSkipSites, names: names.map((name) => `test/${name}`) }
+  // A test file with zero assertions proves nothing; it is the "gutted into a
+  // green file" shape (w5a-testmut E3) the file/assertion floors cannot see
+  // because the file still counts.
+  const emptyFiles = Object.entries(perFile)
+    .filter(([, stats]) => stats.assertions === 0)
+    .map(([name]) => name)
+  return {
+    files: names.length,
+    assertions,
+    staticSkipSites,
+    emptyFiles,
+    perFile,
+    names: names.map((name) => `test/${name}`)
+  }
 }
 
 /**
@@ -246,11 +376,56 @@ export function checkTestCorpus(corpus, floors = TEST_FLOORS) {
         'assertions were removed. A red test must be fixed, not gutted into a green one.'
     )
   }
+  const emptyFiles = corpus.emptyFiles || []
+  if (emptyFiles.length > 0) {
+    const listed = emptyFiles.slice(0, 8).join(', ') + (emptyFiles.length > 8 ? ', …' : '')
+    problems.push(
+      `${emptyFiles.length} test file(s) contain no assertion at all (${listed}): a file with zero ` +
+        '`assert.` calls proves nothing. Give it assertions or delete it in the same change as the code it covered.'
+    )
+  }
   if (corpus.staticSkipSites > floors.staticSkipSites) {
     problems.push(
       `${corpus.staticSkipSites} static skip site(s) (t.skip / test.skip / { skip: ... }), over the ${floors.staticSkipSites} cap: ` +
         'fix the tests instead of skipping them.'
     )
+  }
+  return problems
+}
+
+/**
+ * Per-file floors for the required regression files: existence, a minimum test
+ * count and a minimum assertion count (both measured, comments stripped). This
+ * is the layer the aggregate floors miss: with 20 spare files, deleting one
+ * suite whole stayed green (w5a-testmut E1/E2).
+ * @param {ReturnType<typeof measureTestCorpus>} corpus
+ * @param {typeof REQUIRED_TEST_FILES} required
+ * @returns {string[]}
+ */
+export function checkRequiredTestFiles(corpus, required = REQUIRED_TEST_FILES) {
+  const problems = []
+  const perFile = corpus?.perFile || {}
+  for (const [name, floor] of Object.entries(required)) {
+    const stats = perFile[name]
+    if (!stats) {
+      problems.push(
+        `${name} is missing: it is a required regression file. Restore it (and its cases) instead of ` +
+          'deleting it; removing a requirement is a reviewed gate change in scripts/verify.mjs.'
+      )
+      continue
+    }
+    if (stats.tests < floor.tests) {
+      problems.push(
+        `${name} has ${stats.tests} test(s), below its pinned floor of ${floor.tests}: the file was gutted ` +
+          'or its cases were commented out. Fix the failures instead of shrinking the regression file.'
+      )
+    }
+    if (stats.assertions < floor.assertions) {
+      problems.push(
+        `${name} has ${stats.assertions} assertion(s), below its pinned floor of ${floor.assertions}: ` +
+          'assertions were removed or commented out. A red test must be fixed, not gutted.'
+      )
+    }
   }
   return problems
 }
@@ -330,6 +505,77 @@ function readCommittedArtifact(file, label) {
   } catch {
     fail(`${label} is missing: it is a committed build artifact. Run \`npm run build:client\` and commit the generated file.`)
   }
+}
+
+/** Reads a file, or null when it is missing (a failed build may leave it unwritten). */
+function readArtifactBytes(file) {
+  try {
+    return readFileSync(file)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Restores the committed bytes of both client artifacts. The client build
+ * writes `lib/client.js` BEFORE it renders/validates the on-demand chunk
+ * (w5a-chunk F2 / w5a-buildstrip B2), so a build that fails on the chunk leaves
+ * the working tree with a new bundle and a stale (or missing) chunk. The gate
+ * promises not to dirty the tree, so every failure path restores first.
+ *
+ * @param {{ bundlePath: string, chunkPath: string, committed: { bundle: Buffer|string, chunk?: Buffer|string|null } }} artifacts
+ */
+export function restoreClientArtifacts({ bundlePath, chunkPath, committed }) {
+  const currentBundle = readArtifactBytes(bundlePath)
+  if (currentBundle === null || !sameArtifactBytes(currentBundle, committed.bundle)) {
+    writeFileSync(bundlePath, committed.bundle)
+  }
+  if (committed.chunk === null || committed.chunk === undefined) return
+  const currentChunk = readArtifactBytes(chunkPath)
+  if (currentChunk === null || !sameArtifactBytes(currentChunk, committed.chunk)) {
+    writeFileSync(chunkPath, committed.chunk)
+  }
+}
+
+/**
+ * Runs the client build in-process and restores the committed artifacts when it
+ * throws. In-process so the return value exposes which artifacts the build
+ * actually emitted (see `rebuiltClientChunk`). `build` is injectable so the
+ * gate test can drive the failure path with a fixture instead of a real build.
+ *
+ * @param {{
+ *   bundlePath: string,
+ *   chunkPath: string,
+ *   committed: { bundle: Buffer|string, chunk?: Buffer|string|null },
+ *   build?: () => { chunks?: { output?: string }[] }
+ * }} options
+ */
+export function rebuildClientArtifacts({ bundlePath, chunkPath, committed, build = buildClientBundle }) {
+  try {
+    return build()
+  } catch (error) {
+    restoreClientArtifacts({ bundlePath, chunkPath, committed })
+    throw error
+  }
+}
+
+/**
+ * The rebuilt chunk bytes, or `null` when the build stopped emitting the chunk.
+ * `checkClientArtifactFreshness()` treats `rebuilt.chunk === null` as "the build
+ * did not regenerate it"; reading the file off disk unconditionally could only
+ * compare the old committed chunk with itself, so that red path existed only in
+ * unit tests and never in the CLI (w5a-chunk F4). The build's return value is
+ * the source of truth for emission; the bytes still come from the written file.
+ *
+ * @param {{ chunks?: { output?: string }[] } | null | undefined} built
+ * @param {string} chunkPath
+ * @returns {Buffer | null}
+ */
+export function rebuiltClientChunk(built, chunkPath) {
+  const target = path.resolve(chunkPath)
+  const emitted = Array.isArray(built?.chunks)
+    && built.chunks.some((artifact) => artifact && artifact.output && path.resolve(artifact.output) === target)
+  return emitted ? readFileSync(chunkPath) : null
 }
 
 /**
@@ -415,22 +661,36 @@ export async function main() {
   // tree (~55 s measured; slower under concurrent load) and would mask it. The
   // build regenerates the bundle and the on-demand terminal chunk in place;
   // either one coming out different proves the committed artifact was stale,
-  // so both are restored before the run fails.
+  // so both are restored before the run fails. The build itself writes the
+  // bundle before it validates the chunk, so a *failed* build is rolled back
+  // too: the gate must never leave a half-updated pair in the working tree.
   const bundlePath = path.join(root, 'lib', 'client.js')
   const chunkPath = path.join(root, 'lib', 'client.xterm.js')
   const committedBundle = readCommittedArtifact(bundlePath, 'lib/client.js')
   const committedChunk = readCommittedArtifact(chunkPath, 'lib/client.xterm.js')
-  run('build: regenerating the client bundle', process.execPath, ['scripts/build-client.mjs'])
+  process.stdout.write('\nbuild: regenerating the client bundle and its on-demand chunk\n')
+  let built
+  try {
+    built = rebuildClientArtifacts({
+      bundlePath,
+      chunkPath,
+      committed: { bundle: committedBundle, chunk: committedChunk }
+    })
+  } catch (error) {
+    fail(
+      `the client build failed (${error?.message || error}). The committed client artifacts were restored; ` +
+        'fix the build error and run `npm run build:client` to rebuild them.'
+    )
+  }
   const rebuiltBundle = readFileSync(bundlePath)
-  const rebuiltChunk = readFileSync(chunkPath)
+  const rebuiltChunk = rebuiltClientChunk(built, chunkPath)
   const freshness = checkClientArtifactFreshness({
     committed: { bundle: committedBundle, chunk: committedChunk },
     rebuilt: { bundle: rebuiltBundle, chunk: rebuiltChunk }
   })
   if (!freshness.ok) {
     // Restore the committed bytes so the working tree is untouched by the gate.
-    if (!sameArtifactBytes(rebuiltBundle, committedBundle)) writeFileSync(bundlePath, committedBundle)
-    if (!sameArtifactBytes(rebuiltChunk, committedChunk)) writeFileSync(chunkPath, committedChunk)
+    restoreClientArtifacts({ bundlePath, chunkPath, committed: { bundle: committedBundle, chunk: committedChunk } })
     fail(freshness.problems.join('\n  '))
   }
   console.log('client artifacts: up to date (lib/client.js, lib/client.xterm.js)')
@@ -475,14 +735,17 @@ export async function main() {
 
   // Corpus floors (audit fake-green): a cheap static read of `test/` so a
   // shrunken corpus fails before the slow suite, and so file/assertion/skip
-  // counts are checked without re-running anything. The runtime floors are
-  // checked in runTestSuite() from that same run's TAP trailer.
+  // counts are checked without re-running anything. The required-file floors
+  // are the per-file layer: one deleted/gutted regression suite stays under the
+  // aggregate numbers, so the named files are pinned independently. The runtime
+  // floors are checked in runTestSuite() from that same run's TAP trailer.
   const corpus = measureTestCorpus()
-  const corpusProblems = checkTestCorpus(corpus, TEST_FLOORS)
+  const corpusProblems = [...checkTestCorpus(corpus, TEST_FLOORS), ...checkRequiredTestFiles(corpus, REQUIRED_TEST_FILES)]
   if (corpusProblems.length > 0) fail(corpusProblems.join('\n'))
   console.log(
     `test corpus: ${corpus.files} file(s) (floor ${TEST_FLOORS.files}), ${corpus.assertions} assertion(s) ` +
-      `(floor ${TEST_FLOORS.assertions}), ${corpus.staticSkipSites} static skip site(s) (cap ${TEST_FLOORS.staticSkipSites})`
+      `(floor ${TEST_FLOORS.assertions}), ${corpus.staticSkipSites} static skip site(s) (cap ${TEST_FLOORS.staticSkipSites}), ` +
+      `${Object.keys(REQUIRED_TEST_FILES).length} required file(s) at their per-file floors`
   )
 
   await runTestSuite()

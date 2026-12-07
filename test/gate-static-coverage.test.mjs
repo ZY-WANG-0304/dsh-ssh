@@ -258,7 +258,10 @@ test('verify.mjs runs the cheap freshness gates before the test suite', () => {
     return index
   }
   const checkAt = at("run('check: parsing every shipped module'")
-  const buildAt = at("run('build: regenerating the client bundle'")
+  // The client artifacts gate rebuilds in-process (`build()` import) so it can
+  // tell "the build stopped emitting the chunk" from "the stale committed chunk
+  // is still on disk" (w5a-chunk F4); it is still the first artifact step.
+  const buildAt = at('built = rebuildClientArtifacts({')
   const stylesAt = at("run('styles: every class the client builds has a rule'")
   const fireAt = at("run('fire-and-forget: every detached call handles its rejection'")
   const timersAt = at("run('timers: every timer/observer/listener has a disposer'")
@@ -266,6 +269,10 @@ test('verify.mjs runs the cheap freshness gates before the test suite', () => {
   // test-count floors, see test/gate-test-floors.test.mjs), not a `run()` call.
   const testsAt = at('await runTestSuite()')
   assert.ok(checkAt < buildAt, 'syntax check first')
+  assert.ok(
+    source.includes('restoreClientArtifacts('),
+    'a stale artifact or a failed build must restore the committed pair (never leave a half-updated tree)'
+  )
   for (const [name, index] of [['build', buildAt], ['styles', stylesAt], ['fire-and-forget', fireAt], ['timers', timersAt]]) {
     assert.ok(index < testsAt, `${name} must fail before the ~1.5-minute suite runs`)
   }

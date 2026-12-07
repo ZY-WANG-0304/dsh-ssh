@@ -397,7 +397,15 @@ export const PATTERNS = [
   // (lib/ssh.js, the「测试连接」failure) was claimed as a file-panel error and
   // got the file-panel hint / next step. Credential wording has its own domain;
   // it stays raw here and is classified by the credential producers instead.
-  [/(?<![私钥密钥凭据凭证证书])(?<![私钥密钥凭据凭证] )(?<!private key )(?<!private-key )(?<!key )(?<!credential )(?:文件|file)[^。.]{0,24}(?:不存在|不可读|找不到|丢失|does not exist|is missing|not found|unreadable)/iu, 'file-missing'],
+  // 0.6.0 Wave 5B P3: the guards are whole two-character words, never single
+  // characters. The old class `[私钥密钥凭据凭证证书]` read one character back,
+  // so the「据」inside 数据 / 证据 and the「书」inside 说明书 blocked ordinary file
+  // sentences too (数据文件不存在 / 证据文件不存在 lost the code). Word-length
+  // lookbehinds keep the credential domain out while giving the panel domain its
+  // own words back; the space-separated spellings (私钥 文件) are guarded the
+  // same way. `data file not found` / `evidence file not found` were already
+  // classified and stay that way.
+  [/(?<!私钥)(?<!密钥)(?<!凭据)(?<!凭证)(?<!证书)(?<!私钥 )(?<!密钥 )(?<!凭据 )(?<!凭证 )(?<!证书 )(?<!private key )(?<!private-key )(?<!key )(?<!credential )(?:文件|file)[^。.]{0,24}(?:不存在|不可读|找不到|丢失|does not exist|is missing|not found|unreadable)/iu, 'file-missing'],
   [/(?:该路径|这个路径|路径|path)[^。.]{0,8}(?:是目录|is a directory)|EISDIR/iu, 'file-is-directory'],
   [/(?:编辑会话|edit session)[^。.]{0,24}(?:不存在|已结束|已过期|结束|not found|not exist|has ended|expired)/iu, 'edit-not-found'],
   [/EACCES|permission denied|权限不够/iu, 'runtime-permission'],

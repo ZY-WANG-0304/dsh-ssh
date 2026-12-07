@@ -24,7 +24,7 @@
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,7 +33,10 @@ import {
   BUNDLE_LIMIT,
   CHUNK_LIMIT,
   checkClientArtifactFreshness,
-  checkClientArtifactSizes
+  checkClientArtifactSizes,
+  rebuildClientArtifacts,
+  rebuiltClientChunk,
+  restoreClientArtifacts
 } from '../scripts/verify.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -147,6 +150,86 @@ test('the real client artifacts are committed and under their caps', () => {
 
 // ── 3. red paths: stale chunk, oversized artifact ──────────────────────────
 
+test('the gate compares the post-build artifacts (rebuiltChunk) with the committed bytes', () => {
+  // Pin the DATA FLOW, not just the call text: the predicate must be fed the bytes
+  // the just-run build wrote back from disk. Swapping `rebuiltChunk` for
+  // `committedChunk` (w5a-chunk F3 mutation C4) kept the old text-match test green,
+  // so the chunk freshness half of the gate could be silently disabled.
+  //
+  // 1. The data-flow helpers verify.mjs exports are exercised directly:
+  //    `rebuiltClientChunk()` reads the chunk file the build reported as emitted,
+  //    and returns null when the build stopped emitting it (w5a F4: the CLI must
+  //    not read a stale committed file and compare it with itself).
+  assert.equal(rebuiltClientChunk(null, CHUNK), null)
+  assert.equal(rebuiltClientChunk({ chunks: [] }, CHUNK), null)
+  const flowDir = tempDir('dsh-gate-dataflow-')
+  const flowChunk = join(flowDir, 'client.xterm.js')
+  const flowBundle = join(flowDir, 'client.js')
+  writeFileSync(flowChunk, 'fresh chunk bytes')
+  writeFileSync(flowBundle, 'fresh bundle bytes')
+  assert.equal(String(rebuiltClientChunk({ chunks: [{ output: flowChunk }] }, flowChunk)), 'fresh chunk bytes')
+  assert.equal(rebuiltClientChunk({ chunks: [{ output: join(flowDir, 'other.js') }] }, flowChunk), null)
+
+  // 2. Rebuild + rollback: a failing build restores the committed pair instead of
+  //    leaving a half-updated tree (w5a F2/B2), then rethrows.
+  const committedFiles = { bundle: Buffer.from('committed bundle'), chunk: Buffer.from('committed chunk') }
+  assert.throws(
+    () => rebuildClientArtifacts({
+      bundlePath: flowBundle,
+      chunkPath: flowChunk,
+      committed: committedFiles,
+      build: () => { throw new Error('bad chunk fixture') }
+    }),
+    /bad chunk fixture/u
+  )
+  assert.equal(String(readFileSync(flowBundle)), 'committed bundle')
+  assert.equal(String(readFileSync(flowChunk)), 'committed chunk')
+  restoreClientArtifacts({ bundlePath: flowBundle, chunkPath: flowChunk, committed: committedFiles })
+  assert.equal(String(readFileSync(flowBundle)), 'committed bundle')
+  assert.equal(String(readFileSync(flowChunk)), 'committed chunk')
+
+  // 3. The CLI wiring: rebuilt bundle/chunk are read after the build ran and the
+  //    freshness predicate gets those `rebuilt` values; a failed build is rolled
+  //    back. (Formatted with \s* so the gate can keep being refactored.)
+  assert.match(VERIFY_SOURCE, /rebuildClientArtifacts\(/u)
+  assert.match(VERIFY_SOURCE, /const rebuiltBundle = readFileSync\(bundlePath\)/u)
+  assert.match(VERIFY_SOURCE, /rebuiltChunk\s*=\s*rebuiltClientChunk\(\s*built\s*,\s*chunkPath\s*\)/u)
+  assert.match(VERIFY_SOURCE, /rebuilt:\s*\{\s*bundle:\s*rebuiltBundle,\s*chunk:\s*rebuiltChunk\s*\}/u)
+  assert.match(VERIFY_SOURCE, /restoreClientArtifacts\(\{\s*bundlePath,\s*chunkPath,\s*committed:/u)
+
+  // 4. Behavioural half through the same predicate: committed artifacts vs a fresh
+  //    build are green, and a one-byte-different committed chunk is red.
+  const fresh = build({ output: join(tempDir('dsh-gate-fresh-'), 'client.js'), log: false })
+  const rebuilt = {
+    bundle: readFileSync(fresh.output),
+    chunk: rebuiltClientChunk(fresh, fresh.chunk.output)
+  }
+  assert.notEqual(rebuilt.chunk, null, 'the fresh build must report its emitted chunk')
+  const green = checkClientArtifactFreshness({
+    committed: { bundle: readFileSync(BUNDLE), chunk: readFileSync(CHUNK) },
+    rebuilt
+  })
+  assert.deepEqual(green.problems, [])
+  const staleCommitted = Buffer.from(readFileSync(CHUNK))
+  staleCommitted[0] ^= 0x01
+  const red = checkClientArtifactFreshness({
+    committed: { bundle: readFileSync(BUNDLE), chunk: staleCommitted },
+    rebuilt
+  })
+  assert.equal(red.ok, false)
+  assert.deepEqual(red.problems, [
+    'lib/client.xterm.js was stale (the build changed it). Run `npm run build:client` and commit the chunk.'
+  ])
+  // A build that stopped emitting the chunk is a distinct failure through the
+  // same data flow (rebuilt.chunk === null).
+  const notEmitted = checkClientArtifactFreshness({
+    committed: { bundle: readFileSync(BUNDLE), chunk: readFileSync(CHUNK) },
+    rebuilt: { bundle: rebuilt.bundle, chunk: rebuiltClientChunk({ chunks: [] }, CHUNK) }
+  })
+  assert.equal(notEmitted.ok, false)
+  assert.match(notEmitted.problems[0], /did not regenerate lib\/client\.xterm\.js/u)
+})
+
 test('a stale chunk is a red gate naming the rebuild command (and so is a stale bundle)', () => {
   const green = checkClientArtifactFreshness({
     committed: { bundle: 'bundle-bytes', chunk: 'chunk-bytes' },
@@ -218,6 +301,81 @@ test('one byte over either cap fails; exactly at the cap passes', () => {
   assert.deepEqual(chunkOnly.problems, [
     `lib/client.xterm.js is ${PINNED_CAPS.chunk + 1} B, over the ${PINNED_CAPS.chunk} B cap by 1 B`
   ])
+})
+
+// ── 3b. @vendor-chunk fail-closed: a bad marker never touches the artifacts ──
+//
+// w5a-chunk F3-C5: none of these error branches had a direct test, so deleting
+// the validation kept the suite green. Every case builds fixture parts into a
+// temp directory (the real `lib/client` tree is never read for these) and asserts
+// the fail-closed property AND the write ordering: no output file may exist after
+// a failed build (w5a-chunk F2 / w5a-buildstrip B2).
+
+/** A parts fixture directory; returns { parts, output }. */
+function chunkFixtureDir(files) {
+  const root = tempDir('dsh-chunk-fixture-')
+  const parts = join(root, 'parts')
+  const out = join(root, 'out')
+  mkdirSync(parts)
+  mkdirSync(out)
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(parts, name), text)
+  return { parts, output: join(out, 'client.js') }
+}
+
+/** The bundle + chunk files a fixture build would have written into `output`'s dir. */
+function emittedPaths(output) {
+  return [output, join(dirname(output), 'client.xterm.js')]
+}
+
+test('a @vendor-chunk marker with an illegal file name fails before anything is written', () => {
+  const { parts, output } = chunkFixtureDir({
+    '10-bad.js': '// part: 10-bad -- fixture\n// @vendor-chunk: ../evil.js\n'
+  })
+  assert.throws(
+    () => build({ output, log: false, dir: parts }),
+    /is not a client\.<name>\.js chunk file name/u
+  )
+  for (const file of emittedPaths(output)) assert.equal(existsSync(file), false, `${file} must not exist after a failed build`)
+})
+
+test('two parts claiming the same chunk fail before anything is written', () => {
+  const { parts, output } = chunkFixtureDir({
+    '10-first.js': '// part: 10-first -- fixture\n// @vendor-chunk: client.xterm.js\n// @vendor: @xterm/xterm lib/xterm.js as __vendorFirst\n',
+    '20-second.js': '// part: 20-second -- fixture\n// @vendor-chunk: client.xterm.js\n// @vendor: @xterm/xterm lib/xterm.js as __vendorSecond\n'
+  })
+  assert.throws(
+    () => build({ output, log: false, dir: parts }),
+    /chunk client\.xterm\.js is already built from lib\/client\/10-first\.js/u
+  )
+  for (const file of emittedPaths(output)) assert.equal(existsSync(file), false)
+})
+
+test('a chunk marker with no following @vendor marker fails before anything is written', () => {
+  const { parts, output } = chunkFixtureDir({
+    '10-orphan.js': '// part: 10-orphan -- fixture\n// @vendor-chunk: client.xterm.js\nconst orphan = 1\n'
+  })
+  assert.throws(
+    () => build({ output, log: false, dir: parts }),
+    /has no following "\/\/ @vendor:" marker/u
+  )
+  for (const file of emittedPaths(output)) assert.equal(existsSync(file), false)
+})
+
+test('a marker placed after the @vendor lines fails before the bundle is written (F2 write order)', () => {
+  // The bundle renders and parses fine in this shape; the OLD builder had already
+  // written lib/client.js by the time it discovered the empty chunk group (w5a
+  // F2). Two-phase render/validate/write must leave both artifacts untouched.
+  const { parts, output } = chunkFixtureDir({
+    '10-vendor-then-marker.js':
+      '// part: 10-vendor-then-marker -- fixture\n' +
+      '// @vendor: @xterm/xterm lib/xterm.js as __vendorXterm\n' +
+      '// @vendor-chunk: client.xterm.js\n'
+  })
+  assert.throws(
+    () => build({ output, log: false, dir: parts }),
+    /has no following "\/\/ @vendor:" marker/u
+  )
+  for (const file of emittedPaths(output)) assert.equal(existsSync(file), false)
 })
 
 // ── 4. wiring: verify.mjs runs both checks before the package gates ─────────

@@ -171,3 +171,33 @@ test('FG-2: the poll timer of a live report is unref-ed as well', () => {
   poller.dispose()
   assert.equal(clock.pending, 0)
 })
+
+// ── FG-2b: only one expiry timer may exist at a time (duplicate-arm guard) ──
+
+test('FG-2: repeated reports keep exactly one expiry timer armed (no duplicate arm)', async () => {
+  const clock = createClock()
+  // Hidden with hidden polling off: setVisibility() creates ONLY the expiry
+  // timer, so any second timer is a duplicate arm.
+  const { poller, polls } = createPoller(clock, { hiddenPolling: () => false })
+  poller.setVisibility({ clientId: 'window-a', mounted: true, visible: false })
+  assert.equal(clock.pending, 1, 'a stopped poller arms exactly the independent expiry timer')
+  assert.equal(clock.created.length, 1)
+
+  // A live client re-reports on every heartbeat/snapshot; the same window and a
+  // second window must reuse the armed expiry timer instead of arming another
+  // one. Without the `pruneTimer !== null` guard every report adds a pending
+  // timer (w5a-testmut M50) -- one-shot reports then keep re-arming forever.
+  poller.setVisibility({ clientId: 'window-a', mounted: true, visible: false })
+  poller.setVisibility({ clientId: 'window-b', mounted: true, visible: false })
+  assert.equal(clock.created.length, 1, 'repeated reports must not arm a second expiry timer')
+  assert.equal(clock.pending, 1, 'exactly one expiry timer stays pending')
+  assert.equal(poller.state().clients, 2, 'both reports are still tracked')
+
+  // The single timer expires both reports and leaves nothing armed behind it.
+  await clock.advance(TTL + 1_000)
+  assert.equal(clock.pending, 0, 'the one expiry timer fired and did not reschedule for stale reports')
+  assert.equal(poller.state().clients, 0)
+  assert.equal(polls.length, 0, 'an expiry-only window never polls')
+  poller.dispose()
+  assert.equal(clock.pending, 0)
+})

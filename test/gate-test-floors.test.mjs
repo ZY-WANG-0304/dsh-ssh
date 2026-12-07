@@ -23,10 +23,12 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  checkRequiredTestFiles,
   checkTestCorpus,
   checkTestSummary,
   measureTestCorpus,
   parseTestSummary,
+  REQUIRED_TEST_FILES,
   TEST_FLOORS
 } from '../scripts/verify.mjs'
 import { collectFiles, gateTestFiles, repoRoot } from '../scripts/check.mjs'
@@ -138,23 +140,80 @@ test('measureTestCorpus counts files, assertions and every static skip shape', (
     'a.test.mjs': [
       "import test from 'node:test'",
       "import assert from 'node:assert/strict'",
+      "// assert.equal(0, 1) -- a commented-out assertion proves nothing",
       "test('a', () => { assert.equal(1, 1) })",
       "test('b', { skip: true }, () => {})",
       "test.skip('c', () => {})",
       "describe.skip('d', () => {})",
       "const helper = () => t.skip('e')",
+      '/*',
+      "assert.equal(1, 2) -- a block-commented assertion proves nothing",
+      '*/',
       ''
     ].join('\n'),
     'nested/b.test.mjs': 'assert.ok(true)\nassert.deepEqual([], [])\n',
     'c.test.cjs': "'use strict'\n",
+    'd.test.mjs': "test('empty', () => {})\n",
     'notes.txt': 'not a test module'
   })
   const corpus = measureTestCorpus({ root })
-  assert.equal(corpus.files, 3)
+  assert.equal(corpus.files, 4)
+  // Only code counts: the line- and block-commented assertions are stripped
+  // (w5a-testmut E4; the old count matched the comment text too).
   assert.equal(corpus.assertions, 3)
   // one `{ skip: true }` + test.skip + describe.skip + t.skip
   assert.equal(corpus.staticSkipSites, 4)
-  assert.deepEqual(corpus.names, ['test/a.test.mjs', 'test/c.test.cjs', 'test/nested/b.test.mjs'])
+  assert.deepEqual(corpus.names, ['test/a.test.mjs', 'test/c.test.cjs', 'test/d.test.mjs', 'test/nested/b.test.mjs'])
+  // Per-file stats feed the required-file floors: test declarations at line
+  // start, assertions with comments stripped.
+  assert.deepEqual(corpus.perFile['test/a.test.mjs'], { tests: 2, assertions: 1 })
+  assert.deepEqual(corpus.perFile['test/nested/b.test.mjs'], { tests: 0, assertions: 2 })
+  // A file with zero assertions can never prove anything; it is reported
+  // instead of silently counting toward the file floor (the gutted-file shape).
+  assert.deepEqual(corpus.emptyFiles, ['test/c.test.cjs', 'test/d.test.mjs'])
+})
+
+test('measureTestCorpus strips comments before counting assertions and skip sites', () => {
+  const root = fixtureTestDir({
+    'commented.test.mjs': [
+      "// assert.equal(1, 1)",
+      '// test.skip(\'fake\', () => {})',
+      '/*',
+      "assert.equal(1, 1)",
+      '*/',
+      "test('live', () => { assert.equal(2, 2) }) // assert.equal(3, 3)",
+      ''
+    ].join('\n')
+  })
+  const corpus = measureTestCorpus({ root })
+  // One live assertion; the trailing comment, the whole-line comment and the
+  // block comment do not count.
+  assert.equal(corpus.assertions, 1)
+  assert.equal(corpus.staticSkipSites, 0)
+  assert.deepEqual(corpus.perFile['test/commented.test.mjs'], { tests: 1, assertions: 1 })
+  assert.deepEqual(corpus.emptyFiles, [])
+})
+
+test('checkTestCorpus rejects an assertion-free test file (the gutted-file shape)', () => {
+  const problems = checkTestCorpus({
+    files: TEST_FLOORS.files + 1,
+    assertions: TEST_FLOORS.assertions + 1,
+    staticSkipSites: 0,
+    emptyFiles: ['test/gutted.test.mjs', 'test/also-empty.test.mjs']
+  })
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /2 test file\(s\) contain no assertion at all/u)
+  assert.match(problems[0], /test\/gutted\.test\.mjs/u)
+  // Duplicate files do not mask the problem: the live corpus has none today.
+  assert.deepEqual(
+    checkTestCorpus({
+      files: TEST_FLOORS.files,
+      assertions: TEST_FLOORS.assertions,
+      staticSkipSites: 0,
+      emptyFiles: []
+    }),
+    []
+  )
 })
 
 test('checkTestCorpus reports each floor separately', () => {
@@ -199,6 +258,96 @@ test('the floor numbers are pinned: lowering one is a reviewable gate change', (
   assert.ok(Object.isFrozen(TEST_FLOORS), 'TEST_FLOORS must stay frozen')
 })
 
+// ── per-file floors: one deleted/gutted regression suite is not "overall fine" ──
+
+// Literal duplicate of `REQUIRED_TEST_FILES` in scripts/verify.mjs. The two
+// copies are deliberate: a single-point edit that drops a file (or lowers its
+// floor) from just one of them goes red here or in verify's corpus step, so
+// removing a requirement is a visible, reviewable gate change; updating both is
+// the only way through (w5a-testmut E1/E2/E3/E7/E8).
+const PINNED_REQUIRED_TEST_FILES = {
+  'test/0.6.0-security-static-gate.test.mjs': { tests: 5, assertions: 25 },
+  'test/0.6.0-w4-origin-fence.test.mjs': { tests: 13, assertions: 63 },
+  'test/0.6.0-w4-splitsec.test.mjs': { tests: 12, assertions: 81 },
+  'test/0.6.0-w4-quick-signature.test.mjs': { tests: 5, assertions: 29 },
+  'test/0.6.0-w4-prune-timer.test.mjs': { tests: 4, assertions: 31 },
+  'test/0.6.0-w4-journal-race.test.mjs': { tests: 2, assertions: 8 },
+  'test/0.6.0-w4-errors-pattern.test.mjs': { tests: 3, assertions: 17 },
+  'test/0.6.0-w4-batchmv-adversarial.test.mjs': { tests: 7, assertions: 46 },
+  'test/gate-classes-reverse.test.mjs': { tests: 11, assertions: 44 },
+  'test/gate-client-chunk.test.mjs': { tests: 12, assertions: 66 },
+  'test/gate-package-freshness.test.mjs': { tests: 1, assertions: 6 },
+  'test/gate-package-size.test.mjs': { tests: 11, assertions: 45 },
+  'test/gate-static-coverage.test.mjs': { tests: 11, assertions: 46 },
+  'test/gate-test-floors.test.mjs': { tests: 20, assertions: 89 },
+  'test/gate-tarball-budget.test.mjs': { tests: 8, assertions: 22 },
+  'test/0.6.0-w5b-survivors.test.mjs': { tests: 3, assertions: 15 },
+  'test/0.6.0-w5b-verify-gates.test.mjs': { tests: 5, assertions: 25 }
+}
+
+test('the required regression files are pinned: deleting or gutting one is a reviewable gate change', () => {
+  assert.deepEqual(REQUIRED_TEST_FILES, PINNED_REQUIRED_TEST_FILES)
+  assert.ok(Object.isFrozen(REQUIRED_TEST_FILES), 'REQUIRED_TEST_FILES must stay frozen')
+  // The Wave 4 suites and every gate test must be in the table, not just some.
+  for (const name of REQUIRED_GATE_TESTS) {
+    assert.ok(`test/${name}` in REQUIRED_TEST_FILES, `gate test test/${name} must be a required file`)
+  }
+  for (const name of ['origin-fence', 'splitsec', 'quick-signature', 'prune-timer', 'journal-race', 'errors-pattern', 'batchmv-adversarial']) {
+    assert.ok(`test/0.6.0-w4-${name}.test.mjs` in REQUIRED_TEST_FILES, `Wave 4 suite ${name} must be a required file`)
+  }
+  // Deleting any one of them from the table is exactly the edit this pin stops.
+  for (const name of Object.keys(PINNED_REQUIRED_TEST_FILES)) {
+    const without = { ...REQUIRED_TEST_FILES }
+    delete without[name]
+    assert.notDeepEqual(without, PINNED_REQUIRED_TEST_FILES, `dropping ${name} from the required list must be visible`)
+  }
+})
+
+test('checkRequiredTestFiles turns a missing, gutted or commented-out file red', () => {
+  const required = { 'test/required.test.mjs': { tests: 3, assertions: 8 } }
+  const healthy = { perFile: { 'test/required.test.mjs': { tests: 3, assertions: 8 } } }
+  assert.deepEqual(checkRequiredTestFiles(healthy, required), [])
+
+  const missing = checkRequiredTestFiles({ perFile: {} }, required)
+  assert.equal(missing.length, 1)
+  assert.match(missing[0], /test\/required\.test\.mjs is missing/u)
+  assert.match(missing[0], /required regression file/u)
+
+  // A gutted file (one smoke test left) is two independent problems.
+  const gutted = checkRequiredTestFiles({ perFile: { 'test/required.test.mjs': { tests: 1, assertions: 2 } } }, required)
+  assert.equal(gutted.length, 2)
+  assert.match(gutted[0], /has 1 test\(s\), below its pinned floor of 3/u)
+  assert.match(gutted[1], /has 2 assertion\(s\), below its pinned floor of 8/u)
+
+  // Commenting the assertions out counts as removing them (measureTestCorpus
+  // strips comments first, so the numbers really drop).
+  const commentedRoot = fixtureTestDir({
+    'required.test.mjs': [
+      "test('a', () => {})",
+      "test('b', () => {})",
+      "test('c', () => {})",
+      "// assert.equal(1, 1)",
+      '// assert.equal(2, 2)',
+      ''
+    ].join('\n')
+  })
+  const commented = measureTestCorpus({ root: commentedRoot })
+  const problems = checkRequiredTestFiles(commented, required)
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /has 3 test\(s\).*below its pinned floor of 8|has 0 assertion\(s\), below its pinned floor of 8/u)
+  assert.match(problems[0], /below its pinned floor of 8/u)
+})
+
+test('the live corpus meets every required-file floor', () => {
+  const corpus = measureTestCorpus()
+  assert.deepEqual(checkRequiredTestFiles(corpus, REQUIRED_TEST_FILES), [])
+  // The files really exist in the measured corpus, not just in the table.
+  for (const name of Object.keys(REQUIRED_TEST_FILES)) {
+    assert.ok(corpus.perFile[name], `${name} must exist and be measured`)
+    assert.ok(corpus.perFile[name].assertions > 0, `${name} must keep at least one assertion`)
+  }
+})
+
 // ── wiring: verify.mjs runs the corpus step, then the TAP-checked suite ────
 
 test('verify.mjs enforces the corpus floors before the suite and the TAP floors after it', () => {
@@ -215,6 +364,14 @@ test('verify.mjs enforces the corpus floors before the suite and the TAP floors 
   assert.doesNotMatch(VERIFY_SOURCE, /run\('test: unit and regression suite'/u, 'the old exit-code-only suite step must stay gone')
   assert.ok(VERIFY_SOURCE.includes('measureTestCorpus()'), 'main() must measure the static corpus')
   assert.ok(VERIFY_SOURCE.includes('checkTestCorpus(corpus, TEST_FLOORS)'), 'main() must enforce the static floors')
+  assert.ok(
+    VERIFY_SOURCE.includes('checkRequiredTestFiles(corpus, REQUIRED_TEST_FILES)'),
+    'main() must enforce the per-file floors too (one gutted suite stays under the aggregate floors)'
+  )
+  assert.ok(
+    at('checkRequiredTestFiles(corpus, REQUIRED_TEST_FILES)') < at('await runTestSuite()'),
+    'the per-file floors are static and must fail before the slow suite'
+  )
   assert.ok(VERIFY_SOURCE.includes('parseTestSummary(tap)'), 'the suite step must parse its own TAP trailer')
   assert.ok(VERIFY_SOURCE.includes('checkTestSummary(summary, TEST_FLOORS)'), 'the suite step must enforce the TAP floors')
   assert.ok(at('measureTestCorpus()') < at('await runTestSuite()'), 'the cheap corpus floor must fail before the slow suite')

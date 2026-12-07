@@ -37,9 +37,9 @@ function commas(value) {
 
 /**
  * Hard caps for the split-package bundles, in bytes. Committed-artifact sizes
- * measured under `iter/0.6.0` after the W4 B1 rule-level stylesheet-trim fix
- * (2026-12-08); the headroom column is `cap - size`, which is what a normal
- * client growth spurt can spend:
+ * measured under `iter/0.6.0` at the Wave 5 closeout (2026-12-08, after the W4
+ * B1 rule-level stylesheet-trim fix); the headroom column is `cap - size`,
+ * which is what a normal client growth spurt can spend:
  *   files    190,592 B / 196,608 B -> 6,016 B (3.06%) -- the tightest package
  *            (the pre-trim verbatim copy was 229,699 B; F-01 brought it to
  *            182,925 B, wave-2 edits to 186,295 B, later wave-2/3 edits to
@@ -48,8 +48,8 @@ function commas(value) {
  *            190,592 B)
  *   terminal 357,458 B / 376,832 B -> 19,374 B (5.14%, vendored xterm is ~82%
  *            of it; no trim surface)
- *   client   1,168,073 B / 1,258,291 B -> 90,218 B (7.17%, monolith copy of the
- *            aggregate parts)
+ *   client   1,170,307 B / 1,258,291 B -> 87,984 B (7.0%, monolith copy of the
+ *            aggregate parts; 1,168,073 B at the Wave 4 closeout)
  * These numbers are a snapshot: the older comment promised "5-10% headroom",
  * which held for files at 182,925-186,295 B (7.0%-5.2%) but stopped holding once
  * the bundle reached 190,429 B (3.1%), so headroom is now stated per package
@@ -70,7 +70,7 @@ function commas(value) {
 export const PACKAGE_BUNDLE_BUDGETS = {
   files: 196_608, // 192 KiB; HEAD 190,592 B -> 6,016 B headroom (3.06%), the tightest cap
   terminal: 376_832, // 368 KiB; HEAD 357,458 B -> 19,374 B headroom (5.14%)
-  client: 1_258_291 // 1.2 MiB, the aggregate cap; HEAD committed copy 1,168,073 B -> 90,218 B headroom
+  client: 1_258_291 // 1.2 MiB, the aggregate cap; HEAD committed copy 1,170,307 B -> 87,984 B headroom
 }
 
 /** The three split-package generated bundles, in report order. */

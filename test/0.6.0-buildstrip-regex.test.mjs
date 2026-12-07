@@ -23,7 +23,7 @@ import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 
-import { build, stripWholeLineComments, stripWholeLineCommentsDetailed } from '../scripts/build-client.mjs'
+import { build, stripWholeLineComments, stripWholeLineCommentsDetailed, wholeLineDropUnproven } from '../scripts/build-client.mjs'
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
 const lines = (...parts) => parts.join('\n')
@@ -57,6 +57,131 @@ test('a backtick inside a regex literal no longer flips the template parity', ()
   assert.equal(result.removedLines, 0)
   assert.ok(has(result.text, '// payload line that must survive'), 'the template payload line must not be deleted')
   assert.equal(stripWholeLineComments(source, 'fixture-audit.js'), source)
+})
+
+// ── w5a-buildstrip B1: regex-after-operand fail-closed fixtures ──────────
+//
+// The scanner's regex-vs-division heuristic treats `)`, `]` and every value as an
+// operand, so `if (ok) /[`]/.test(name)` (a legal regex expression statement) is
+// read as a division. The bogus reading then opens a template at the regex body's
+// backtick, flips the parity and silently deletes the next template payload line
+// that starts with `//` -- the build still succeeds and no gate notices (w5a
+// fixture A2/A4/A5). These legal-JS fixtures must now fail closed: the part is
+// kept byte-for-byte, `removedLines` is 0, and no payload marker may disappear.
+
+const REGEX_AFTER_OPERAND_FIXTURES = [
+  [
+    'A2 regex after a control-flow paren',
+    lines(
+      'if (ok) /[`]/.test(name)',
+      'const TEXT = `',
+      '  // PAYLOAD_A2',
+      '  hello',
+      '  `',
+      'const again = /`/g',
+      'const tail = 1'
+    )
+  ],
+  [
+    'A4 regex after a returned paren',
+    lines(
+      'function check(value) { return (value) }',
+      'if (check(1)) /[`]/.test(name)',
+      'const TEXT = `',
+      '  // PAYLOAD_A4',
+      '  hello',
+      '  `',
+      'const again = /`/g'
+    )
+  ],
+  [
+    'A5 regex body with a bare backtick',
+    lines(
+      'if (ok) /x`y/.test(name)',
+      'const TEXT = `',
+      '  // PAYLOAD_A5',
+      '  `',
+      'const again = /`/g',
+      'const tail = 1'
+    )
+  ]
+]
+
+for (const [label, source] of REGEX_AFTER_OPERAND_FIXTURES) {
+  test(`${label}: the part is kept intact instead of guessing division vs regex`, () => {
+    const result = stripWholeLineCommentsDetailed(source, 'fixture-b1.js')
+    assert.notEqual(result.skipped, null, 'an ambiguous division/regex decision must fail closed')
+    assert.match(result.skipped, /ambiguous between division and a regex literal/u)
+    assert.equal(result.text, source, 'the whole part must be byte-identical')
+    assert.equal(result.removedLines, 0)
+    assert.equal(stripWholeLineComments(source, 'fixture-b1.js'), source)
+    for (const payload of source.split('\n').filter((line) => line.trimStart().startsWith('//') && !line.trimStart().startsWith('// @'))) {
+      assert.ok(has(result.text, payload), `payload line lost: ${payload}`)
+    }
+  })
+}
+
+test('A6 division after an object literal is not read as a regex (template parity flip)', () => {
+  // `const r = {} / `x/y` / z`: the scanner reads the `/` after `}` as a regex and
+  // closes it on the `/` inside the template payload, flipping the parity so the
+  // following `// PAYLOAD` line looks like a code comment (w5a fixture A6).
+  const source = lines(
+    'const r = {} / `x/y` / z',
+    'const TEXT = `',
+    '  // PAYLOAD_A6_MUST_SURVIVE',
+    '  hello',
+    '  `',
+    'const again = /`/g',
+    'const tail = 1'
+  )
+  const result = stripWholeLineCommentsDetailed(source, 'fixture-b1-a6.js')
+  assert.notEqual(result.skipped, null)
+  assert.match(result.skipped, /after "\}" is ambiguous between division and a regex literal/u)
+  assert.equal(result.text, source)
+  assert.equal(result.removedLines, 0)
+  assert.ok(has(result.text, 'PAYLOAD_A6_MUST_SURVIVE'))
+})
+
+test('a division inside a template substitution is not mistaken for an ambiguous regex', () => {
+  // The real-tree shape from lib/client/69-dialog-body.js: a division inside a
+  // `${...}` substitution with the enclosing template closing at the end of the
+  // same line. A backtick blindly searched for after the `/` would make this part
+  // fail closed and give the bundle budget back; the gate only fires on an ODD
+  // backtick count before a closing same-line `/`.
+  const source = lines(
+    'const label = `${(bytes / 1048576).toFixed(1)} MB`',
+    '// real comment to drop',
+    'const tail = 1'
+  )
+  const result = stripWholeLineCommentsDetailed(source, 'fixture-subdivision.js')
+  assert.equal(result.skipped, null)
+  assert.equal(result.removedLines, 1)
+  assert.equal(result.text, lines('const label = `${(bytes / 1048576).toFixed(1)} MB`', 'const tail = 1'))
+})
+
+test('the template-payload cross-check reports a dropped line that starts inside a template', () => {
+  // w5a mutation R3: gutting wholeLineDropUnproven kept all 10 tests green. It is
+  // the second scanner pass over a dropped line; it must report the disagreement
+  // (drop candidate inside a template payload) and stay silent for real comments.
+  const source = lines(
+    'const css = `',
+    '  // payload line inside the template',
+    '  .a{color:red}',
+    '`',
+    '// real code comment',
+    'const tail = 1'
+  )
+  const payloadStart = source.indexOf('\n  // payload line inside the template') + 1
+  const commentStart = source.indexOf('// real code comment')
+  assert.match(
+    wholeLineDropUnproven(source, 'fixture-crosscheck.js', [{ line: 2, start: payloadStart }]) ?? '',
+    /starts inside a template literal payload/u
+  )
+  assert.equal(
+    wholeLineDropUnproven(source, 'fixture-crosscheck.js', [{ line: 5, start: commentStart }]),
+    null,
+    'a real code comment must not be reported as a payload line'
+  )
 })
 
 // ── regex vs division ─────────────────────────────────────────────────────

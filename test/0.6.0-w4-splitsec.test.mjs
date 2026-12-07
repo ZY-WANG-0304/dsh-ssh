@@ -42,6 +42,7 @@ import {
   evaluateHostOwnership as legacyEvaluateHostOwnership,
   evaluateLocalOrigin as legacyEvaluateLocalOrigin,
   parseTrustedHosts as legacyParseTrustedHosts,
+  registerTransports as legacyRegisterTransports,
   requiresLocalOrigin as legacyRequiresLocalOrigin
 } from '../lib/routes.js'
 import {
@@ -108,13 +109,14 @@ function fakeWebCarrier() {
  */
 function fakeConnectionCarrier(service = {}) {
   const mounted = []
+  const removed = []
   service.fetch = {
     register(item) {
       mounted.push(item)
-      return () => {}
+      return () => removed.push(item)
     }
   }
-  return { mounted, service }
+  return { mounted, removed, service }
 }
 
 /** 注册一条测试路由，记录每次真正进入处理器的调用。 */
@@ -132,17 +134,25 @@ function testRoute(calls, { path = '/ssh-remote/terminal/input', methods = ['GET
   }
 }
 
-function buildHub({ options = {}, connectionService } = {}) {
+/**
+ * 假载体装配。`mode` 决定 attach 哪几种载体：
+ *   - `'both'`（默认）：web + connection 都 attach，覆盖 F-02 守卫的主要形状；
+ *   - `'web'`：只 attach web（真实 split Web profile 的形状，F1 的漏测根源）；
+ *   - `'connection'`：只 attach 桌面 connection（进程内 IPC 形状）。
+ * 返回未包装的原始假载体，晚到/detach 用例要拿它检查路由的挂载与回收。
+ */
+function buildHub({ options = {}, connectionService, mode = 'both' } = {}) {
   const web = fakeWebCarrier()
   const desktop = fakeConnectionCarrier(connectionService)
   const hub = createCarrierMount(options)
-  hub.attachWebServer(web.object)
-  hub.attachConnection(desktop.service)
+  if (mode !== 'connection') hub.attachWebServer(web.object)
+  if (mode !== 'web') hub.attachConnection(desktop.service)
   const calls = []
   const close = hub.mount(testRoute(calls))
-  assert.ok(web.mounted[0], 'web 载体必须收到路由')
-  assert.ok(desktop.mounted[0], '桌面载体必须收到路由')
-  return { hub, web: web.mounted[0], desktop: desktop.mounted[0], calls, close }
+  if (mode !== 'connection') assert.ok(web.mounted[0], 'web 载体必须收到路由')
+  if (mode !== 'web') assert.ok(desktop.mounted[0], '桌面载体必须收到路由')
+  return { hub, web: web.mounted[0], desktop: desktop.mounted[0], calls, close,
+    webCarrier: web, desktopCarrier: desktop }
 }
 
 async function callWeb(definition, req) {
@@ -184,6 +194,49 @@ test('F-02 拆分包 carrier：DNS 重绑定写请求 403，处理器不执行',
     logs.some((line) => line.includes('blocked a host-not-local request to /ssh-remote/terminal/input')),
     `守卫必须留下一条统一格式的 warn 日志：${logs.join(' | ')}`
   )
+})
+
+test('F-02 拆分包 carrier：Host 放行但 Origin/Sec-Fetch-Site 跨站的写请求 403，处理器不执行', async () => {
+  // W5B P0（M19）：这一节钉住载体装配层的第二半守卫。上面的重绑定用例里
+  // Host 本身就是攻击者域名，被 Host 围栏先挡住；但浏览器发往 127.0.0.1 的
+  // 请求 Host 恒是本机 —— 挡这种跨站写的只有 Origin / Sec-Fetch-Site 判定。
+  // 删掉 route-carriers.js 里 `if (!verdict.allowed) return rejectBlocked(...)`
+  // 这一行时，本用例必须变红。
+  const { web, calls } = buildHub()
+  const write = (headers) => callWeb(web, { method: 'POST', headers })
+
+  // 对照 1：同源页面写请求 → 200，处理器执行（守卫不能误挡正常 UI）。
+  const sameOrigin = await write(headersOf({ host: '127.0.0.1:50502', origin: 'http://127.0.0.1:50502' }))
+  assert.equal(sameOrigin.status, 200)
+  assert.deepEqual(calls, ['POST /ssh-remote/terminal/input'])
+
+  // 对照 2：没有 Origin 的旧客户端（curl / 宿主进程自己）从 loopback 写 → 200。
+  const oldClient = await write(headersOf({ host: '127.0.0.1:50502' }))
+  assert.equal(oldClient.status, 200)
+  assert.equal(calls.length, 2)
+
+  // 攻击形状 A：Host 是本机（Host 围栏放行），但页面是第三方站点 —— Origin 跨站。
+  // 这是「重绑定」之外最常见的 CSRF 形态：浏览器允许跨站「简单请求」POST 发出。
+  const crossOrigin = await write(headersOf({ host: '127.0.0.1:50502', origin: 'https://evil.example' }))
+  assert.equal(crossOrigin.status, 403)
+  assert.equal(crossOrigin.body.ok, false)
+  assert.equal(crossOrigin.body.code, 'origin-rejected')
+  assert.equal(crossOrigin.headers['cache-control'], 'no-store')
+  assert.equal(calls.length, 2, '被拒绝的跨站写不能进入处理器')
+
+  // 攻击形状 B：没有 Origin，但浏览器声明了 Sec-Fetch-Site（表单/导航式请求）。
+  for (const site of ['cross-site', 'same-site']) {
+    const blocked = await write(headersOf({ host: '127.0.0.1:50502', site }))
+    assert.equal(blocked.status, 403, `Sec-Fetch-Site: ${site} 的写必须 403`)
+    assert.equal(blocked.body.code, 'origin-rejected', `Sec-Fetch-Site: ${site}`)
+    assert.equal(calls.length, 2, `Sec-Fetch-Site: ${site} 的写不能进入处理器`)
+  }
+
+  // 攻击形状 C：Origin 与 Host 不同端口也拒绝（同主机不同端口不是同源）。
+  const otherPort = await write(headersOf({ host: '127.0.0.1:50502', origin: 'http://127.0.0.1:50503' }))
+  assert.equal(otherPort.status, 403)
+  assert.equal(otherPort.body.code, 'origin-rejected')
+  assert.equal(calls.length, 2)
 })
 
 test('F-02 拆分包 carrier：同源 / IP 字面量 / 无头桌面载体放行，无 Origin 仍按 Host 判定', async () => {
@@ -273,6 +326,45 @@ test('F-02 拆分包 carrier：trustedHosts 三个来源（构造参数 / 环境
   assert.equal((await callWeb(hosted.web, evilRequest())).status, 403)
 })
 
+test('F-02 拆分包 carrier：connection 晚到后 trustedHosts 生效，detach 后撤销旧声明', async () => {
+  // W5B F1/F6：真实 split Web profile 只有 webServer 一个载体，宿主
+  // `dsh web --trusted-host` 的 connection 服务可能晚于插件挂载（也可能一直
+  // 没有）。Hub 必须接受晚到的 connection，且 detach 后不能继续拿旧的
+  // trustedHosts 放行（否则域名部署在服务重组后仍被旧授权放行）。
+  const { hub, web, calls } = buildHub({ mode: 'web' })
+  const request = () => ({
+    method: 'POST',
+    headers: headersOf({ host: 'proxy.internal:50502', origin: 'https://proxy.internal:50502' })
+  })
+  const call = () => callWeb(web, request())
+
+  // 只有 web 载体：域名部署的 trustedHosts 无处可读 → Host 围栏 403（修复前的症状）。
+  assert.equal((await call()).status, 403)
+  assert.equal((await call()).body.code, 'origin-rejected')
+  assert.deepEqual(calls, [])
+
+  // 宿主晚到的 connection 服务带着 dsh web --trusted-host 声明。
+  const late = fakeConnectionCarrier({ trustedHosts: ['proxy.internal:50502'] })
+  const detach = hub.attachConnection(late.service)
+  assert.deepEqual(late.mounted.map((route) => route.path), ['/api/ssh-remote/terminal/input'])
+  assert.equal((await call()).status, 200)
+  assert.deepEqual(calls, ['POST /ssh-remote/terminal/input'])
+
+  // detach：路由从 connection 载体回收，且旧 trustedHosts 不能继续放行。
+  detach()
+  assert.equal(late.removed.length, 1)
+  assert.equal((await call()).status, 403)
+  assert.deepEqual(calls, ['POST /ssh-remote/terminal/input'])
+
+  // 替换服务重新 attach：新声明独立生效（不依赖已清空的旧引用）。
+  const replacement = fakeConnectionCarrier({ trustedHosts: ['proxy.internal:50502'] })
+  const detachReplacement = hub.attachConnection(replacement.service)
+  assert.equal((await call()).status, 200)
+  detachReplacement()
+  assert.equal((await call()).status, 403)
+  hub.dispose()
+})
+
 // ── B. 与根守卫的一致性门禁 ──────────────────────────────────────────────
 
 test('镜像门禁：拆分包守卫与根 lib/routes.js 的每个判定逐形状一致', () => {
@@ -305,6 +397,9 @@ test('镜像门禁：拆分包守卫与根 lib/routes.js 的每个判定逐形�
 
   // 请求形状矩阵：方法 × headers × 路径 × trustedHosts 配置。任何一格判定
   // （allowed/reason）不同都会让本测试红，从而拦住「根修了、拆分包没修」。
+  // W5B F3/F4/F5：补上 0.6.0 W5A 审计证明会「单向失明」的样本类别 ——
+  // x-forwarded-host 退路、trustedHosts 精确端口不匹配、IP 字面量变体、
+  // 尾点/大小写、以及 `Headers` 实例形状。
   const headersMatrix = [
     undefined,
     {},
@@ -326,11 +421,37 @@ test('镜像门禁：拆分包守卫与根 lib/routes.js 的每个判定逐形�
     headersOf({ host: '' }),
     headersOf({ host: 'app.internal:50502', origin: 'https://app.internal:50502' }),
     { origin: 'http://127.0.0.1:50502' },
-    { origin: 'https://evil.example' }
+    { origin: 'https://evil.example' },
+    // x-forwarded-host 退路：只有 Host 缺失时才会被读取。根实现有这条退路，
+    // 拆分包镜像删掉它时（W5A M5）本组样本必须红。
+    headersOf({ host: '', forwardedHost: 'app.internal:50502' }),
+    headersOf({ host: '', forwardedHost: '127.0.0.1:50502' }),
+    headersOf({ host: '', forwardedHost: 'evil.example:50502' }),
+    headersOf({ host: 'app.internal:50502', forwardedHost: 'evil.example' }),
+    // trustedHosts 精确端口：host:50503 不匹配声明 app.internal:50502（W5A M10）。
+    headersOf({ host: 'app.internal:50503', origin: 'https://app.internal:50503' }),
+    headersOf({ host: 'app.internal:50502', origin: 'https://app.internal:50503' }),
+    // IP 字面量变体：任何字面量都放行；999 段不是 IP 字面量。
+    headersOf({ host: '127.0.0.2' }),
+    headersOf({ host: '[::ffff:7f00:1]' }),
+    headersOf({ host: '0.0.0.0:50502' }),
+    headersOf({ host: '999.999.999.999' }),
+    // 尾点与大小写：尾点域名浏览器会原样发 Host，按 DNS 名处理（拒绝）。
+    headersOf({ host: 'localhost.' }),
+    headersOf({ host: 'APP.INTERNAL:50502', origin: 'https://app.internal:50502' }),
+    // Headers 实例：真实 web 载体可能直接给 Headers（get 而非属性读取）。
+    new Headers([['host', '127.0.0.1:50502'], ['origin', 'http://127.0.0.1:50502']]),
+    new Headers([['host', 'app.internal:50503'], ['origin', 'https://app.internal:50503']]),
+    new Headers()
   ]
   const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
   const paths = ['/ssh-remote/terminal/input', '/ssh-remote/files/stat', '/ssh-remote/health', '/ssh-remote/hosts/info']
-  const optionSets = [{}, { trustedHosts: ['app.internal:50502'] }]
+  const optionSets = [
+    {},
+    { trustedHosts: ['app.internal:50502'] },
+    { trustedHosts: ['app.internal'] },
+    { trustedHosts: ['app.internal:50502', 'proxy.internal'] }
+  ]
 
   for (const method of methods) {
     for (const headers of headersMatrix) {
@@ -345,6 +466,84 @@ test('镜像门禁：拆分包守卫与根 lib/routes.js 的每个判定逐形�
       }
     }
   }
+})
+
+/**
+ * 同一份路由经根 `registerTransports` 挂到假 web 载体上，返回挂载项与 dispose。
+ * 用于「同一请求、两个实现、403 逐字节对比」这类跨实现门禁。
+ */
+function rootWebCarrier(routes, { options = {}, log = () => {}, connectionService = {} } = {}) {
+  const web = []
+  const service = connectionService
+  if (!service.fetch || typeof service.fetch.register !== 'function') {
+    service.fetch = { register: () => () => {} }
+  }
+  const ctx = {
+    inject(names, callback) {
+      if (names.includes('webServer')) {
+        callback({ get: () => ({ register(item) { web.push(item); return () => {} } }) })
+      } else if (names.includes('connection')) {
+        callback({ get: () => service })
+      }
+    }
+  }
+  const dispose = legacyRegisterTransports(ctx, routes, log, options)
+  return { web, dispose }
+}
+
+test('镜像门禁：同一 blocked 请求在根载体与拆分包载体上的 403 响应逐字节一致', async () => {
+  // W5B F9（W5A M12）：两侧 403 的 status/headers/body 是用户看到的契约，必须
+  // 逐字节相同。只断言 code 正则的话，拆分包侧偷改 hint 文案不会红。
+  const payloadDefinition = () => ({
+    kind: 'exact',
+    path: '/ssh-remote/hosts/save',
+    methods: ['POST'],
+    handler(req, res) {
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json; charset=utf-8')
+      res.end('{"ok":true}')
+    }
+  })
+
+  const root = rootWebCarrier([payloadDefinition()])
+  const splitWeb = []
+  const hub = createCarrierMount()
+  hub.attachWebServer({
+    register(item) {
+      splitWeb.push(item)
+      return () => {}
+    }
+  })
+  const close = hub.mount(payloadDefinition())
+  const rootHandler = root.web.find((item) => item.path === '/ssh-remote/hosts/save')
+  const splitHandler = splitWeb.find((item) => item.path === '/ssh-remote/hosts/save')
+  assert.ok(rootHandler, '根载体必须挂上路由')
+  assert.ok(splitHandler, '拆分包载体必须挂上路由')
+
+  // Host 围栏与 Origin/Sec-Fetch-Site 围栏两类拒绝都要覆盖：报告给浏览器的
+  // 403 形状不能一致一半。
+  const blockedHeaders = [
+    { host: 'evil.example:50502', origin: 'https://evil.example:50502' },
+    { host: '127.0.0.1:50502', origin: 'https://evil.example' },
+    { host: '127.0.0.1:50502', 'sec-fetch-site': 'cross-site' },
+    { host: '[' }
+  ]
+  for (const headers of blockedHeaders) {
+    const request = { method: 'POST', url: '/ssh-remote/hosts/save', headers }
+    const rootRes = fakeResponse()
+    const splitRes = fakeResponse()
+    await rootHandler.handler(request, rootRes)
+    await splitHandler.handler(request, splitRes)
+    const label = JSON.stringify(headers)
+    assert.equal(rootRes.statusCode, 403, label)
+    assert.equal(splitRes.statusCode, rootRes.statusCode, `403 status 漂移：${label}`)
+    assert.deepEqual(splitRes.headers, rootRes.headers, `403 headers 漂移：${label}`)
+    assert.equal(splitRes.body, rootRes.body, `403 body 漂移：${label}`)
+  }
+
+  close()
+  hub.dispose()
+  root.dispose()
 })
 
 // ── C. files 包失败体脱敏（F-05）─────────────────────────────────────────

@@ -22,7 +22,7 @@ The package-local script reads the ordered text slices from `../../lib/client/*.
 
 The root package's exact xterm pins and installed `node_modules` are used for deterministic vendoring. Build requires those pinned dependencies to already be installed at the repository root; this package build does not install dependencies.
 
-`client.js` is a committed build artifact: `npm run verify` rebuilds it into a temp directory, byte-compares it with the committed file and enforces the same 1,258,291-byte cap as the aggregate bundle (`scripts/verify-package-budgets.mjs`).
+`client.js` is a committed build artifact: `npm run verify` rebuilds it into a temp directory, byte-compares it with the committed file and enforces its own 1,258,291-byte cap (`scripts/verify-package-budgets.mjs`; the committed copy is 1,170,307 bytes). That cap is deliberately larger than the root `lib/client.js` cap (1,000,000 bytes): this aggregate copy still inlines the xterm vendor that the root bundle loads on demand from `lib/client.xterm.js`.
 
 ## Suggested static verification
 

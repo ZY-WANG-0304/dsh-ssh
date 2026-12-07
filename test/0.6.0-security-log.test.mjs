@@ -163,6 +163,36 @@ test('SEC-08 createPluginLog: once the store lands, anchor/native paths join the
   assert.match(line, /proj/u, 'names survive')
 })
 
+test('SEC-08 behavior: the store becomes the redaction context before any store-logged failure (M173)', async (t) => {
+  const { home, root } = await makeStoreHome(t)
+  await mkdir(root, { recursive: true })
+  await writeFile(join(root, 'state.json'), '{ not-json', 'utf8')
+
+  const sink = sinkCapture()
+  // Mirror lib/index.js apply(): the log starts with the DSH home as its only
+  // known path, the store is constructed, then `logContext = store` hands every
+  // later line the store root / anchor paths. The static pin above guards that
+  // assignment line; this test guards its runtime effect on a real failure.
+  let context = { paths: [home] }
+  const log = createPluginLog({ context: () => context, out: sink.out })
+  const store = new RemoteStore({ dshHome: home, secrets: false, log })
+  context = store
+  try {
+    await store.load()
+  } finally {
+    await store.dispose()
+  }
+
+  const warn = sink.rows.find(([level]) => level === 'warn')
+  assert.ok(warn, `the store-load failure must reach the injected sink: ${JSON.stringify(sink.rows)}`)
+  const line = warn[1]
+  assertNoLocalPath(line, home, 'the store-context failure line')
+  assert.equal(line.includes(REDACTED_PATH), true, `the store context must mask the state path: ${line}`)
+  // Diagnosis survives: the file name is in the sentence, the parse reason too.
+  assert.match(line, /state\.json/u)
+  assert.match(line, /无法解析（.+/u)
+})
+
 test('SEC-08 createPluginLog: the startup line is the single raw exemption the sandbox proof needs', () => {
   const capture = sinkCapture()
   const log = createPluginLog({ context: () => ({ paths: [POSIX_STORE] }), out: capture.out })
@@ -181,6 +211,47 @@ test('SEC-08 createPluginLog: the startup line is the single raw exemption the s
 // 静态接线：出口唯一，宿主注入的 log 也走同一层
 // ---------------------------------------------------------------------------
 
+/**
+ * Non-comment source lines of a file (line/block comments dropped).
+ *
+ * A static pin that greps raw source can be satisfied by a comment: the
+ * `logContext = store` wiring line has an explanatory comment above it naming
+ * the same text, so replacing the real assignment with `void store` left the
+ * old `/logContext = store/u` assertion green (w5a-testmut M173).
+ */
+function liveSourceLines(source) {
+  const lines = []
+  let inBlock = false
+  for (const [index, raw] of source.split('\n').entries()) {
+    const trimmed = raw.trim()
+    if (inBlock) {
+      if (trimmed.includes('*/')) inBlock = false
+      continue
+    }
+    if (trimmed.startsWith('/*')) {
+      if (!trimmed.includes('*/', 2)) inBlock = true
+      continue
+    }
+    if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue
+    lines.push({ index, line: raw })
+  }
+  return lines
+}
+
+/**
+ * True only when `logContext = store` is a live code line positioned after the
+ * store is constructed and before `store.load()`: that is the moment the
+ * redaction context switches from `{ paths: [dshHome] }` to the loaded store
+ * (lib/index.js SEC-08 wiring). A comment naming the assignment must not pass.
+ */
+function hasLiveLogContextWiring(source) {
+  const lines = liveSourceLines(source)
+  const assignment = lines.findIndex(({ line }) => line.trim() === 'logContext = store')
+  const constructed = lines.findIndex(({ line }) => /\bnew RemoteStore\(/u.test(line))
+  const load = lines.findIndex(({ line }) => /\bstore\.load\(\)/u.test(line))
+  return assignment > constructed && constructed >= 0 && load > assignment
+}
+
 test('SEC-08 static: lib/index.js has one console sink and wires the store context', () => {
   const source = readSource('lib/index.js')
   assert.match(source, /export function redactLogLine\(/u)
@@ -190,7 +261,17 @@ test('SEC-08 static: lib/index.js has one console sink and wires the store conte
   assert.equal((source.match(/\bout = console\b/gu) || []).length, 1)
   assert.match(source, /let logContext = \{ paths: \[dshHome\] \}/u)
   assert.match(source, /const log = createPluginLog\(\{ context: \(\) => logContext \}\)/u)
-  assert.match(source, /logContext = store/u, 'the store must become the redaction context once constructed')
+  // The store must become the redaction context once constructed. The pin is
+  // anchored to live code and position, not to the matching comment (M173).
+  assert.equal(
+    hasLiveLogContextWiring(source),
+    true,
+    'the live `logContext = store` assignment must follow `new RemoteStore(` and precede `store.load()`'
+  )
+  const gutted = source.replace(/^(\s*)logContext = store$/mu, '$1void store')
+  assert.notEqual(gutted, source, 'fixture: the live assignment must be replaceable to prove the pin is not vacuous')
+  assert.match(gutted, /logContext = store/u, 'fixture: the explanatory comment above still names the assignment')
+  assert.equal(hasLiveLogContextWiring(gutted), false, 'a comment must never satisfy the logContext pin')
   // The sink is created before the first log line, so startup errors are masked too.
   assert.ok(source.indexOf('createPluginLog({ context') < source.indexOf('starting (dsh home:'), 'the sink must exist before the first line')
 
@@ -398,6 +479,27 @@ test('SEC-08 store: the no-log console fallback masks the backup path before pri
   assertNoLocalPath(line, home, 'the fallback line')
   assert.equal(line.includes(REDACTED_PATH), true, `the fallback must mask the backup path: ${line}`)
   assert.match(line, /已备份到/u, 'the fallback keeps the useful half of the sentence')
+})
+
+test('SEC-08 store: fallback 的脱敏自身抛错时退化为固定安全行，不回退原始 message', async (t) => {
+  const { home } = await makeStoreHome(t)
+  const consoleRows = consoleCapture()
+  t.after(() => consoleRows.restore())
+
+  const store = new RemoteStore({ dshHome: home, secrets: false })
+  // 破坏脱敏上下文：redactText 通过 store 的 getter 读 state，state 缺失时它会
+  // 抛 TypeError；fallback 是 SEC-08 的兜底出口，必须在此时仍打一行（不带原文）。
+  store.state = undefined
+  assert.doesNotThrow(
+    () => store.log('warn', `state.json 无法解析，已备份到 ${join(home, 'ssh-remote', 'state.json.backup')}`),
+    'the SEC-08 fallback must never throw'
+  )
+
+  const line = consoleRows.rows.find((row) => row.includes('[ssh-remote] warn: log redaction failed'))
+  assert.ok(line, `the fallback must print the fixed safe line: ${JSON.stringify(consoleRows.rows)}`)
+  assert.equal(line.includes(home), false, `the degraded line must not leak the backup path: ${line}`)
+  assert.equal(line.includes('state.json'), false, `the degraded line must not echo the message: ${line}`)
+  assertNoLocalPath(line, home, 'the degraded fallback line')
 })
 
 test('SEC-08 store: migration/display-fill lines use the injected log too', async (t) => {

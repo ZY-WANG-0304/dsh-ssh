@@ -28,6 +28,10 @@ const NS = '@looooong/dsh-ssh-client'
     //   * the aggregate `packages/client` twin still inlines both UMD bodies at
     //     build time (a plain module object) — accept that shape too, so the twin
     //     and a hot-swapped older bundle keep working with no chunk at all;
+    //   * a plugin hot reload re-fetches and re-executes the chunk in the same
+    //     page: the generated chunk body is one IIFE, so a second execution is
+    //     safe, and if it ever fails the vendor parked by the previous execution
+    //     is used as a fallback (the terminal keeps working until a page refresh);
     //   * anything else (no chunk route, chunk 404, blocked script) rejects with a
     //     readable error; the terminal view shows it with a Retry button instead of
     //     a white pane, and the rest of the plugin is unaffected.
@@ -114,27 +118,65 @@ const NS = '@looooong/dsh-ssh-client'
       })
     }
 
+    // Reads the vendor object a previously executed chunk parked on the page
+    // global. That global is the script-tag fallback's export and, after a plugin
+    // hot reload, the only surviving copy of the engine: invalidating the module
+    // entry re-runs this bundle (fresh variables) but the page global persists.
+    // Returns null when nothing usable is parked there: a malformed global is not
+    // a recovery option, so the caller keeps its original error.
+    function terminalVendorFromGlobal() {
+      try {
+        const exported = globalThis[TERMINAL_VENDOR_GLOBAL]
+        if (!exported) return null
+        return terminalVendorShape(exported.__vendorXterm, exported.__vendorFit)
+      } catch {
+        return null
+      }
+    }
+
     // Loads the chunk once per page and normalizes it to { XTerm, FitAddon }.
     async function terminalVendorChunk(ownerId) {
-      if (typeof require.async === 'function') {
-        const exported = await require.async(TERMINAL_VENDOR_CHUNK)
+      try {
+        if (typeof require.async === 'function') {
+          const exported = await require.async(TERMINAL_VENDOR_CHUNK)
+          return terminalVendorShape(exported && exported.__vendorXterm, exported && exported.__vendorFit)
+        }
+        const url = terminalVendorChunkUrl(ownerId)
+        if (!url) {
+          throw new Error('terminal engine chunk loading is not supported by this DSH shell')
+        }
+        await terminalVendorScript(url)
+        const exported = globalThis[TERMINAL_VENDOR_GLOBAL]
         return terminalVendorShape(exported && exported.__vendorXterm, exported && exported.__vendorFit)
+      } catch (error) {
+        // Recovery, not the primary path: the first execution of this page's
+        // chunk has already parked a complete vendor on the global, so a
+        // require.async()/script failure that only affects the RE-execution
+        // (a shell that cannot re-register the module after invalidate, a
+        // transient rel-fetch error) can still resolve from it. On a fresh page
+        // there is no global, so a real transport/shape failure keeps rejecting
+        // with the original error and the view shows its retry state.
+        const recovered = terminalVendorFromGlobal()
+        if (recovered) return recovered
+        throw error
       }
-      const url = terminalVendorChunkUrl(ownerId)
-      if (!url) {
-        throw new Error('terminal engine chunk loading is not supported by this DSH shell')
-      }
-      await terminalVendorScript(url)
-      const exported = globalThis[TERMINAL_VENDOR_GLOBAL]
-      return terminalVendorShape(exported && exported.__vendorXterm, exported && exported.__vendorFit)
     }
 
     // Cached, single-flight, retryable: a rejected load clears the pending slot so
-    // the view's Retry button simply calls this again.
+    // the view's Retry button simply calls this again. A malformed EAGER vendor
+    // (the aggregate twin, or a hot-swapped bundle that defines broken bindings)
+    // is reported as a rejected promise, never a synchronous throw: the view does
+    // `void loadTerminalVendor().then(...)`, so a throw here would bypass its
+    // failure/retry state and surface as an effect error (w5a-chunk F7).
     function loadTerminalVendor() {
       if (terminalVendorCache) return Promise.resolve(terminalVendorCache)
       if (terminalVendorLoading) return terminalVendorLoading
-      const bundled = terminalVendorBundled()
+      let bundled
+      try {
+        bundled = terminalVendorBundled()
+      } catch (error) {
+        return Promise.reject(error)
+      }
       if (bundled) {
         terminalVendorCache = bundled
         return Promise.resolve(bundled)

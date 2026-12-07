@@ -73,7 +73,10 @@ const STYLESHEET_PARTS = [
 // 另加本包用到的 dsh-ssh-* 类；只匹配字面量，本包没有动态拼类名。
 const EVIDENCE_TOKEN = /(?<![-\w$])((?:rem|sshR|dsh-ssh)-[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*)/gu
 const RULE_CLASS = /\.((?:rem|sshR|dsh-ssh)-[A-Za-z0-9-]+)/gu
-const CUSTOM_PROPERTY = /(?:^|;)\s*--[A-Za-z][\w-]*\s*:/u
+// 规则体里定义自定义属性的规则必须保留：`{` 之后的第一条声明没有 `;`/`^` 前缀，
+// 所以前缀集合要包含 `{`，否则「首条就是 --prop」的规则会被当成死规则删掉（w5a
+// buildstrip B3，真树当前 0 触发）。
+const CUSTOM_PROPERTY = /(?:^|[;{])\s*--[A-Za-z][\w-]*\s*:/u
 // 宿主 surface 保留类：由模板根节点应用，客户端代码里不一定出现。
 const RESERVED_CLASSES = new Set(['sshR-root', 'sshR-page', 'sshR-panel'])
 
@@ -200,25 +203,34 @@ function gatherCssStatement(maskedLines, start, name) {
   throw new Error(`${name}: CSS statement starting on line ${start + 1} is not closed`)
 }
 
-/** 保留判定：选择器（可跨行）里没有本包证据的类才允许整条删除。 */
-function keepRule(selector, ruleText, evidence) {
-  const classes = [...selector.matchAll(RULE_CLASS)].map((match) => match[1])
-  // 没有本插件前缀类的选择器（:root、宿主类、元素选择器、at-rule 头）无法证明死规则，保留。
+/**
+ * 保留判定（规则级与行内判断共用，语义统一为「任一保留理由成立即保留整条」）：
+ *   * 选择器里没有本包证据的类（:root、宿主类、元素选择器、at-rule 头）时无法证
+ *     明是死规则，保留；
+ *   * 选择器列表里出现任意一个宿主保留类（RESERVED_CLASSES）——宿主会在根节点直
+ *     接挂这些类，任意一个就能命中整条规则，所以用 some，与行内判定一致（w5a
+ *     buildstrip B4：规则级原本要求所有类都是保留类，混合选择器会被误删）；
+ *   * 规则体定义了自定义属性（本包向宿主暴露 token 的契约，见 CUSTOM_PROPERTY）；
+ *   * 任意一个选择器类在本包产物里有证据。
+ */
+function keepClasses(classes, ruleText, evidence) {
   if (classes.length === 0) return true
-  if (classes.every((candidate) => RESERVED_CLASSES.has(candidate))) return true
+  if (classes.some((candidate) => RESERVED_CLASSES.has(candidate))) return true
   if (CUSTOM_PROPERTY.test(ruleText)) return true
   if (classes.some((candidate) => evidence.has(candidate))) return true
   // 走到这里，整条规则的每个插件类都不在本包产物里：永远匹配不到，可删。
   return false
 }
 
+/** 保留判定：选择器（可跨行）里没有本包证据的类才允许整条删除。 */
+function keepRule(selector, ruleText, evidence) {
+  return keepClasses([...selector.matchAll(RULE_CLASS)].map((match) => match[1]), ruleText, evidence)
+}
+
 /** 一行式 @media/@keyframes：整行保留或整行丢弃（容器内一律保守保留）。 */
 function keepInlineRule(line, evidence) {
-  const classes = [...line.matchAll(RULE_CLASS)].map((match) => match[1])
   if (/^@keyframes/u.test(line.trim())) return true
-  if (classes.length === 0) return true
-  if (CUSTOM_PROPERTY.test(line)) return true
-  return classes.some((candidate) => RESERVED_CLASSES.has(candidate) || evidence.has(candidate))
+  return keepClasses([...line.matchAll(RULE_CLASS)].map((match) => match[1]), line, evidence)
 }
 
 /** 逐条语句裁剪一段样式行（payload 顶层，或一个 @media 块体）。 */

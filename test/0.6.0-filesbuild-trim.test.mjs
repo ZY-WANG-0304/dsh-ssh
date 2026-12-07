@@ -243,6 +243,56 @@ test('structurally broken CSS fails the trim instead of being guessed around', (
   )
 })
 
+// ── 1b. w5a-buildstrip B3/B4: custom-property and reserved-class contracts ─
+
+test('a rule whose FIRST declaration defines a custom property is kept (w5a B3)', () => {
+  // `.sshR-dead{--x:1;...}`: the declaration directly after `{` has no `;`/`^`
+  // prefix, so the old CUSTOM_PROPERTY regex missed it and the rule could be
+  // dropped as dead -- although a custom property means the rule exposes a token
+  // this package must ship. A later declaration was already matched.
+  const payload = [
+    '.sshR-live{color:blue}',
+    '.sshR-dead-first{--local-gap:4px;color:red}',
+    '.sshR-dead-plain{color:red}',
+    ''
+  ].join('\n')
+  const { payload: trimmed, droppedRules } = trimPayload(payload, new Set(['sshR-live']), 'fixture.css')
+  assert.equal(droppedRules, 1, 'only the rule with no retention reason may be dropped')
+  assert.ok(trimmed.includes('.sshR-dead-first{--local-gap:4px;color:red}'), 'a first-declaration custom property rule was deleted')
+  assert.ok(!trimmed.includes('.sshR-dead-plain'))
+})
+
+test('a rule mixing a reserved surface class with a dead class is kept (w5a B4)', () => {
+  // `sshR-panel` is applied by the host on the root node: if ANY selector of the
+  // list carries it, the rule can match and must stay. The old block path required
+  // EVERY class to be reserved (the inline path already used `some`), so this
+  // mixed list was dropped.
+  const payload = [
+    '.sshR-panel,.sshR-dead-mix{color:red}',
+    '.sshR-live{color:green}',
+    '.sshR-dead-only{color:blue}',
+    ''
+  ].join('\n')
+  const { payload: trimmed, droppedRules } = trimPayload(payload, new Set(['sshR-live']), 'fixture.css')
+  assert.equal(droppedRules, 1)
+  assert.ok(trimmed.includes('.sshR-panel,.sshR-dead-mix{color:red}'), 'a mixed reserved-class rule was deleted')
+  assert.ok(!trimmed.includes('.sshR-dead-only'))
+})
+
+test('the one-line inline path and the block path agree on the retention rules (w5a B4)', () => {
+  // The same selector list inside a one-line @media is kept by keepInlineRule; the
+  // two paths must not drift apart again.
+  const payload = [
+    '@media (max-width:600px){.sshR-panel,.sshR-dead-mix{color:red}}',
+    '.sshR-live{color:green}',
+    '.sshR-dead-only{color:blue}',
+    ''
+  ].join('\n')
+  const { payload: trimmed } = trimPayload(payload, new Set(['sshR-live']), 'fixture.css')
+  assert.ok(trimmed.includes('.sshR-panel,.sshR-dead-mix'), 'the inline reserved-class rule was deleted')
+  assert.ok(!trimmed.includes('.sshR-dead-only'))
+})
+
 // ── 2. the real files build ───────────────────────────────────────────────
 
 test('the real files build keeps the split focus-ring rule intact and ships a parseable bundle', () => {

@@ -10,12 +10,12 @@
 // exercised as pure functions (and a probe vendor body is evaluated in a vm).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 
-import { build, renderLazyVendor, stripJsCommentsAndBlankLines } from '../scripts/build-client.mjs'
+import { build, commitArtifacts, renderLazyVendor, stripJsCommentsAndBlankLines } from '../scripts/build-client.mjs'
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
 const read = (file) => readFileSync(path.join(repoRoot, file), 'utf8')
@@ -190,6 +190,121 @@ test('the committed chunk registers its factory and materializes xterm on demand
   // points at the same exports.
   const parked = vm.runInContext('globalThis.__dshSshTerminalVendor', context)
   assert.equal(parked, exported)
+})
+
+test('the vendor shape guard rejects a malformed xterm or FitAddon half (w5a F3-C1)', () => {
+  // w5a mutation C1: deleting the FitAddon half of this guard kept all 33 tests
+  // green. A malformed `__vendorFit` would otherwise reach `new FitAddon()` in the
+  // view effect and throw there instead of producing the readable load failure.
+  const context = vm.createContext({})
+  new vm.Script(
+    `${extractFunction(VENDOR, 'terminalVendorModule')}\n${extractFunction(VENDOR, 'terminalVendorShape')}`
+  ).runInContext(context)
+  const goodTerminal = { Terminal: class Terminal {} }
+  const goodFit = { FitAddon: class FitAddon {} }
+  const engine = context.terminalVendorShape(goodTerminal, goodFit)
+  assert.equal(engine.XTerm, goodTerminal.Terminal)
+  assert.equal(engine.FitAddon, goodFit.FitAddon)
+  assert.throws(() => context.terminalVendorShape({}, goodFit), /chunk exported no xterm Terminal/u)
+  assert.throws(() => context.terminalVendorShape(goodTerminal, {}), /chunk exported no FitAddon/u)
+  // Lazy factory shapes are accepted and materialize exactly once.
+  let calls = 0
+  const lazyFit = () => { calls += 1; return goodFit }
+  assert.equal(context.terminalVendorShape(goodTerminal, lazyFit).FitAddon, goodFit.FitAddon)
+  assert.equal(calls, 1)
+})
+
+// ── atomic writes: a failed build never corrupts the committed artifacts ───
+//
+// w5a-chunk F2 / w5a-buildstrip B2: the old build wrote lib/client.js first and
+// only then validated/rendered the chunk, so a bad `@vendor-chunk` configuration
+// left a new but inconsistent bundle on disk. The copies below are fixtures; the
+// real lib/ artifacts are never written.
+
+/** A temp copy of the real client parts plus an empty output directory. */
+function buildFixture() {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'dsh-build-atomic-'))
+  const parts = path.join(root, 'parts')
+  const out = path.join(root, 'out')
+  cpSync(path.join(repoRoot, 'lib', 'client'), parts, { recursive: true })
+  mkdirSync(out)
+  return { root, parts, out, output: path.join(out, 'client.js'), chunk: path.join(out, 'client.xterm.js') }
+}
+
+function assertArtifactsUnchanged(fixture, bundleBytes, chunkBytes, label) {
+  assert.deepEqual(readFileSync(fixture.output), bundleBytes, `${label}: lib/client.js was rewritten by a failed build`)
+  assert.deepEqual(readFileSync(fixture.chunk), chunkBytes, `${label}: lib/client.xterm.js was rewritten by a failed build`)
+  assert.deepEqual(readdirSync(fixture.out).sort(), ['client.js', 'client.xterm.js'], `${label}: temp files were left behind`)
+}
+
+test('a chunk validation failure leaves both artifacts byte-identical (w5a F2)', () => {
+  const fixture = buildFixture()
+  try {
+    const baseline = build({ output: fixture.output, log: false, dir: fixture.parts })
+    const bundleBytes = readFileSync(baseline.output)
+    const chunkBytes = readFileSync(baseline.chunk.output)
+
+    // Move `@vendor-chunk:` below the two `@vendor:` lines in the COPY: the vendor
+    // bodies fall back to being inlined, so the bundle renders and parses, but the
+    // chunk group ends up empty and the chunk phase throws. This is exactly the
+    // shape that used to leave a written-but-wrong lib/client.js behind.
+    const vendorPart = path.join(fixture.parts, '05-vendor-xterm.js')
+    const original = readFileSync(vendorPart, 'utf8')
+    const marker = '    // @vendor-chunk: client.xterm.js\n'
+    assert.ok(original.includes(marker), 'fixture assumption broken: the chunk marker line moved')
+    const moved = original.replace(marker, '')
+    writeFileSync(vendorPart, `${moved.trimEnd()}\n${marker}`)
+
+    assert.throws(
+      () => build({ output: fixture.output, log: false, dir: fixture.parts }),
+      /has no following "\/\/ @vendor:" marker/u
+    )
+    assertArtifactsUnchanged(fixture, bundleBytes, chunkBytes, 'chunk validation failure')
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('a bundle that fails to parse never rewrites either artifact (w5a F2)', () => {
+  const fixture = buildFixture()
+  try {
+    const baseline = build({ output: fixture.output, log: false, dir: fixture.parts })
+    const bundleBytes = readFileSync(baseline.output)
+    const chunkBytes = readFileSync(baseline.chunk.output)
+
+    // A hand-written part that cannot be a classic script: the vm parse guard must
+    // abort before the two-phase commit.
+    writeFileSync(path.join(fixture.parts, '99-broken.js'), '// part: 99-broken -- fixture\nconst broken = (\n')
+    assert.throws(
+      () => build({ output: fixture.output, log: false, dir: fixture.parts }),
+      /does not parse after the build transforms/u
+    )
+    assertArtifactsUnchanged(fixture, bundleBytes, chunkBytes, 'bundle parse failure')
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true })
+  }
+})
+
+test('a failed artifact write leaves the target untouched and cleans its temp files', () => {
+  // The commit step writes every artifact to a same-directory temp file before
+  // renaming any of them. A write error on the second artifact (a missing output
+  // directory here) must not have renamed the first target and must not leave the
+  // warmed temp file behind.
+  const root = mkdtempSync(path.join(os.tmpdir(), 'dsh-commit-write-'))
+  try {
+    const output = path.join(root, 'client.js')
+    writeFileSync(output, 'old bundle bytes')
+    assert.throws(() =>
+      commitArtifacts([
+        { output, text: 'new bundle bytes' },
+        { output: path.join(root, 'missing-dir', 'client.xterm.js'), text: 'chunk bytes' }
+      ])
+    )
+    assert.equal(readFileSync(output, 'utf8'), 'old bundle bytes', 'the first target must not be renamed')
+    assert.deepEqual(readdirSync(root), ['client.js'], 'the warmed temp file must be cleaned up')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 // ── F-04 measured gain + determinism ───────────────────────────────────────

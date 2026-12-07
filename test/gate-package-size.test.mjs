@@ -145,6 +145,35 @@ test('a missing package bundle fails instead of passing as zero bytes', () => {
   assert.match(result.problems[0], /packages\/files\/client\.js is missing/u)
 })
 
+test('the package caps are inclusive: exactly at the cap passes, one byte over fails', () => {
+  // The root bundle gate has had this boundary test; the split-package caps did
+  // not, so `>` vs `>=` in the budget predicate was unpinned (w5a-testmut M120).
+  const root = tempDir('dsh-budget-boundary-')
+  const artifacts = [
+    'packages/files/client.js',
+    'packages/terminal/client.js',
+    'packages/client/client.js'
+  ]
+  const budgets = { files: 10, terminal: 10, client: 10 }
+  for (const artifact of artifacts) {
+    const file = join(root, artifact)
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, 'x'.repeat(10))
+  }
+  const atCap = checkPackageBundles({ root, budgets })
+  assert.equal(atCap.ok, true, `exactly at the cap must pass: ${JSON.stringify(atCap.problems)}`)
+  assert.deepEqual(atCap.problems, [])
+  for (const entry of atCap.results) {
+    assert.equal(entry.headroom, 0, `${entry.artifact}: exactly-at-cap headroom is 0, not negative`)
+  }
+
+  // One byte over one artifact is exactly one problem, for that artifact.
+  writeFileSync(join(root, 'packages/terminal/client.js'), 'x'.repeat(11))
+  const over = checkPackageBundles({ root, budgets })
+  assert.equal(over.ok, false)
+  assert.deepEqual(over.problems, ['packages/terminal/client.js is 11 B, over its 10 B cap by 1 B'])
+})
+
 test('the aggregate package cap is its own reviewed budget, no longer the root bundle cap', () => {
   const verifySource = readFileSync(join(ROOT, 'scripts', 'verify.mjs'), 'utf8')
   const match = /const BUNDLE_LIMIT = ([\d_]+)/u.exec(verifySource)

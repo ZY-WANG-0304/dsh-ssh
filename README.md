@@ -218,7 +218,7 @@ dsh-ssh-install --profile desktop
 不会。远端只监听 `127.0.0.1`，跨机访问走 SSH；插件的端口转发也只绑回环地址，不监听对外网卡。
 
 **用自定义域名或反向代理访问 DSH 面板时，「SSH 远程」读不出数据 / 返回 403？**
-插件会在本机校验每个请求的 Host 归属：`localhost`、`127.0.0.1`、`[::1]` 和任意 IP 字面量（如 `192.168.1.5`）直接放行，其它域名默认 403——这是为了挡住 DNS 重绑定攻击，读接口也一样。用域名或反代访问时，显式声明受信任的 host：插件选项 `trustedHosts`、环境变量 `DSH_SSH_TRUSTED_HOSTS`（逗号分隔的裸 `host` 或 `host:port`），或启动 DSH 时加 `dsh web --trusted-host <域名>`，三处会合并。桌面 App 与 `127.0.0.1`/`localhost` 访问不受影响。
+插件会在本机校验每个请求的 Host 归属：`localhost`、`127.0.0.1`、`[::1]` 和任意 IP 字面量（如 `192.168.1.5`）直接放行，其它域名默认 403——这是为了挡住 DNS 重绑定攻击，读接口也一样。用域名或反代访问时，显式声明受信任的 host：环境变量 `DSH_SSH_TRUSTED_HOSTS`（逗号分隔的裸 `host` 或 `host:port`），或启动 DSH 时加 `dsh web --trusted-host <域名>`；插件会按请求合并这两处声明，聚合插件与拆分插件包的路由都认。插件选项 `trustedHosts` 只用于程序化集成与测试，不是用户配置入口（插件入口不接收插件配置）。桌面 App 与 `127.0.0.1`/`localhost` 访问不受影响。
 
 **删除工作区会删掉远端代码吗？**
 不会。删除只清本机的投影和远端服务，工作区目录原样保留。
@@ -242,7 +242,7 @@ dsh-ssh-install --profile desktop
 - 设备与设置保存在本机 `$DSH_HOME/ssh-remote/state.json`（POSIX 上 0600；Windows 依赖用户配置目录的 ACL），不写入远程；
 - SSH 密码与私钥口令优先存进系统凭据库，`state.json` 只留 `auth.secretBackend` 标记；系统凭据库不可用时退回 0600 的 `state.json`，健康自检会告警；
 - 远程 dsh 只监听 `127.0.0.1`，不对外暴露；
-- 本机面板 API 对每个请求校验 Host 归属（默认只信任回环地址与 IP 字面量，其它域名 403，防 DNS 重绑定）；用域名/反代访问时需显式声明 `trustedHosts`（见常见问题）；
+- 本机面板 API 对每个请求校验 Host 归属（默认只信任回环地址与 IP 字面量，其它域名 403，防 DNS 重绑定）；用域名/反代访问时需用 `DSH_SSH_TRUSTED_HOSTS` 环境变量或 `dsh web --trusted-host` 声明受信任域名（见常见问题）；
 - 首次连接记录主机密钥指纹，之后指纹变化会拒绝连接；
 - 默认把本机模型凭证以 0600 同步到远程工作区，可在设置里关闭；
 - 插件自身不收集使用数据、不上报遥测，也不主动访问你配置的设备以外的网络。
@@ -276,7 +276,7 @@ npm run e2e:fake  # 假 SSH/loopback 端到端（15 场景，不需要真机）
 
 界面代码拆在 `lib/client/` 下的若干 part 文件里，按文件名顺序拼成 `lib/client.js`（classic script，不用打包器）。改了任一部分先 `npm run build:client` 再提交，`npm run verify` 会在产物过期时失败并还原文件。每个 part 的第一行固定为 `// part: <name> -- <这段负责什么>`。
 
-终端的 xterm vendor 不放在首屏包里：构建期把 `05-vendor-xterm.js` 标记的 vendor 正文写进独立分块 `lib/client.xterm.js`（约 292 KB，另有主包 843 KB），第一次打开终端 tab 才按需下载。总字节基本不变，省的是「每次启动都下载/解析这 29 万字节」——从不用终端的用户这一块完全不下载；加载失败时终端视图会给「加载失败 + 重试」，插件其它功能不受影响。聚合包 `packages/client` 构建仍内联 xterm（兼容形态：继续可用、不发分块请求）。
+终端的 xterm vendor 不放在首屏包里：构建期把 `05-vendor-xterm.js` 标记的 vendor 正文写进独立分块 `lib/client.xterm.js`（约 292 KB，另有主包 844 KB），第一次打开终端 tab 才按需下载。总字节基本不变，省的是「每次启动都下载/解析这 29 万字节」——从不用终端的用户这一块完全不下载；加载失败时终端视图会给「加载失败 + 重试」，插件其它功能不受影响。聚合包 `packages/client` 构建仍内联 xterm（兼容形态：继续可用、不发分块请求）。
 
 仓库同时带 `packages/` 下的拆分插件包（core、terminal、files）：它们的 Host/Client 源码在各自目录，产物 `client.js` 由包内构建脚本生成并有体积上限，改包内源码后按该包 README 的命令重建；`npm run verify` 会把每个包产物重建到临时目录逐字节比对。
 

@@ -17,7 +17,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { build, compactCssPart } from '../scripts/build-client.mjs'
+import { assertCssCompaction, build, compactCssPart } from '../scripts/build-client.mjs'
 
 const repoRoot = path.resolve(import.meta.dirname, '..')
 const tempDir = () => mkdtempSync(path.join(os.tmpdir(), 'dsh-buildcss-'))
@@ -191,6 +191,35 @@ test('a truncated CSS template aborts the build (P0 failure mode)', () => {
   assert.throws(() => compactCssPart('const CSS = `\n*/ .a{color:red}\n`\n', 'fixture.js'), /stray "\*\/"/u)
   // An unterminated CSS string would also silently corrupt the sheet.
   assert.throws(() => compactCssPart('const CSS = `\n.a{content:"open}\n`\n', 'fixture.js'), /never closed/u)
+})
+
+// ── the CSSOM equivalence guard itself (mutation R6 used to stay green) ────
+
+test('the CSSOM equivalence guard rejects compactions that changed CSS text', () => {
+  // w5a mutation R6: deleting the `assertCssCompaction` call from compactCssPart
+  // kept all 9 tests green. The guard is exercised directly here so a broken
+  // oracle cannot silently accept a text-changing compaction.
+  const kind = { variable: 'CSS', raw: false }
+  const before = '.a{color:red}\n/* comment */\n.b{color:blue}'
+  assert.doesNotThrow(() => assertCssCompaction(before, '.a{color:red}\n.b{color:blue}', kind, 'fixture.js'))
+  // A value changed: the compaction removed more than comments/blank lines.
+  assert.throws(
+    () => assertCssCompaction(before, '.a{color:green}\n.b{color:blue}', kind, 'fixture.js'),
+    /changed CSS text/u
+  )
+  // A comment survived the compaction: it may be reported as changed text (the
+  // normalised oracle sees the comment characters) or by the direct comment check;
+  // either way the guard must throw.
+  assert.throws(
+    () => assertCssCompaction(before, '.a{color:red}\n/* comment */\n.b{color:blue}', kind, 'fixture.js'),
+    /changed CSS text|CSS comments survived/u
+  )
+  // The sheet is unbalanced after the compaction (same normalised text, one brace
+  // missing is caught by the delimiter check).
+  assert.throws(
+    () => assertCssCompaction('.a{color:red', '.a{color:red', kind, 'fixture.js'),
+    /unbalanced/u
+  )
 })
 
 // ── measured build integration ─────────────────────────────────────────────

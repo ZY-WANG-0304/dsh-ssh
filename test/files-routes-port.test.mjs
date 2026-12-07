@@ -9,9 +9,15 @@
 //   * remote work goes through the frozen core service (§18) instead of
 //     `store`/`pool`/`manager`, so `core.state.getHost(id)` replaces
 //     `store.host(id)` and `core.files.*` replaces `RemoteManager`/`TargetPool`;
-//   * a failure body is `core.files.redactError()` (5 fields) plus `stage`/
-//     `action` derived from the code — the same body legacy `sendError` produced
-//     through `enrichFailure`;
+//   * `/files/*` panel routes keep legacy's coded failure body: the 5 fields of
+//     `core.files.redactError()` (plus `stage`/`action` derived from the code),
+//     the same body legacy `sendError` produced through `enrichFailure`. E.2's
+//     `file-missing` / `edit-not-found` are the deliberate code-free 404s
+//     written by `sendPlainJson`;
+//   * `/remote/*` and `/local/*` failures stay text-only: `{ok:false,error}`,
+//     exactly the shape legacy answered. F-05 only redacts that text through the
+//     same core DTO — it adds no `code`/`hint` field, so the port keeps both
+//     legacy shapes side by side;
 //   * `/ssh-remote/jobs` is not ported: §18.10 decision 1 gives it to the core.
 //
 // The fake core implements the frozen §18 surface and delegates `redactError` to

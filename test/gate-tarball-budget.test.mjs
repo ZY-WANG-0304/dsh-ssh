@@ -65,6 +65,28 @@ function assertPinnedLimits(source) {
   }
 }
 
+// Where each measured field comes from. The caps above only matter if the
+// measurement is real: changing `manifest.files.length` to `0` made the
+// file-count cap silently unenforceable while the old pins stayed green
+// (w5a-testmut M100). Pin the exact manifest expression for all three fields.
+const MEASUREMENT_SOURCES = Object.freeze({
+  fileCount: 'manifest.files.length',
+  packedBytes: 'manifest.size',
+  unpackedBytes: 'manifest.unpackedSize'
+})
+
+/** One problem per measured field that no longer reads the pack manifest. */
+function measurementSourceProblems(source) {
+  const problems = []
+  for (const [field, expression] of Object.entries(MEASUREMENT_SOURCES)) {
+    const escaped = expression.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+    if (!new RegExp(`const ${field} = ${escaped}`, 'u').test(source)) {
+      problems.push(`${field} must be measured from \`${expression}\` in scripts/verify.mjs`)
+    }
+  }
+  return problems
+}
+
 // ── 1. the literals are pinned ────────────────────────────────────────────
 
 test('the tarball caps are pinned literals in scripts/verify.mjs', () => {
@@ -87,6 +109,26 @@ test('raising a pinned cap turns the pin red (the reverse case)', () => {
     assert.notEqual(raised, VERIFY_SOURCE, `fixture could not raise ${name}`)
     assert.throws(() => assertPinnedLimits(raised), /changed to 9999999|changed to 9_999_999|budget change/u)
   }
+})
+
+test('the measurements come from the pack manifest, not a literal', () => {
+  assert.deepEqual(measurementSourceProblems(VERIFY_SOURCE), [])
+  // Every "the measurement degenerated to a constant" edit must be caught, and
+  // the pin must fail for the right field (not just any text change).
+  for (const [field, expression] of Object.entries(MEASUREMENT_SOURCES)) {
+    const degenerate = VERIFY_SOURCE.replace(`const ${field} = ${expression}`, `const ${field} = 0`)
+    assert.notEqual(degenerate, VERIFY_SOURCE, `fixture could not replace the ${field} measurement`)
+    const problems = measurementSourceProblems(degenerate)
+    assert.equal(problems.length, 1, `a constant ${field} was not flagged exactly once: ${JSON.stringify(problems)}`)
+    assert.match(problems[0], new RegExp(`^${field} `, 'u'))
+  }
+  // The measured values must feed the shared predicate after the manifest parse.
+  const parsedAt = VERIFY_SOURCE.indexOf('const manifest = parsePackManifest(')
+  const measuredAt = VERIFY_SOURCE.indexOf('const fileCount = manifest.files.length')
+  const checkedAt = VERIFY_SOURCE.indexOf('checkTarballBudget(', measuredAt)
+  assert.ok(parsedAt >= 0, 'verify.mjs must parse the pack manifest')
+  assert.ok(measuredAt > parsedAt, 'the tarball measurements must come from the parsed manifest')
+  assert.ok(checkedAt > measuredAt, 'the measured values must feed checkTarballBudget()')
 })
 
 // ── 2. the predicate's red paths ──────────────────────────────────────────

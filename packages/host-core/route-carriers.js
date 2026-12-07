@@ -376,6 +376,12 @@ export function createCarrierMount({ trustedHosts = [], log = () => {} } = {}) {
       return transaction(() => {
         carrier.active = false
         carriers.delete(kind)
+        // F6 (W5B): detaching the connection service must also drop its
+        // `trustedHosts` grant. Otherwise the web carrier keeps reading the
+        // stale service and keeps admitting a deployment authority the host no
+        // longer publishes. A replacement service publishes fresh declarations
+        // on its own attach.
+        if (kind === 'connection' && connectionService === object) connectionService = null
         cleanup(carrier.bindings)
       })
     }

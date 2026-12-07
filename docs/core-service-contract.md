@@ -359,7 +359,7 @@ shared runtime 的依赖已由包内生成式 `vendor/` 提供（源码层面自
 
 - 安装源码证据：Electron 使用 `connection.fetch` 提供 Desktop 客户端 IPC route surface；Web 使用 `webServer.register`。当前安装的 Desktop Next Host patch 另提供 `desktop-next-webserver`，并配置 `connection`。这说明 Desktop 发行版可同时提供两个 service，但上游 WebServer 文档也记录 Electron/file IPC 模式，不能将两者在所有发行版、Web 模式或 profile 中都视为必需。
 - core Host entry 按运行时选择**一个必需平台 carrier**：`process.versions.electron` 存在时 required 为 `connection`，否则 required 为 `webServer`。不得把 `['webServer', 'connection']` 同时列为 Loader row 的 required injections。此选择只区分 Desktop Electron Host 与 Web Host，不读取或推测用户 profile 配置。
-- Desktop 模式可通过独立的嵌套 `ctx.inject(['webServer'], callback)` 接入可选 Web carrier；该依赖缺失或晚到不得阻止 core/connection 启动。Web 模式不要求 `connection`。父 core fiber 必须在 Host 默认 isolate；carrier 子 fiber 不得覆盖 isolate。现有离线 Cordis 探针验证的只是同 isolate 机制，不是用户 profile 的实际 row 配置。
+- Desktop 模式可通过独立的嵌套 `ctx.inject(['webServer'], callback)` 接入可选 Web carrier；该依赖缺失或晚到不得阻止 core/connection 启动。Web 模式不要求 `connection`。父 core fiber 必须在 Host 默认 isolate；carrier 子 fiber 不得覆盖 isolate。现有离线 Cordis 探针验证的只是同 isolate 机制，不是用户 profile 的实际 row 配置。**Wave 5B 起**，Web 模式在宿主发布 `connection` 时会以独立的可选 `ctx.inject(['connection'], …)` 附着该 carrier（晚到回放已注册路由、detach 时撤销其 `trustedHosts` 授权、服务缺失/注入失败只记诊断 warn 不阻塞启动），仅用于与宿主 `/api` 的 Host 围栏对齐（`dsh web --trusted-host` 对 split 路由生效）；「Web 模式不要求 `connection`」的契约不变。
 - Cordis 4.1.0 的 `ctx.inject` 会将声明的每个 service 都作为 required dependency；对单个服务的嵌套 `ctx.inject` fiber 可独立等待该服务，不会让父 apply 的 Loader row 声明同时依赖两个 carrier。
 
 ### 15.2 可选 carrier hub 行为
@@ -380,7 +380,7 @@ hub 支持平台 required carrier 与晚到/缺失的可选 carrier。
 - 至少一个平台 carrier 必须在 core service 发布给消费者前附着；否则 core provider 明确保持未就绪/不提供 feature service，不能把 route 注册伪装成成功。运行模式依赖与加载顺序必须用实际安装 Cordis 机制测试，不能仅用 mock 假定。
 - 路由批次挂载到当前已附着的所有 carrier。初次注册跨多个 carrier 时按事务处理：任一 mount 失败，回滚该批次在其他 carrier 上的成功挂载并保留原始与清理错误。
 - 迟到 carrier 附着时，先将全部现有活动路由挂载到该 carrier；任一失败即逆序回滚该 carrier 本次所有挂载，拒绝附着并记录可观察诊断，不能误卸载已有 carrier 上仍正常工作的 routes。
-- 某个 carrier 卸载时，只清理其自身所拥有的挂载句柄；其他 carrier 上的同一路由继续可用。feature disposer 清理该 feature 在全部 carrier 上的挂载；hub dispose 先封闭路由，再清理所有 carrier 和路由资源。
+- 某个 carrier 卸载时，只清理其自身所拥有的挂载句柄；其他 carrier 上的同一路由继续可用。feature disposer 清理该 feature 在全部 carrier 上的挂载；hub dispose 先封闭路由，再清理所有 carrier 和路由资源。Wave 5B 起 `connection` carrier detach 时同时清掉 hub 持有的 `connectionService` 引用（含替换服务守卫），旧 `trustedHosts` 授权不会被后续请求继续读取（F6）。
 - 单 carrier 的 Desktop-only `connection` 与 Web-only `webServer`、双 carrier、可选 carrier 迟到/卸载、冲突/回滚和关闭后旧 handler 失效均须有测试。测试替身不等于 live Desktop/Web Host 验收。
 
 ### 15.3 当前适用边界

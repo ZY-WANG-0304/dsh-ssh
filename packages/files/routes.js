@@ -376,10 +376,59 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
   }
 
   /**
+   * W5B P2-F1: the one sentence a failure body gets when the core itself can no
+   * longer process it. `redactError` starts with `assertOpen()`
+   * (`packages/host-core/files-access.js`), and the facade wraps the call with
+   * its own closed flag, so a request that fails *after* the runtime was
+   * disposed would throw from the redaction itself (`files-closed` / `Core
+   * facade is disposed`). A failure body must never throw: the carriers return
+   * the handler promise to the host without a catch, so a rejected handler
+   * becomes an unhandled rejection and Node treats that as fatal.
+   *
+   * The fallback is deliberately code-free: `files-closed` is not a catalog
+   * code, and inventing one would change the §18.4 surface. It is also a fixed
+   * sentence instead of the raw error text, because this side cannot guarantee
+   * a mask for an arbitrary message once the core is down.
+   */
+  const CLOSED_FAILURE_TEXT = '文件服务已经停止，等插件重新加载后再试。'
+
+  /**
+   * Last-resort masking for the fallback: the route still owns the path strings
+   * this very request named, so even a future fallback wording that spells one
+   * of them stays masked. `[local path]` is the same placeholder `redactText`
+   * uses for this machine's layout.
+   */
+  const maskRequestedPaths = (text, paths) => {
+    let out = String(text)
+    for (const path of paths) {
+      if (typeof path !== 'string' || !path) continue
+      out = out.split(path).join('[local path]')
+    }
+    return out
+  }
+
+  /**
    * The core's 5-field redacted DTO (§18.4). `paths` are the strings this very
    * request named, which are exactly what an fs error would echo back.
+   *
+   * W5B P2-F1: never let the redaction itself reject the handler. Every caller
+   * inherits the guard from here — the seven text-only failures
+   * (`sendTextFailure`), the coded failures (`sendRedacted`), the picker's
+   * `browse` reason and the transfer log line's masked text.
    */
-  const redact = (error, paths = []) => core.files.redactError(error, { paths })
+  const redact = (error, paths = []) => {
+    try {
+      return core.files.redactError(error, { paths })
+    } catch {
+      return {
+        code: '',
+        message: maskRequestedPaths(CLOSED_FAILURE_TEXT, paths),
+        hint: '',
+        hintEn: '',
+        retryable: false
+      }
+    }
+  }
 
   /**
    * One failure body whose readable halves never carry this machine's layout.
@@ -415,6 +464,11 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
    * error echoes the absolute local path it walked, and SEC-06 (legacy
    * `sendRedactedError`) exists to keep exactly that off the wire. `paths` are
    * the strings this very request named, which are what the error would echo.
+   *
+   * W5B P2-F1: when the runtime is already disposed, `redact` degrades to its
+   * fixed code-free sentence instead of rejecting (see its comment above); the
+   * body stays `{ok:false,error}`, so this route's shape contract holds even in
+   * the shutdown window.
    */
   const sendTextFailure = (res, error, paths = []) =>
     sendJson(res, 400, { ok: false, error: redact(error, paths).message })

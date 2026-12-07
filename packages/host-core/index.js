@@ -3,6 +3,7 @@
 // the private shared runtime and the optional carrier hub.
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import { errorText, redactText } from './vendor/util.js'
 import { createSharedRuntime } from './shared-runtime.js'
 import { createCarrierMount } from './route-carriers.js'
 import { provideCore } from './provider.js'
@@ -11,6 +12,34 @@ import { createJobsRoutes } from './jobs-route.js'
 const name = '@looooong/dsh-ssh-core'
 const desktop = Boolean(process.versions.electron)
 const inject = [desktop ? 'connection' : 'webServer']
+
+/**
+ * Split-mode console sink: the same shape as the legacy `createPluginLog`
+ * (one `[ssh-remote]`-prefixed line per level, redacted before printing)
+ * without dragging the legacy Host in. W5B F8: before this the split packages
+ * passed no `log` at all, so a blocked request or a corrupt `state.json` was
+ * silent in a split-only profile. A logger must never take the runtime down:
+ * redaction and the console write are both best-effort.
+ */
+function createCoreLog({ context = () => null, out = console, prefix = '[ssh-remote]' } = {}) {
+  return (level, message) => {
+    const raw = String(message ?? '')
+    let text = raw
+    try {
+      text = redactText(raw, context())
+    } catch {
+      text = raw
+    }
+    const line = `${prefix} ${text}`
+    try {
+      if (level === 'error' && typeof out.error === 'function') out.error(line)
+      else if (level === 'warn' && typeof out.warn === 'function') out.warn(line)
+      else if (typeof out.log === 'function') out.log(line)
+    } catch {
+      // A broken console sink is not a reason to fail a request.
+    }
+  }
+}
 
 async function apply(ctx) {
   if (typeof ctx?.effect !== 'function' || typeof ctx?.get !== 'function' ||
@@ -22,8 +51,14 @@ async function apply(ctx) {
     throw new TypeError(`Required ${inject[0]} carrier is unavailable`)
   }
   const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
-  const runtime = createSharedRuntime({ dshHome })
-  const hub = createCarrierMount()
+  // The store and the carrier hub own the shared runtime. `logContext` starts as
+  // the deployment's DSH home; every runtime-owned path lives under it, so a
+  // corrupt `state.json` backup path is masked as `[local path]` even before the
+  // store finishes loading.
+  const logContext = { paths: [dshHome] }
+  const log = createCoreLog({ context: () => logContext })
+  const runtime = createSharedRuntime({ dshHome, log })
+  const hub = createCarrierMount({ log })
   try {
     // Reverse unwinding: provision/consumers -> facade/routes -> hub -> runtime.
     ctx.effect(() => () => runtime.dispose())
@@ -33,6 +68,32 @@ async function apply(ctx) {
       ctx.inject(['webServer'], (inner) => hub.attachWebServer(inner.get('webServer')))
     } else {
       hub.attachWebServer(platform)
+      // W5B F1: the Web profile does not *require* the host's `connection`
+      // service, but when the host publishes one (`dsh web --trusted-host`) the
+      // carrier hub must see its `trustedHosts` exactly like the legacy
+      // `registerTransports` path; otherwise a domain/reverse-proxy deployment
+      // keeps `/api` reachable while split `/ssh-remote/{files,terminal,jobs}`
+      // routes answer 403. Optional by contract: an unavailable service, a
+      // context without the inject seam, or a service that never mounts must not
+      // block core startup; a late mount replays the already-registered routes;
+      // and the returned disposer releases the carrier when the service detaches
+      // (the hub also drops the stale reference, see route-carriers.js F6).
+      if (typeof ctx.inject === 'function') {
+        try {
+          ctx.inject(['connection'], (inner) => {
+            let connection = null
+            try {
+              connection = inner.get('connection')
+            } catch {
+              connection = null
+            }
+            if (!connection?.fetch || typeof connection.fetch.register !== 'function') return undefined
+            return hub.attachConnection(connection)
+          })
+        } catch (error) {
+          log('warn', `[ssh-remote] connection carrier unavailable: ${errorText(error)}`)
+        }
+      }
     }
     // §18 decision 1: `/ssh-remote/jobs` is core infrastructure, not a files
     // endpoint. The registry already allocates that path to this package id, so

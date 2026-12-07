@@ -313,42 +313,192 @@ function scanModule(relative, source) {
 }
 
 /**
- * Known raw sites outside this wave's write scope. Each entry is a code snippet
- * that must still match at least one finding: fixing the site without deleting
- * the exemption is a failure too (the ratchet must not rot).
+ * Known raw sites outside this wave's write scope.
+ *
+ * Each entry pins ONE exact statement (whitespace-normalized, whole-line) and
+ * the exact number of times that statement may appear in the file. The old
+ * exemption matched `finding.text.includes(match)` with only a lower bound, so a
+ * NEW unredacted sink that happened to contain an exempt substring stayed green
+ * (w5a-testmut M179: a second `return sendError(res, 400, error)` in
+ * `lib/routes/metrics.js` passed). Now the statement text and the occurrence
+ * count are the identity: a new matching line makes the count wrong, and a
+ * differently-worded wrapper is simply not exempt. Fixing a site without
+ * deleting/updating its entry is still red (the ratchet must not rot).
  */
 const EXEMPT = {
   'lib/routes/files-extra.js': [
-    { match: "error: error.message || '该路径是目录", reason: 'file-is-directory 文案由 lib/editor.js 生成（本轮范围外）；该错误码不代表 fs 路径' },
-    { match: 'return sendError(res, 400, error, { outcome:', reason: 'sendError 的 describeError 透传；files-extra 不在本轮范围' },
-    { match: 'sendError(res, 400, error)', reason: 'SyntaxError 分支；同上' }
+    {
+      text: "if (code === 'file-is-directory') return sendJson(res, 400, { ok: false, error: error.message || '该路径是目录，不能当作文件打开' })",
+      count: 1,
+      reason: 'file-is-directory 文案由 lib/editor.js 生成（本轮范围外）；该错误码不代表 fs 路径'
+    },
+    {
+      text: 'return sendError(res, 400, error, { outcome: String(error?.outcome || \'\') })',
+      count: 1,
+      reason: 'sendError 的 describeError 透传；files-extra 不在本轮范围'
+    },
+    {
+      text: 'if (error instanceof SyntaxError) return sendError(res, 400, error)',
+      count: 1,
+      reason: 'SyntaxError 分支；同上'
+    }
   ],
   'lib/routes/metrics.js': [
-    { match: 'return sendError(res, 400, error)', reason: '采样失败透传；metrics 不在本轮范围' }
+    {
+      text: 'return sendError(res, 400, error)',
+      count: 1,
+      reason: '采样失败透传；metrics 不在本轮范围'
+    }
   ],
   'lib/routes/route-routes.js': [
-    { match: '线路配置写入失败：${errorText(error)}', reason: '线路配置写入失败会把 fs 报错（含 state 路径）带进文案；route-routes 不在本轮范围' },
-    { match: 'return sendError(res, statusForError(error), error)', reason: '线路操作失败透传；同上' }
+    {
+      text: 'throw codedError(\'config-write-failed\', `线路配置写入失败：${errorText(error)}`)',
+      count: 1,
+      reason: '线路配置写入失败会把 fs 报错（含 state 路径）带进文案；route-routes 不在本轮范围'
+    },
+    {
+      text: 'return sendError(res, statusForError(error), error)',
+      count: 1,
+      reason: '线路操作失败透传；同上'
+    }
   ],
   'lib/routes/known-hosts.js': [
-    { match: 'known-hosts read failed', reason: 'known-hosts 日志为控制台通道；不在本轮范围' },
-    { match: 'known-hosts pending read failed', reason: '同上' },
-    { match: 'forget host key failed', reason: '同上' },
-    { match: 'closeHost failed after forgetting', reason: '同上' },
-    { match: 'confirm host key failed', reason: '同上' },
-    { match: 'closeHost failed after confirming', reason: '同上' },
-    { match: 'return sendError(res, 400, error)', reason: 'known-hosts 路由失败透传；同上' }
+    {
+      text: 'log?.(\'warn\', `[ssh] known-hosts read failed: ${errorText(error)}`)',
+      count: 1,
+      reason: 'known-hosts 日志为控制台通道；不在本轮范围'
+    },
+    {
+      text: 'return sendError(res, 400, error)',
+      count: 6,
+      reason: 'known-hosts 路由失败透传（六个 handler 各一处）；同上'
+    },
+    {
+      text: 'log?.(\'warn\', `[ssh] known-hosts pending read failed: ${errorText(error)}`)',
+      count: 1,
+      reason: '同上'
+    },
+    {
+      text: 'log?.(\'warn\', `[ssh] forget host key failed for ${displayHostKey(hostKey)}: ${errorText(error)}`)',
+      count: 1,
+      reason: '同上'
+    },
+    {
+      text: 'log?.(\'warn\', `[ssh] closeHost failed after forgetting ${displayHostKey(hostKey)}: ${errorText(error)}`)',
+      count: 1,
+      reason: '同上'
+    },
+    {
+      text: 'log?.(\'warn\', `[ssh] confirm host key failed for ${displayHostKey(hostKey)}: ${errorText(error)}`)',
+      count: 1,
+      reason: '同上'
+    },
+    {
+      text: 'log?.(\'warn\', `[ssh] closeHost failed after confirming ${displayHostKey(hostKey)}: ${errorText(error)}`)',
+      count: 1,
+      reason: '同上'
+    }
   ],
   'lib/routes/forwards.js': [
-    { match: '列出转发规则失败', reason: 'forwards 日志为控制台通道；不在本轮范围' },
-    { match: '的转发失败', reason: 'forwards 重新确认日志；同上' },
-    { match: 'return sendError(res, 400, error)', reason: '转发规则失败透传；同上' },
-    { match: 'error: errorText(error)', reason: '转发端口扫描的降级行；同上' },
-    { match: 'return sendError(res, 400, error, {', reason: '转发操作失败透传；同上' }
+    {
+      text: 'log(\'warn\', `[forward] 列出转发规则失败: ${errorText(error)}`)',
+      count: 1,
+      reason: 'forwards 日志为控制台通道；不在本轮范围'
+    },
+    {
+      text: 'return sendError(res, 400, error)',
+      count: 1,
+      reason: '转发规则失败透传；同上'
+    },
+    {
+      text: 'result = { remote: [], local: [], scannedAt: nowIso(), error: errorText(error) }',
+      count: 1,
+      reason: '转发端口扫描的降级行；同上'
+    },
+    {
+      text: 'return sendError(res, 400, error, {',
+      count: 2,
+      reason: '转发操作失败透传（两个 handler）；同上'
+    },
+    {
+      text: 'log(\'warn\', `[forward] 重新确认 ${host?.name || host?.id || \'设备\'} 的转发失败: ${errorText(error)}`)',
+      count: 1,
+      reason: 'forwards 重新确认日志；同上'
+    }
   ],
   'lib/routes/terminal.js': [
-    { match: 'sendError(res, statusForError(name, error), error)', reason: '终端失败透传；terminal 不在本轮范围' }
+    {
+      text: 'return sendError(res, statusForError(name, error), error)',
+      count: 1,
+      reason: '终端失败透传；terminal 不在本轮范围'
+    }
   ]
+}
+
+/**
+ * The reviewed exemption budget (audit w5b / w5a-testmut M179): the number of raw
+ * sink sites the table above accounts for, and the number of those that are the
+ * bare `return sendError(res, 400, error)` shape. Both are upper bounds as well
+ * as lower bounds: a new leak that matches an exempt statement trips the exact
+ * per-entry `count`, and a new bare outlet trips this count even if somebody
+ * widened the table to match it. Raising either is a reviewed security decision,
+ * never a make-it-green edit.
+ */
+const PINNED_EXEMPTED_SITES = 25
+const PINNED_BARE_SEND_ERROR_EXITS = 8
+/** The most dangerous shape: a 400 failure that serializes the raw producer error. */
+const BARE_SEND_ERROR_EXIT = /^return sendError\(res, 400, error\)$/u
+
+/** Collapse runs of whitespace so an indentation/line-wrap edit is not an identity change. */
+function normalizeStatement(text) {
+  return String(text ?? '').replace(/\s+/gu, ' ').trim()
+}
+
+/**
+ * Applies the exemption table to scanned findings by exact statement identity.
+ * Returns the matched/unmatched findings plus every count that drifted from its
+ * pinned value (both a stale entry with 0 hits and a new duplicate sink).
+ */
+function auditFindings(findings, exempt = EXEMPT) {
+  const matched = new Map()
+  for (const [file, entries] of Object.entries(exempt)) matched.set(file, entries.map(() => 0))
+  const exempted = []
+  const unexempted = []
+  for (const finding of findings) {
+    const allow = exempt[finding.file]
+    const index = allow
+      ? allow.findIndex((entry) => normalizeStatement(finding.text) === normalizeStatement(entry.text))
+      : -1
+    if (index < 0) {
+      unexempted.push(finding)
+      continue
+    }
+    matched.get(finding.file)[index] += 1
+    exempted.push(finding)
+  }
+  const countProblems = []
+  for (const [file, entries] of Object.entries(exempt)) {
+    entries.forEach((entry, index) => {
+      const hits = matched.get(file)[index]
+      if (hits !== entry.count) {
+        countProblems.push(
+          `${file}: exemption pins exactly ${entry.count} matching line(s), found ${hits} — ${normalizeStatement(entry.text)}`
+        )
+      }
+    })
+  }
+  return { exempted, unexempted, countProblems }
+}
+
+/** Every finding the scanner reports for the route modules the registry imports. */
+function allRouteFindings() {
+  const { imports } = routeRegistry()
+  const findings = []
+  for (const entry of imports) {
+    const relative = entry.module.replace(/^\.\//u, 'lib/')
+    findings.push(...scanModule(relative, read(relative)))
+  }
+  return findings
 }
 
 test('SEC-09 registry: every register*Routes import of lib/routes.js is scanned and registered', () => {
@@ -385,47 +535,77 @@ test('SEC-09 registry: every register*Routes import of lib/routes.js is scanned 
 })
 
 test('SEC-09 static gate: every user-visible failure sink is redacted or explicitly exempted', () => {
-  const { imports } = routeRegistry()
-  const findings = []
-  const exempt = new Map()
-  for (const [file, entries] of Object.entries(EXEMPT)) {
-    exempt.set(file, entries.map((entry) => ({ ...entry, matched: 0 })))
-  }
-
-  for (const entry of imports) {
-    const relative = entry.module.replace(/^\.\//u, 'lib/')
-    const source = read(relative)
-    const found = scanModule(relative, source)
-    const allow = exempt.get(relative)
-    if (!allow) {
-      findings.push(...found)
-      continue
-    }
-    for (const finding of found) {
-      const hit = allow.find((candidate) => finding.text.includes(candidate.match))
-      if (!hit) {
-        findings.push(finding)
-        continue
-      }
-      hit.matched += 1
-    }
-  }
+  const findings = allRouteFindings()
+  const { exempted, unexempted, countProblems } = auditFindings(findings)
 
   assert.deepEqual(
-    findings.map((finding) => `${finding.file}:${finding.line} ${finding.text}`),
+    unexempted.map((finding) => `${finding.file}:${finding.line} ${finding.text}`),
     [],
-    `unredacted failure sink(s) found — wrap the error in redactText/failureMessage or ask root for an exemption:\n${findings.map((finding) => `${finding.file}:${finding.line} ${finding.text}`).join('\n')}`
+    `unredacted failure sink(s) found — wrap the error in redactText/failureMessage or ask root for an exemption:\n${unexempted.map((finding) => `${finding.file}:${finding.line} ${finding.text}`).join('\n')}`
   )
 
-  // Ratchet: an exemption whose code is gone must be removed with it.
-  const rot = []
-  for (const [file, entries] of Object.entries(EXEMPT)) {
-    const live = exempt.get(file)
-    entries.forEach((entry, index) => {
-      if (live[index].matched === 0) rot.push(`${file}: exemption no longer matches any code line — ${entry.match}`)
-    })
+  // Ratchet + upper bound: an exemption whose code is gone must be removed with
+  // it, and an exemption with more matches than pinned is a new raw sink that
+  // happened to copy the exempt statement (w5a-testmut M179).
+  assert.deepEqual(countProblems, [], `exemption table drifted from the pinned sites:\n${countProblems.join('\n')}`)
+
+  // The reviewed security budget: exactly this many raw sites are exempt, and
+  // exactly this many of them are the bare `return sendError(res, 400, error)`
+  // shape (a new bare outlet is red even if the table were widened to match it).
+  assert.equal(exempted.length, PINNED_EXEMPTED_SITES, 'the number of raw sink sites drifted from the pinned exemption budget')
+  const bare = exempted.filter((finding) => BARE_SEND_ERROR_EXIT.test(normalizeStatement(finding.text)))
+  assert.equal(
+    bare.length,
+    PINNED_BARE_SEND_ERROR_EXITS,
+    'the number of bare `return sendError(res, 400, error)` outlets drifted from the pinned budget'
+  )
+})
+
+test('SEC-09 static gate: the exemption ratchet cannot be widened by a new sink or a looser entry', () => {
+  const findings = allRouteFindings()
+  const baseline = auditFindings(findings)
+  assert.deepEqual(baseline.unexempted, [])
+  assert.deepEqual(baseline.countProblems, [])
+
+  // Exactly the M179 mutation shape: the same exempt statement appears twice in
+  // metrics.js. The exact per-entry count must catch it.
+  const metricsLine = findings.find(
+    (finding) => finding.file === 'lib/routes/metrics.js' && normalizeStatement(finding.text) === 'return sendError(res, 400, error)'
+  )
+  assert.ok(metricsLine, 'the exempt metrics site must still be present')
+  const duplicated = [...findings, { ...metricsLine, line: 999 }]
+  const duplicateAudit = auditFindings(duplicated)
+  assert.equal(duplicateAudit.unexempted.length, 0, 'a copied exempt line is matched by the table…')
+  assert.equal(duplicateAudit.countProblems.length, 1, '…but its occurrence count must exceed the pin')
+  assert.match(duplicateAudit.countProblems[0], /pins exactly 1 matching line\(s\), found 2/u)
+
+  // The substring escape hatch is gone: wrapping the exempt statement inside a
+  // new function (the exact M179 mutation) is a different statement, so it is
+  // simply not exempt.
+  const wrapped = [
+    ...findings,
+    {
+      file: 'lib/routes/metrics.js',
+      line: 998,
+      text: 'function __probeUnredactedSink(res, error) { return sendError(res, 400, error) }'
+    }
+  ]
+  const wrappedAudit = auditFindings(wrapped)
+  assert.equal(wrappedAudit.unexempted.length, 1)
+  assert.match(wrappedAudit.unexempted[0].text, /__probeUnredactedSink/u)
+  assert.deepEqual(wrappedAudit.countProblems, [], 'the new sink is unexempted rather than being counted as the old one')
+
+  // Widening the table to match the duplicate still trips the bare-outlet budget.
+  const widened = {
+    ...EXEMPT,
+    'lib/routes/metrics.js': EXEMPT['lib/routes/metrics.js'].map((entry) => (
+      normalizeStatement(entry.text) === 'return sendError(res, 400, error)' ? { ...entry, count: 2 } : entry
+    ))
   }
-  assert.deepEqual(rot, [], `stale exemption(s):\n${rot.join('\n')}`)
+  const widenedAudit = auditFindings(duplicated, widened)
+  assert.deepEqual(widenedAudit.countProblems, [], 'fixture: a widened entry accounts for both sites')
+  const widenedBare = widenedAudit.exempted.filter((finding) => BARE_SEND_ERROR_EXIT.test(normalizeStatement(finding.text)))
+  assert.equal(widenedBare.length, PINNED_BARE_SEND_ERROR_EXITS + 1, 'the bare-outlet cap must make the widened table fail')
 })
 
 test('SEC-09 static gate: the detector is not vacuous (plants are caught)', () => {
