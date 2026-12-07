@@ -143,11 +143,12 @@ test('the built bundle carries no xterm body; the vendor lives in a package-loca
   assert.match(VENDOR, /require\.async\(TERMINAL_VENDOR_CHUNK\)/u)
   assert.match(VENDOR, /typeof value === 'function' \? value\(\) : value/u)
   assert.match(VENDOR, /return \{ XTerm: xterm\.Terminal, FitAddon: fit\.FitAddon \}/u)
-  // The terminal view asks for the cached engine and loads the chunk before it
-  // constructs anything.
+  // The terminal view asks for the cached engine and wires the loader before it
+  // constructs anything (wave 6 moved the direct call into terminalEngineWatch,
+  // which owns the deadline and the page-level ready subscription).
   assert.match(VIEW, /const engine = terminalVendorReady\(\)/u)
   assert.match(VIEW, /const \{ XTerm, FitAddon \} = engine/u)
-  const loadAt = VIEW.indexOf('loadTerminalVendor()')
+  const loadAt = VIEW.indexOf('load: loadTerminalVendor')
   const constructAt = VIEW.indexOf('new XTerm(')
   assert.ok(loadAt > 0 && constructAt > loadAt, 'the engine must be requested before the terminal is built')
   assert.equal(VIEW.split('new XTerm(').length - 1, 1, 'only the mount effect may create an xterm')
@@ -166,8 +167,8 @@ test('the vendor accessor accepts the lazy factory and the aggregate eager modul
   }
   assert.equal(context.terminalVendorModule(lazy), eager)
   assert.equal(calls, 1)
-  // Exactly one call site: the mount effect requests the engine on first open.
-  assert.equal(VIEW.split('loadTerminalVendor(').length - 1, 1, 'the loader is called only from the mount effect')
+  // Exactly one call site: the mount effect wires the loader on first open.
+  assert.equal(VIEW.split('load: loadTerminalVendor').length - 1, 1, 'the loader is wired only from the mount effect')
 })
 
 test('the committed chunk registers its factory and materializes xterm on demand', () => {

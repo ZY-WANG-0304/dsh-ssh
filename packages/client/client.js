@@ -32,6 +32,13 @@ const NS = '@looooong/dsh-ssh-client'
     //     page: the generated chunk body is one IIFE, so a second execution is
     //     safe, and if it ever fails the vendor parked by the previous execution
     //     is used as a fallback (the terminal keeps working until a page refresh);
+    //   * a view whose load failed or stalled does not have to be the one that
+    //     recovers: it subscribes to `onTerminalVendorReady` while it waits (and
+    //     after a failure), so another tab's retry, or the stalled request finally
+    //     landing, remounts it without a per-tab Retry click. The bounded wait that
+    //     turns a hung request into a retryable failure lives in the view
+    //     (63-terminal-view.js, `terminalEngineWatch`), not here: this loader owns
+    //     the single page-level request, not the per-tab status;
     //   * anything else (no chunk route, chunk 404, blocked script) rejects with a
     //     readable error; the terminal view shows it with a Retry button instead of
     //     a white pane, and the rest of the plugin is unaffected.
@@ -62,6 +69,12 @@ const NS = '@looooong/dsh-ssh-client'
     const TERMINAL_VENDOR_GLOBAL = '__dshSshTerminalVendor'
     let terminalVendorCache = null
     let terminalVendorLoading = null
+    // Page-level "the engine has landed" subscribers (w6-engine-ux F8). A tab
+    // that already failed cannot notice another tab's later success by itself --
+    // its own load promise is already settled rejected -- and a tab whose request
+    // stalled only gets a status deadline (63) without cancelling the request.
+    // Publishing here, once per page, wakes every waiting view so it can remount.
+    const terminalVendorWaiters = new Set()
 
     // The aggregate twin passes a ready module object; the lazy/older shape is a
     // memoized factory. Both are accepted (and a chunk export may be either).
@@ -162,6 +175,56 @@ const NS = '@looooong/dsh-ssh-client'
       }
     }
 
+    // Publishes the engine once per page and wakes every waiting view. The first
+    // success wins: a late resolution of an earlier stalled request must not
+    // replace the engine a newer attempt installed, nor notify the page twice.
+    function terminalVendorPublish(vendor) {
+      if (!terminalVendorCache) {
+        terminalVendorCache = vendor
+        terminalVendorNotifyReady()
+      }
+      return terminalVendorCache
+    }
+
+    function terminalVendorNotifyReady() {
+      // Snapshot then clear: a listener unsubscribes itself while it runs, and a
+      // listener that throws must not starve the other waiting tabs.
+      const waiters = [...terminalVendorWaiters]
+      terminalVendorWaiters.clear()
+      for (const waiter of waiters) {
+        try { waiter() } catch { /* keep the other waiting tabs alive */ }
+      }
+    }
+
+    /**
+     * Page-level "the engine chunk landed" notification (w6-engine-ux F8).
+     *
+     * The view subscribes while its mount effect is still waiting for the engine
+     * -- including after a failure, which is what lets a failed tab follow a later
+     * success in another tab. Returns an unsubscribe for the effect cleanup. The
+     * event fires once per page and is NOT replayed: a caller that can mount after
+     * the engine landed checks `terminalVendorReady()` first (the mount effect
+     * does), and a subscriber added after that point must unsubscribe on unmount.
+     */
+    function onTerminalVendorReady(callback) {
+      if (typeof callback !== 'function') return () => {}
+      if (terminalVendorCache) return () => {}
+      terminalVendorWaiters.add(callback)
+      return () => { terminalVendorWaiters.delete(callback) }
+    }
+
+    /**
+     * Retry entry point for the view: forgets an in-flight single-flight load so
+     * the next `loadTerminalVendor()` starts a FRESH request. The old request is
+     * not cancelled (a `require.async`/`<script>` load has no abort handle we
+     * own); if it ever lands it still publishes, because the first success wins.
+     * The identity guard in `loadTerminalVendor` keeps the abandoned attempt's
+     * completion from clearing a newer attempt's slot.
+     */
+    function terminalVendorRetryLoad() {
+      terminalVendorLoading = null
+    }
+
     // Cached, single-flight, retryable: a rejected load clears the pending slot so
     // the view's Retry button simply calls this again. A malformed EAGER vendor
     // (the aggregate twin, or a hot-swapped bundle that defines broken bindings)
@@ -177,17 +240,16 @@ const NS = '@looooong/dsh-ssh-client'
       } catch (error) {
         return Promise.reject(error)
       }
-      if (bundled) {
-        terminalVendorCache = bundled
-        return Promise.resolve(bundled)
-      }
-      terminalVendorLoading = terminalVendorChunk(name)
-        .then((vendor) => {
-          terminalVendorCache = vendor
-          return vendor
-        })
-        .finally(() => { terminalVendorLoading = null })
-      return terminalVendorLoading
+      if (bundled) return Promise.resolve(terminalVendorPublish(bundled))
+      const pending = terminalVendorChunk(name).then((vendor) => terminalVendorPublish(vendor))
+      // Clear only this attempt's slot (see terminalVendorRetryLoad): an abandoned
+      // request settling late must never clear a newer attempt's single-flight
+      // promise and let a third concurrent request start.
+      const loading = pending.finally(() => {
+        if (terminalVendorLoading === loading) terminalVendorLoading = null
+      })
+      terminalVendorLoading = loading
+      return loading
     }
 
     // Synchronous probe for the mount effect: null until the chunk has landed.
@@ -10772,7 +10834,7 @@ Object.assign(DICT.zh, {
 'terminal.connecting': '正在连接终端…',
 'terminal.engineLoading': '正在加载终端引擎…',
 'terminal.engineFailed': '终端引擎加载失败',
-'terminal.engineHint': '检查网络后重试；若一直失败，请升级 DeepSeek Harness',
+'terminal.engineHint': '检查网络后重试；若一直失败，请刷新页面',
 'terminal.dead': '远端进程已结束（exit {code}）',
 'terminal.deadUnknown': '远端进程已结束',
 'terminal.closed': '会话已结束',
@@ -10796,7 +10858,7 @@ Object.assign(DICT.en, {
 'terminal.connecting': 'Connecting terminal…',
 'terminal.engineLoading': 'Loading terminal engine…',
 'terminal.engineFailed': 'Terminal engine failed to load',
-'terminal.engineHint': 'Check the network and retry; if it keeps failing, upgrade DeepSeek Harness',
+'terminal.engineHint': 'Check the network and retry; if it keeps failing, refresh the page',
 'terminal.dead': 'Remote process ended (exit {code})',
 'terminal.deadUnknown': 'Remote process ended',
 'terminal.closed': 'Session ended',
@@ -11820,6 +11882,7 @@ const TERMINAL_POLL_LIMIT = 4
 const TERMINAL_RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 10000]
 const TERMINAL_REQUEST_TIMEOUT_MS = 15000
 const TERMINAL_READ_TIMEOUT_SLACK_MS = 10000
+const TERMINAL_ENGINE_LOAD_TIMEOUT_MS = 20000
 const TERMINAL_SCREEN_READER_STORE = 'dsh-ssh-remote.terminal-screen-reader'
 
 function terminalScreenReaderEnabled() {
@@ -12674,6 +12737,76 @@ onClick: () => select(item.id)
 }, labelOf(item.id))))
 }
 
+/**
+* Bounded wait for the on-demand terminal engine chunk (w6-engine-ux F8).
+*
+* The chunk request can hang instead of failing (a dead network, or a stale
+* shell whose <script> fallback never fires load/error). This watcher turns
+* the deadline into one retryable status: on timeout it reports the failure
+* but KEEPS listening, because the underlying promise is not cancelled -- a
+* `require.async`/`<script>` load has no abort handle we own -- and a late
+* success still lands in the page cache. The same subscription heals a tab
+* whose load already failed while another tab later succeeds, so a failed
+* tab follows the page instead of needing a manual Retry per tab.
+*
+* @param {object} options
+* @param {() => Promise<object>} options.load shared page-level loader
+*   (loadTerminalVendor in 05-vendor-xterm.js).
+* @param {(listener: () => void) => () => void} options.subscribe page-level
+*   engine-ready notification (onTerminalVendorReady in 05-vendor-xterm.js).
+* @param {number} options.timeoutMs deadline for the first attempt.
+* @param {() => void} options.onReady engine landed: remount the terminal.
+* @param {(error: Error) => void} options.onFailed the load failed or stalled.
+* @returns {() => void} disposer for the mount effect: clears the deadline and
+*   drops the subscription; any late callback is ignored.
+*/
+function terminalEngineWatch(options) {
+const { load, subscribe, timeoutMs, onReady, onFailed } = options
+let timer = 0
+let unsubscribe = null
+let ready = false
+let reported = false
+const stopTimer = () => {
+if (!timer) return
+clearTimeout(timer)
+timer = 0
+}
+const dropSubscription = () => {
+const drop = unsubscribe
+unsubscribe = null
+if (typeof drop !== 'function') return
+try { drop() } catch { /* already dropped */ }
+}
+const land = () => {
+if (ready) return
+ready = true
+stopTimer()
+dropSubscription()
+onReady()
+}
+const fail = (error) => {
+if (ready || reported) return
+reported = true
+stopTimer()
+onFailed(error)
+}
+unsubscribe = subscribe(land)
+timer = setTimeout(() => {
+timer = 0
+fail(new Error(`terminal engine chunk load timed out after ${timeoutMs} ms`))
+}, timeoutMs)
+try {
+load().then(land, fail)
+} catch (error) {
+fail(error)
+}
+return () => {
+ready = true
+stopTimer()
+dropSubscription()
+}
+}
+
 function TerminalView(props) {
 const address = typeof props?.address === 'string' ? props.address : ''
 const visible = props?.visible !== false
@@ -12723,20 +12856,29 @@ const engine = terminalVendorReady()
 if (!engine) {
 setStatus({ kind: 'engine' })
 let cancelled = false
-runtimeRef.current.retry = () => { if (!cancelled) setEngineEpoch((value) => value + 1) }
-void loadTerminalVendor()
-.then(() => {
+const stopEngineWatch = terminalEngineWatch({
+load: loadTerminalVendor,
+subscribe: onTerminalVendorReady,
+timeoutMs: TERMINAL_ENGINE_LOAD_TIMEOUT_MS,
+onReady: () => {
 if (cancelled || !alive) return
 setEngineEpoch((value) => value + 1)
-})
-.catch((error) => {
+},
+onFailed: (error) => {
 if (cancelled || !alive) return
 console.warn('[dsh-ssh-remote] terminal engine failed to load', error)
 setLiveStatus({ kind: 'engineFailed', detail: terminalErrorText(error), hint: t('terminal.engineHint') })
+}
 })
+runtimeRef.current.retry = () => {
+if (cancelled) return
+terminalVendorRetryLoad()
+setEngineEpoch((value) => value + 1)
+}
 return () => {
 cancelled = true
 alive = false
+stopEngineWatch()
 runtimeRef.current.retry = null
 }
 }

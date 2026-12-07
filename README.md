@@ -276,7 +276,7 @@ npm run e2e:fake  # 假 SSH/loopback 端到端（15 场景，不需要真机）
 
 界面代码拆在 `lib/client/` 下的若干 part 文件里，按文件名顺序拼成 `lib/client.js`（classic script，不用打包器）。改了任一部分先 `npm run build:client` 再提交，`npm run verify` 会在产物过期时失败并还原文件。每个 part 的第一行固定为 `// part: <name> -- <这段负责什么>`。
 
-终端的 xterm vendor 不放在首屏包里：构建期把 `05-vendor-xterm.js` 标记的 vendor 正文写进独立分块 `lib/client.xterm.js`（约 292 KB，另有主包 844 KB），第一次打开终端 tab 才按需下载。总字节基本不变，省的是「每次启动都下载/解析这 29 万字节」——从不用终端的用户这一块完全不下载；加载失败时终端视图会给「加载失败 + 重试」，插件其它功能不受影响。聚合包 `packages/client` 构建仍内联 xterm（兼容形态：继续可用、不发分块请求）。
+终端的 xterm vendor 不放在首屏包里：构建期把 `05-vendor-xterm.js` 标记的 vendor 正文写进独立分块 `lib/client.xterm.js`（约 292 KB，另有主包 846 KB），第一次打开终端 tab 才按需下载。总字节基本不变，省的是「每次启动都下载/解析这 29 万字节」——从不用终端的用户这一块完全不下载；加载有 20 秒上限：超时或失败时终端视图会给可重试的「加载失败 + 重试」，同一页面里其它终端 tab 或重试成功后，失败 tab 会自动恢复，插件其它功能不受影响。聚合包 `packages/client` 构建仍内联 xterm（兼容形态：继续可用、不发分块请求）。
 
 仓库同时带 `packages/` 下的拆分插件包（core、terminal、files）：它们的 Host/Client 源码在各自目录，产物 `client.js` 由包内构建脚本生成并有体积上限，改包内源码后按该包 README 的命令重建；`npm run verify` 会把每个包产物重建到临时目录逐字节比对。
 
