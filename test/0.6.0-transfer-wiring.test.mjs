@@ -229,8 +229,10 @@ test('面板拿当前远端目录，队列的空态也能开面板', () => {
 })
 
 test('既有树渲染与加载行为没被改写', () => {
-  assert.match(BODY, /walk\(root, 0\)/u)
-  assert.match(BODY, /h\(RemoteFileRow, \{/u)
+  // The walk still starts at the tab's root, one level deep; C2 moved it into the
+  // pure, memoized helper so a preview click cannot re-walk the tree.
+  assert.match(FILES, /walk\(String\(root \|\| ''\), 0\)/u)
+  assert.match(BODY, /h\(RemoteFileRowMemo, \{/u)
   assert.match(BODY, /const load = useCallback\(async \(path\) => \{/u)
   assert.match(BODY, /'data-dsh-ssh-files': root/u)
   assert.match(BODY, /if \(!hostId \|\| !root\) \{/u, 'the invalid-coordinates guard stays')

@@ -130,7 +130,7 @@ function wrapVendor(text, indent, pkg, subpath, binding, version) {
   ].join('\n')
 }
 
-function build() {
+function build({ output = outputFile, log = true } = {}) {
   const parts = readdirSync(partsDir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
     .map((entry) => entry.name)
@@ -191,9 +191,10 @@ function build() {
     return result.endsWith('\n') || chunk.startsWith('\n') ? result + chunk : `${result}\n${chunk}`
   }, '')
   if (!bundle.includes(`id: '${packageId}'`)) throw new Error(`terminal client loader id ${packageId} was not found`)
-  writeFileSync(outputFile, bundle, 'utf8')
-  console.log(`built ${path.relative(root, outputFile)} from ${parts.length} source parts`)
-  if (usedVendors.length) console.log(`vendored: ${usedVendors.join(', ')}`)
+  writeFileSync(output, bundle, 'utf8')
+  if (log) console.log(`built ${path.relative(root, output)} from ${parts.length} source parts`)
+  if (log && usedVendors.length) console.log(`vendored: ${usedVendors.join(', ')}`)
+  return { output, parts: parts.length, bytes: Buffer.byteLength(bundle) }
 }
 
 const executedDirectly =

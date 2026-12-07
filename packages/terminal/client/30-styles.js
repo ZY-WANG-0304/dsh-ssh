@@ -21,6 +21,22 @@
 .sshR-terminal-status-actions{display:flex;flex:none;align-items:center;gap:6px;margin-left:auto}
 .sshR-terminal-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sshR-terminal-menu{position:fixed;z-index:1200}
+/* Config-menu controls lifted from the aggregate stylesheet (30-styles.js
+   L24-36 and 31-styles-base.js L160-166) but only the rules this package's
+   markup uses: .sshR-btn small ghost for the status bar and
+   .sshR-menu/.sshR-menu-item for the popup. Tokens only, like the originals. */
+.sshR-btn{appearance:none;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;height:28px;border:0.5px solid transparent;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--ssh-label);padding:0 10px;font-family:var(--dsw-font-family);font-size:var(--dsw-font-xxs-12-font-size);line-height:var(--dsw-font-xxs-12-line-height);cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
+.sshR-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
+.sshR-btn:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active)}
+.sshR-btn:disabled{opacity:.4;cursor:not-allowed}
+.sshR-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}
+.sshR-btn.small{height:24px;padding:0 8px;font-size:var(--dsw-font-xxxs-11-font-size);line-height:var(--dsw-font-xxxs-11-line-height)}
+.sshR-btn.ghost{background:transparent;border-color:transparent}
+.sshR-btn.ghost:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}
+.sshR-menu{display:flex;min-width:168px;flex-direction:column;gap:2px;padding:4px;border-radius:var(--dsw-radius-lg);background:var(--dsw-menu-surface-fill);box-shadow:var(--dsw-elevation-panel);-webkit-backdrop-filter:var(--dsw-menu-backdrop-filter);backdrop-filter:var(--dsw-menu-backdrop-filter)}
+.sshR-menu-item{display:flex;min-width:0;align-items:center;gap:8px;height:28px;padding:0 8px;border:0;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:var(--dsw-font-xs-13-font-size);line-height:var(--dsw-font-xs-13-line-height);text-align:left;cursor:pointer;white-space:nowrap}
+.sshR-menu-item:hover:not(:disabled),.sshR-menu-item:focus-visible{background:var(--dsw-alias-interactive-bg-hover)}
+.sshR-menu-item:disabled{cursor:not-allowed;opacity:.45}
 /* The scrollbar keeps the host's thin-token treatment instead of xterm's
    default square thumb: scrollbar-width/-color cover the modern engines and
    the webkit pseudo elements the rest. */

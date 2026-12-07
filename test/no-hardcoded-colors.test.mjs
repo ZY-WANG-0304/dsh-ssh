@@ -12,16 +12,22 @@
 // theme token exists, and shadows are black-tinted by design. The vendored
 // xterm.css (31-styles-vendor.js) is exempt as a whole: it belongs to xterm.js and
 // only styles the `.xterm*` widget tree.
+//
+// The split packages own their own stylesheets (0.6.0, AGENTS.md §12), so the same
+// rule covers `packages/<name>/client/NN-styles*.js`: a hardcoded colour in the
+// terminal or files package cannot follow the host theme either, and nothing else
+// scans those shards.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { stylePartNames, VENDOR_CSS_PART } from '../scripts/classes.mjs'
+import { classDirs, stylePartNames, VENDOR_CSS_PART } from '../scripts/classes.mjs'
 
-const clientDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'client')
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
+const clientDir = join(repoRoot, 'lib', 'client')
 
 // 3-, 6- and 8-digit hex colours are the shorthands this stylesheet would use.
 const HEX = /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-fA-F])/gu
@@ -70,6 +76,25 @@ export function scanStyles(dir = clientDir) {
   return { files, violations }
 }
 
+/**
+ * Scan the root client and every split package's client half. File names in the
+ * result are repo-relative (`lib/client/30-styles.js`,
+ * `packages/terminal/client/30-styles.js`) so two packages with the same part
+ * name cannot be confused.
+ */
+export function scanAllStyles(root = repoRoot) {
+  const dirs = classDirs(root)
+  const files = []
+  const violations = []
+  for (const dir of dirs) {
+    const label = relative(root, dir).split(sep).join('/')
+    const scanned = scanStyles(dir)
+    files.push(...scanned.files.map((name) => `${label}/${name}`))
+    violations.push(...scanned.violations.map((item) => ({ ...item, file: `${label}/${item.file}` })))
+  }
+  return { dirs: dirs.length, files, violations }
+}
+
 function format(violations) {
   const shown = violations.slice(0, 40).map((item) => `  ${item.file}:${item.line}  ${item.text}  in: ${item.snippet}`)
   if (violations.length > shown.length) shown.push(`  ... and ${violations.length - shown.length} more`)
@@ -86,6 +111,17 @@ async function fixture(style, parts = {}) {
 test('the plugin stylesheet has no hardcoded colours', () => {
   const { files, violations } = scanStyles()
   assert.ok(files.length > 0, 'no stylesheet parts found — did the stylesheet move?')
+  assert.deepEqual(violations, [], format(violations))
+})
+
+test('the split-package stylesheets have no hardcoded colours either', () => {
+  const { dirs, files, violations } = scanAllStyles()
+  assert.ok(dirs >= 3, `only ${dirs} client part directory(ies) discovered — did packages/ move?`)
+  assert.ok(
+    files.includes('packages/terminal/client/30-styles.js'),
+    `terminal stylesheet not scanned: ${JSON.stringify(files.slice(0, 8))}…`
+  )
+  assert.ok(files.includes('packages/files/client/35-styles-files.js'), 'files stylesheet not scanned')
   assert.deepEqual(violations, [], format(violations))
 })
 

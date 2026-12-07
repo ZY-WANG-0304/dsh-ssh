@@ -35,10 +35,43 @@ function countNewlines(text) {
   return count
 }
 
-function lineAt(text, index) {
-  let line = 1
-  for (let i = 0; i < index && i < text.length; i += 1) if (text[i] === '\n') line += 1
-  return line
+/**
+ * Precomputes the offsets of every `\n` so line numbers and columns can be found
+ * with a binary search. `collectDictionaries` calls `locate` once per dictionary
+ * entry (~2.1k), so scanning the concatenated text from the start for each of them
+ * used to cost O(entries × bytes) (~15s on the 1MB client). One index build is
+ * O(bytes), and each lookup is O(log lines) — the scan is now dominated by the
+ * actual dictionary parsing.
+ */
+function buildNewlineIndex(text) {
+  const newlines = []
+  let at = -1
+  while ((at = text.indexOf('\n', at + 1)) !== -1) newlines.push(at)
+  return newlines
+}
+
+/** 1-based line number of `index` (number of newlines before it, binary search). */
+function lineAt(newlines, index) {
+  let low = 0
+  let high = newlines.length
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (newlines[mid] < index) low = mid + 1
+    else high = mid
+  }
+  return low + 1
+}
+
+/** Offset of the last newline before `index`, or -1 when `index` is on line 1. */
+function lastNewlineBefore(newlines, index) {
+  let low = 0
+  let high = newlines.length
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (newlines[mid] < index) low = mid + 1
+    else high = mid
+  }
+  return low === 0 ? -1 : newlines[low - 1]
 }
 
 /**
@@ -63,14 +96,18 @@ function readSource(dir) {
     }
     segments.push({ file: part.file, startLine })
   }
+  const newlines = buildNewlineIndex(text)
   function locate(index) {
-    const line = lineAt(text, index)
-    let segment = segments[0]
-    for (const candidate of segments) {
-      if (candidate.startLine > line) break
-      segment = candidate
+    const line = lineAt(newlines, index)
+    let low = 0
+    let high = segments.length - 1
+    while (low < high) {
+      const mid = (low + high + 1) >> 1
+      if (segments[mid].startLine <= line) low = mid
+      else high = mid - 1
     }
-    const column = index - text.lastIndexOf('\n', index - 1)
+    const segment = segments[low]
+    const column = index - lastNewlineBefore(newlines, index)
     return { file: segment.file, line: line - segment.startLine + 1, column }
   }
   function error(index, detail) {

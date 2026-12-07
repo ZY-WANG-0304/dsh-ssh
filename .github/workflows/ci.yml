@@ -9,10 +9,22 @@ on:
   schedule:
     - cron: '17 3 * * *'
 
+# One run per ref: a new push cancels the whole outdated matrix instead of
+# queueing it behind the previous push (ci-hygiene, audit P3). Keep the group
+# per workflow so a release run never cancels CI (publish.yml has its own
+# group) and scheduled runs do not cancel a push run of the same branch.
+concurrency:
+  group: 'ci-${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: true
+
+# Every job has a hard timeout: without one a hung install/test run can occupy a
+# runner for the 6-hour default, and a stuck matrix hides the failure
+# (ci-hygiene). verify is ~2-4 min; Windows installs are slower, so it gets 25.
 jobs:
   verify:
     name: node ${{ matrix.node }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -26,10 +38,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run verify
+      # Hermetic fake-SSH harness: 15 scenarios over loopback (no host, no
+      # credentials, temp dirs only) exercising the real ssh2 stack, terminal
+      # echo, forwards and bridge feeds in ~2.5 s. It cannot ride inside
+      # `verify` (that suite must stay host-free), so CI runs it explicitly.
+      - run: npm run e2e:fake
 
   windows:
     name: node ${{ matrix.node }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -43,12 +61,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run verify
+      # Same loopback harness on Windows: the shell/lock paths that differ from
+      # Linux only get covered here (the real-host harnesses need a machine).
+      - run: npm run e2e:fake
 
   macos-nightly:
     name: node 22 on macos-latest (nightly)
     # Only the cron trigger runs macOS; pull requests stay fast.
     if: github.event_name == 'schedule'
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -57,3 +79,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run verify
+      # Ten-phase sandbox soak (~13.5 s) checks lifecycle leaks over a real
+      # run; it has a memory threshold, so nightly-only keeps slow-runner
+      # variance out of per-push feedback (ci-missing-hermetic-harnesses).
+      - run: npm run sandbox:soak

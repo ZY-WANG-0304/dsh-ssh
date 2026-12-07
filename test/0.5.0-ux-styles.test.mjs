@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { reverseClassesFor } from '../scripts/classes.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const clientDir = join(here, '..', 'lib', 'client')
@@ -27,7 +28,6 @@ const functionalSources = new Map(
     .filter((name) => !styleFiles.includes(name))
     .map((name) => [name, readFileSync(join(clientDir, name), 'utf8')])
 )
-const functional = [...functionalSources.values()].join('\n')
 const read = (name) => readFileSync(join(clientDir, name), 'utf8')
 const stripComments = (css) => css.replace(/\/\*[\s\S]*?\*\//gu, '')
 
@@ -60,22 +60,6 @@ function parseRules(source) {
 }
 
 const allRules = styleFiles.flatMap((name) => parseRules(styleSources.get(name)))
-const classPattern = /\.((?:rem|sshR|dsh-ssh)-[a-zA-Z0-9-]+)/gu
-const reserved = new Set(['sshR-root', 'sshR-page'])
-
-/** True when a functional part can produce the class at runtime. */
-function isReferenced(name) {
-  if (reserved.has(name)) return true
-  const exact = new RegExp(`(?<![\\w-])${name}(?![\\w-])`, 'u')
-  if (exact.test(functional)) return true
-  const prefix = name.slice(0, name.lastIndexOf('-') + 1)
-  if (prefix.length < name.length) {
-    const dynamicPrefix = new RegExp(`(?<![\\w-])${prefix}(?=\\$\\{)`, 'u')
-    if (dynamicPrefix.test(functional)) return true
-    if (functional.includes(`'${prefix}`) || functional.includes(`"${prefix}`) || functional.includes(`\`${prefix}`)) return true
-  }
-  return false
-}
 
 test('UX.1: CSS from the removed row menu / cloud glyph is gone', () => {
   for (const token of [
@@ -106,12 +90,20 @@ test('UX.1: CSS from the removed row menu / cloud glyph is gone', () => {
 })
 
 test('UX.2: every class in the stylesheet is still referenced by a client part', () => {
-  const classes = new Set()
-  for (const source of styleSources.values()) {
-    for (const match of source.matchAll(classPattern)) classes.add(match[1])
-  }
-  const dead = [...classes].filter((name) => !isReferenced(name)).sort()
+  // The matcher lives in scripts/classes.mjs so this acceptance test and the
+  // class gate share one rule (F-08): exact literal reference, registered dynamic
+  // family, reserved surface name, or a reviewed known-dead entry. The old
+  // prefix fallback passed every class of a deleted component (`rem-…`) as long as
+  // some `'rem-` string survived, which is how this test stayed green over five
+  // orphan selectors.
+  const { dead, knownDebt, staleDebt } = reverseClassesFor(clientDir)
   assert.deepEqual(dead, [], `dead selectors: ${dead.join(', ')}`)
+  assert.deepEqual(
+    staleDebt,
+    [],
+    `known-dead entries that are referenced again or deleted (update KNOWN_DEAD_CLASSES): ${staleDebt.join(', ')}`
+  )
+  assert.ok(knownDebt.length > 0, 'the reviewed dead-selector ratchet is empty, but F-06 has not removed the five rules yet')
 })
 
 test('UX.3: legacy wizard/card/panel blocks were deleted', () => {

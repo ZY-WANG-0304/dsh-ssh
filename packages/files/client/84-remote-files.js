@@ -17,11 +17,16 @@
     const REMOTE_FILE_LIMIT = 256 * 1024
     const REMOTE_EDIT_MAX_BYTES = 10 * 1024 * 1024
     const REMOTE_EDIT_POLL_MS = 2000
+    // C2: a folder shows at most this many entries; the rest are reachable through
+    // one "show more" row that appends another page. A 10,000-entry folder must
+    // never mount 10,000 buttons.
+    const REMOTE_TREE_PAGE_SIZE = 500
 
     Object.assign(DICT.zh, {
       'files.reload': '重新加载',
       'files.download': '下载',
       'files.emptyFile': '空文件',
+      'files.showMore': '显示更多（还有 {count} 项）',
       'files.directory': '这是一个目录，不能预览',
       'files.unavailable': '远程文件暂不可用，请稍后再试',
       'editor.open': '用本机编辑器打开',
@@ -32,6 +37,10 @@
       'editor.discardLocal': '放弃本地',
       'editor.retry': '重试',
       'editor.stop': '停止编辑',
+      'editor.stopConfirmTitle': '停止编辑？',
+      'editor.stopConfirmBody': '本地还有没处理完的改动（保存失败或远端冲突）。停止后本机临时文件会被清理，这些改动会丢失。',
+      'editor.stopConfirmKeep': '继续编辑',
+      'editor.stopConfirmStop': '停止并丢弃',
       'editor.localEditorFallback': '本机编辑器',
       'editor.sshOnly': '只有 SSH 设备支持用本机编辑器打开',
       'editor.tipTooLarge': '文件超过 10 MB，只能下载',
@@ -75,6 +84,7 @@
       'files.reload': 'Reload',
       'files.download': 'Download',
       'files.emptyFile': 'Empty file',
+      'files.showMore': 'Show more ({count} remaining)',
       'files.directory': 'This is a directory; it cannot be previewed',
       'files.unavailable': 'Remote files are unavailable right now; try again in a moment.',
       'editor.open': 'Open in local editor',
@@ -85,6 +95,10 @@
       'editor.discardLocal': 'Discard local',
       'editor.retry': 'Retry',
       'editor.stop': 'Stop editing',
+      'editor.stopConfirmTitle': 'Stop editing?',
+      'editor.stopConfirmBody': 'Local changes are still unresolved (a failed save or a remote conflict). Stopping deletes the local temp copy, so those changes are lost.',
+      'editor.stopConfirmKeep': 'Keep editing',
+      'editor.stopConfirmStop': 'Stop and discard',
       'editor.localEditorFallback': 'Local editor',
       'editor.sshOnly': 'Only SSH devices support the local editor',
       'editor.tipTooLarge': 'File is over 10 MB; download only',
@@ -227,6 +241,38 @@
       if (code === 'file-binary') return t('files.binary')
       if (code === 'file-too-large') return t('editor.tipTooLarge')
       return failure?.message || t('common.unknownError')
+    }
+
+    /**
+     * PERF-03: the preview answer already stats the remote file before reading it,
+     * so the toolbar's size/mtime come from that same answer instead of a second
+     * `/files/stat` round trip. `size` is the full remote size when the Host knows
+     * it (SSH attrs.size); for a truncated WSL/Docker prefix the byte count is only
+     * the capped prefix, so an unknown size stays unknown instead of pretending the
+     * prefix is the file. `mode` was never read by this pane.
+     */
+    function previewToolbarStat(data) {
+      const source = data || {}
+      const hasSize = source.size !== null && source.size !== undefined && source.size !== ''
+      const rawSize = hasSize ? Number(source.size) : NaN
+      let size = Number.isFinite(rawSize) ? rawSize : null
+      if (size === null && source.truncated !== true) {
+        const hasBytes = source.bytes !== null && source.bytes !== undefined && source.bytes !== ''
+        const readBytes = hasBytes ? Number(source.bytes) : NaN
+        if (Number.isFinite(readBytes) && readBytes >= 0) size = readBytes
+      }
+      const mtime = typeof source.mtime === 'string' && source.mtime ? source.mtime : ''
+      return { size, mtime }
+    }
+
+    /**
+     * UI-A11Y-08: stopping an edit session deletes the local temp copy. A clean
+     * session stops in one click; a conflicted or failed one asks first, because
+     * that is exactly the state where an unresolved local change can still exist.
+     */
+    function editorStopNeedsConfirm(status) {
+      const state = String((status && status.state) || '')
+      return state === 'conflict' || state === 'error'
     }
 
     // Every timer in this part goes through this set so a pagehide/unload can
@@ -393,10 +439,82 @@
       return base || t('files.previewTitle')
     }
 
+    // ── remote tree rows (C2 + UI-A11Y-05) ────────────────────────────────
+    // The walk is a pure function of the loaded levels, the expanded set and the
+    // per-folder page sizes, so the component can memoize it and a preview click
+    // (`activePath`) never walks or caps the tree again. Each row is described by
+    // data, not by an element: `remoteTreeRows` is unit-testable as-is.
+    function remoteTreeRows(root, levels, expanded, limits) {
+      const source = levels || {}
+      const open = expanded instanceof Set ? expanded : new Set(Array.isArray(expanded) ? expanded : [])
+      const pages = limits || {}
+      const rows = []
+      const pageOf = (path) => {
+        const value = Number(pages[path])
+        if (!Number.isFinite(value) || value < REMOTE_TREE_PAGE_SIZE) return REMOTE_TREE_PAGE_SIZE
+        return Math.floor(value)
+      }
+      const walk = (path, depth) => {
+        const level = source[path]
+        if (!level || level.status === 'loading') {
+          rows.push({ kind: 'loading', path, depth })
+          return
+        }
+        if (level.status === 'failed') {
+          rows.push({ kind: 'failed', path, depth, error: String(level.error || '') })
+          return
+        }
+        const entries = Array.isArray(level.entries) ? level.entries : []
+        if (entries.length === 0) {
+          rows.push({ kind: 'empty', path, depth })
+          return
+        }
+        const shown = entries.slice(0, pageOf(path))
+        for (const entry of shown) {
+          const isOpen = entry.dir === true && open.has(entry.path)
+          rows.push({ kind: 'entry', entry, depth, expanded: isOpen })
+          if (isOpen) walk(entry.path, depth + 1)
+        }
+        if (entries.length > shown.length) {
+          rows.push({ kind: 'more', path, depth, remaining: entries.length - shown.length })
+        }
+      }
+      walk(String(root || ''), 0)
+      return rows
+    }
+
+    /** Roving tabindex: exactly one actionable tree row is the Tab stop. */
+    function remoteTreeTabStop(key, focusPath, firstActionable) {
+      const target = String(focusPath || firstActionable || '')
+      return target && String(key) === target ? 0 : -1
+    }
+
+    /** The arrow-key part of the tree keyboard model (Home/End/Up/Down). */
+    function remoteTreeFocusIndex(key, current, count) {
+      const size = Number(count)
+      if (!Number.isFinite(size) || size <= 0) return -1
+      const at = Number.isFinite(Number(current)) ? Math.max(0, Math.floor(Number(current))) : -1
+      if (key === 'Home') return 0
+      if (key === 'End') return size - 1
+      if (key === 'ArrowDown') return at < 0 ? 0 : Math.min(size - 1, at + 1)
+      if (key === 'ArrowUp') return at < 0 ? 0 : Math.max(0, at - 1)
+      return -1
+    }
+
     // Native `e7` row metrics: 30px tall, 12px radius, 16px glyphs and an
     // 18px-per-level indent. `active` is the file the preview tab is showing, so
     // the tree marks it with `aria-current` the way a native list does.
-    function RemoteFileRow({ entry, depth, expanded, active, onToggle, onOpen }) {
+    //
+    // The component is memoized through `RemoteFileRowMemo` below: the row object
+    // comes from the memoized walk and is reused while its content is equal, so an
+    // unchanged row (500 of them in a big folder) never rebuilds during polling or
+    // preview clicks. Props are primitives plus callbacks the pane keeps stable.
+    function RemoteFileRow(props) {
+      const row = props.row || {}
+      const entry = row.entry || {}
+      const depth = Number(row.depth) || 0
+      const active = props.active === true
+      const tabStop = props.tabStop === true ? 0 : -1
       const style = { paddingLeft: `${8 + depth * 18}px` }
       const name = h('span', { className: 'dsh-ssh-files-name' }, entry.name)
       const icon = h('span', { className: 'dsh-ssh-files-icon' }, h(Icon, { name: entry.dir ? 'folder' : 'file', size: 16 }))
@@ -406,8 +524,12 @@
           className: 'dsh-ssh-files-row',
           style,
           title: entry.path,
-          'aria-expanded': expanded ? 'true' : 'false',
-          onClick: () => onToggle(entry.path)
+          role: 'treeitem',
+          'aria-level': depth + 1,
+          'aria-expanded': row.expanded ? 'true' : 'false',
+          tabIndex: tabStop,
+          onFocus: () => props.onFocus(entry.path),
+          onClick: () => props.onToggle(entry.path)
         },
           h('span', { className: 'dsh-ssh-files-caret' }, h(Icon, { name: 'chevronRight', size: 16 })),
           icon,
@@ -419,13 +541,73 @@
         className: 'dsh-ssh-files-row',
         style,
         title: entry.path,
+        role: 'treeitem',
+        'aria-level': depth + 1,
         'aria-current': active ? 'true' : undefined,
-        onClick: () => onOpen(entry.path)
+        tabIndex: tabStop,
+        onFocus: () => props.onFocus(entry.path),
+        onClick: () => props.onOpen(entry.path)
       },
         h('span', { className: 'dsh-ssh-files-caret' }),
         icon,
         name
       )
+    }
+    const REMOTE_FILE_ROW_MEMO = typeof React.memo === 'function' ? React.memo : function (component) { return component }
+    const RemoteFileRowMemo = REMOTE_FILE_ROW_MEMO(RemoteFileRow)
+
+    // The non-entry rows: loading / failed / empty notes and the "show more"
+    // action. They are treeitems too, so the container's ARIA tree never holds
+    // stray children; notes are aria-disabled and therefore skipped by the arrow
+    // navigation, while "show more" is a real actionable item.
+    function remoteTreeRowExtra(row, options) {
+      const source = row || {}
+      const depth = Number(source.depth) || 0
+      const level = depth + 1
+      if (source.kind === 'loading') {
+        return h('p', {
+          key: `loading:${source.path}`,
+          className: 'dsh-ssh-files-note',
+          role: 'treeitem',
+          'aria-level': level,
+          'aria-disabled': 'true'
+        }, t('files.loading'))
+      }
+      if (source.kind === 'failed') {
+        return h('div', {
+          key: `failed:${source.path}`,
+          className: 'dsh-ssh-files-failed',
+          role: 'treeitem',
+          'aria-level': level,
+          'aria-disabled': 'true'
+        },
+          h('p', { className: 'dsh-ssh-files-note' }, `${t('files.failed')}: ${source.error || ''}`),
+          h('button', { type: 'button', className: 'dsh-ssh-files-retry', onClick: () => options.onRetry(source.path) }, t('files.retry'))
+        )
+      }
+      if (source.kind === 'empty') {
+        return h('p', {
+          key: `empty:${source.path}`,
+          className: 'dsh-ssh-files-note',
+          role: 'treeitem',
+          'aria-level': level,
+          'aria-disabled': 'true'
+        }, t('files.empty'))
+      }
+      const moreKey = `more:${source.path}`
+      return h('button', {
+        type: 'button',
+        key: moreKey,
+        className: 'dsh-ssh-files-retry',
+        // Same 18px-per-level indent as a row, so a nested folder's "show more"
+        // does not read as a root-level action.
+        style: { marginLeft: `${8 + depth * 18}px` },
+        role: 'treeitem',
+        'aria-level': level,
+        tabIndex: remoteTreeTabStop(moreKey, options.focusPath, options.firstActionable),
+        onFocus: () => options.onFocus(moreKey),
+        onClick: () => options.onShowMore(source.path)
+      }, t('files.showMore', { count: source.remaining }))
     }
 
     function RemoteFilesBody(props) {
@@ -438,15 +620,24 @@
       // `remoteDir` for the panel is the folder this tab is listing; the queue's
       // empty state opens the same panel through `onOpenFiles`.
       const [uploadOpen, setUploadOpen] = useState(false)
+      // C2: extra pages requested per folder ("show more") and the roving tree
+      // focus. Neither belongs to a folder's data, so both are separate state.
+      const [treeLimits, setTreeLimits] = useState({})
+      const [focusPath, setFocusPath] = useState('')
       // The row the preview tab was opened from. It is local to this pane: the
       // preview lives in its own tab, so the tree marks what this pane last
       // opened rather than guessing at another tab's state.
       const [activePath, setActivePath] = useState('')
       const pending = useRef(new Set())
+      // Paths already requested once. Toggling a loaded folder must not refetch
+      // it, and keeping that decision in a ref makes `toggle` stable so the
+      // memoized rows are not re-rendered by every parent render.
+      const requested = useRef(new Set())
 
       const load = useCallback(async (path) => {
         if (!hostId || !path || pending.current.has(path)) return
         pending.current.add(path)
+        requested.current.add(path)
         setLevels((prev) => ({
           ...prev,
           [path]: prev[path]?.entries ? { ...prev[path], status: 'ready' } : { status: 'loading' }
@@ -465,17 +656,17 @@
         if (root) void load(root)
       }, [root, load])
 
-      const toggle = (path) => {
+      const toggle = useCallback((path) => {
         setExpanded((prev) => {
           const next = new Set(prev)
           if (next.has(path)) next.delete(path)
           else next.add(path)
           return next
         })
-        if (!levels[path]) void load(path)
-      }
+        if (!requested.current.has(path)) void load(path)
+      }, [load])
 
-      const openFile = (path) => {
+      const openFile = useCallback((path) => {
         if (!hostId) return
         setActivePath(path)
         try {
@@ -488,51 +679,128 @@
         } catch (error) {
           console.warn('[dsh-ssh-remote] file preview failed', error)
         }
-      }
+      }, [hostId])
+
+      const focusRow = useCallback((key) => {
+        setFocusPath(String(key || ''))
+      }, [])
+
+      const showMore = useCallback((path) => {
+        setTreeLimits((prev) => ({
+          ...prev,
+          [path]: (Number(prev[path]) || REMOTE_TREE_PAGE_SIZE) + REMOTE_TREE_PAGE_SIZE
+        }))
+      }, [])
+
+      const retryLevel = useCallback((path) => {
+        setLevels((prev) => {
+          const next = { ...prev }
+          delete next[path]
+          return next
+        })
+        void load(path)
+      }, [load])
+
+      // C2: the walk runs once per levels/expanded/pages change. Opening a preview
+      // only touches `activePath`, which is applied while building row props
+      // below, so it never re-walks or re-caps the tree.
+      const treeRows = useMemo(
+        () => (hostId && root ? remoteTreeRows(root, levels, expanded, treeLimits) : []),
+        [hostId, root, levels, expanded, treeLimits]
+      )
 
       if (!hostId || !root) {
         return h('div', { className: 'dsh-ssh-files' },
           h('div', { className: 'dsh-ssh-files-tree' },
-            h('p', { className: 'dsh-ssh-files-note' }, t('files.failed'))
+            h('p', { className: 'dsh-ssh-files-note', role: 'alert' }, t('files.failed'))
           )
         )
       }
 
-      const rows = []
-      const walk = (path, depth) => {
-        const level = levels[path]
-        if (!level || level.status === 'loading') {
-          rows.push(h('p', { className: 'dsh-ssh-files-note', key: `loading:${path}` }, t('files.loading')))
-          return
-        }
-        if (level.status === 'failed') {
-          rows.push(h('div', { className: 'dsh-ssh-files-failed', key: `failed:${path}` },
-            h('p', { className: 'dsh-ssh-files-note' }, `${t('files.failed')}: ${level.error || ''}`),
-            h('button', { type: 'button', className: 'dsh-ssh-files-retry', onClick: () => { setLevels((prev) => { const next = { ...prev }; delete next[path]; return next }); void load(path) } }, t('files.retry'))
-          ))
-          return
-        }
-        if (level.entries.length === 0) {
-          rows.push(h('p', { className: 'dsh-ssh-files-note', key: `empty:${path}` }, t('files.empty')))
-          return
-        }
-        for (const entry of level.entries) {
-          rows.push(h(RemoteFileRow, {
-            key: entry.path,
-            entry,
-            depth,
-            expanded: expanded.has(entry.path),
-            active: !entry.dir && entry.path === activePath,
-            onToggle: toggle,
-            onOpen: openFile
-          }))
-          if (entry.dir && expanded.has(entry.path)) walk(entry.path, depth + 1)
+      // UI-A11Y-05: roving tabindex. The Tab stop is the last focused row, or the
+      // first actionable one when that row is gone (e.g. its folder collapsed).
+      let firstActionable = ''
+      const actionable = new Set()
+      for (const row of treeRows) {
+        if (row.kind === 'entry') {
+          actionable.add(row.entry.path)
+          if (!firstActionable) firstActionable = row.entry.path
+        } else if (row.kind === 'more') {
+          const moreKey = `more:${row.path}`
+          actionable.add(moreKey)
+          if (!firstActionable) firstActionable = moreKey
         }
       }
-      walk(root, 0)
+      const tabTarget = focusPath && actionable.has(focusPath) ? focusPath : firstActionable
+      const rows = treeRows.map((row) => {
+        if (row.kind === 'entry') {
+          return h(RemoteFileRowMemo, {
+            key: row.entry.path,
+            row,
+            active: !row.entry.dir && row.entry.path === activePath,
+            tabStop: remoteTreeTabStop(row.entry.path, tabTarget, firstActionable) === 0,
+            onFocus: focusRow,
+            onToggle: toggle,
+            onOpen: openFile
+          })
+        }
+        return remoteTreeRowExtra(row, {
+          focusPath: tabTarget,
+          firstActionable,
+          onFocus: focusRow,
+          onRetry: retryLevel,
+          onShowMore: showMore
+        })
+      })
+      // Arrow keys move the roving focus; ArrowRight/ArrowLeft expand and collapse
+      // a folder. A native <button> already opens a file on Enter/Space.
+      const onTreeKeyDown = (event) => {
+        const key = String((event && event.key) || '')
+        const tree = event.currentTarget
+        if (!tree || typeof tree.querySelectorAll !== 'function') return
+        const items = []
+        for (const node of tree.querySelectorAll('[role="treeitem"]')) {
+          if (node.getAttribute('aria-disabled') !== 'true') items.push(node)
+        }
+        if (items.length === 0) return
+        const target = event.target && typeof event.target.closest === 'function'
+          ? event.target.closest('[role="treeitem"]')
+          : null
+        const current = items.indexOf(target)
+        if (key === 'ArrowRight' || key === 'ArrowLeft') {
+          const node = current >= 0 ? items[current] : null
+          const expanded = node ? node.getAttribute('aria-expanded') : null
+          if (node && key === 'ArrowRight' && expanded === 'false') {
+            event.preventDefault()
+            node.click()
+            return
+          }
+          if (node && key === 'ArrowLeft' && expanded === 'true') {
+            event.preventDefault()
+            node.click()
+            return
+          }
+          if (node && key === 'ArrowLeft') {
+            const level = Number(node.getAttribute('aria-level')) || 1
+            for (let index = current - 1; index >= 0; index -= 1) {
+              if ((Number(items[index].getAttribute('aria-level')) || 1) < level) {
+                event.preventDefault()
+                items[index].focus()
+                return
+              }
+            }
+            return
+          }
+        }
+        const next = remoteTreeFocusIndex(key, current, items.length)
+        if (next < 0) return
+        event.preventDefault()
+        const node = items[next]
+        if (node && typeof node.focus === 'function') node.focus()
+      }
       // One action row above the tree (upload entry) and the transfer queue
-      // under it. Neither touches the row rendering above: the tree rows are
-      // still the ones `walk` pushed, in the same order.
+      // under it. Neither touches the row rendering: `rows` is the walk's output,
+      // already capped per folder.
       const actions = h('div', { className: 'sshR-files-actions' },
         h('button', {
           type: 'button',
@@ -558,7 +826,9 @@
               onClose: () => setUploadOpen(false)
             })
             : null,
-          rows
+          // UI-A11Y-05: only the rows form a tree; the action row and the upload
+          // panel above stay ordinary content.
+          h('div', { role: 'tree', 'aria-label': t('files.title'), onKeyDown: onTreeKeyDown }, rows)
         ),
         // Pinned outside the tree's scroll box: a transfer that is still running
         // must stay visible while the folder list scrolls.
@@ -926,13 +1196,14 @@
       const hostId = coords?.hostId || ''
       const path = coords?.path || ''
       const [state, setState] = useState({ status: 'loading' })
-      const [stat, setStat] = useState(null)
       const [hostKind, setHostKind] = useState('')
       const [edit, setEdit] = useState(null)
       const [status, setStatus] = useState(null)
       const [busy, setBusy] = useState(false)
       const [actionError, setActionError] = useState(null)
       const [settingsOpen, setSettingsOpen] = useState(false)
+      // UI-A11Y-08: the destructive "stop editing" confirmation.
+      const [stopConfirmOpen, setStopConfirmOpen] = useState(false)
       const [tick, setTick] = useState(0)
       const visible = useVisibility()
       const editIdRef = useRef('')
@@ -954,13 +1225,17 @@
         void api('GET', `/ssh-remote/files/preview?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}&maxBytes=${REMOTE_FILE_LIMIT}`)
           .then((data) => {
             if (!alive) return
+            // PERF-03: size and mtime come from this same answer (the Host stats
+            // before it reads), so the preview never asks /files/stat again.
+            const statFields = previewToolbarStat(data)
             setState({
               status: 'ready',
               text: data.text || '',
               truncated: data.truncated === true,
               binary: data.binary === true,
               bytes: Number(data.bytes) || 0,
-              totalSize: data.size ?? null
+              size: statFields.size,
+              mtime: statFields.mtime
             })
           })
           .catch((failure) => {
@@ -971,21 +1246,9 @@
         return () => { alive = false }
       }, [hostId, path, tick])
 
-      useEffect(() => {
-        if (!hostId || !path) return undefined
-        let alive = true
-        setStat(null)
-        void api('GET', `/ssh-remote/files/stat?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}`)
-          .then((data) => {
-            if (!alive) return
-            setStat({ size: data.size ?? null, mtime: data.mtime || '', mode: data.mode || '' })
-          })
-          .catch(() => {
-            if (alive) setStat({ error: true })
-          })
-        return () => { alive = false }
-      }, [hostId, path, tick])
-
+      // PERF-03: /files/stat is not fetched here. The preview answer already
+      // carries the full remote size and the mtime (a second stat was one extra
+      // SFTP channel per open/reload); `mode` was never read by this pane.
       useEffect(() => {
         if (!hostId) return undefined
         let alive = true
@@ -1010,6 +1273,7 @@
         setEdit(null)
         setStatus(null)
         setActionError(null)
+        setStopConfirmOpen(false)
         return () => {
           const editId = editIdRef.current
           editIdRef.current = ''
@@ -1190,6 +1454,17 @@
         showFilesNotice(t('editor.notice.stopped'))
       }
 
+      // UI-A11Y-08: only a conflicted/failed session asks before it throws the
+      // local copy away; a clean session keeps the one-click stop it always had.
+      const requestStop = () => {
+        if (!edit || busy) return
+        if (editorStopNeedsConfirm(status)) {
+          setStopConfirmOpen(true)
+          return
+        }
+        void stopEditing()
+      }
+
       const reload = () => {
         if (busy) return
         setTick((value) => value + 1)
@@ -1211,14 +1486,17 @@
       const editBlock = (() => {
         if (!hostId || !path) return t('editor.sshOnly')
         if (hostKind !== 'ssh') return t('editor.sshOnly')
-        if (stat && stat.size != null && stat.size > REMOTE_EDIT_MAX_BYTES) return t('editor.tipTooLarge')
+        // PERF-03: the size comes from the preview answer now (same full remote
+        // size for SSH); an unknown size never blocks the button, the Host would
+        // answer `file-too-large` instead.
+        if (state.status === 'ready' && Number.isFinite(state.size) && state.size > REMOTE_EDIT_MAX_BYTES) return t('editor.tipTooLarge')
         if (state.status === 'ready' && state.binary === true) return t('editor.tipBinary')
         return ''
       })()
 
       const head = h(RemoteFileToolbar, {
         path,
-        stat,
+        stat: state.status === 'ready' ? { size: state.size, mtime: state.mtime } : null,
         hostKind,
         editing: Boolean(edit),
         busy,
@@ -1236,7 +1514,7 @@
             onOverwrite: () => void saveToRemote(true),
             onDiscard: () => void discardLocal(),
             onRetry: () => void saveToRemote(false),
-            onStop: () => void stopEditing(),
+            onStop: () => requestStop(),
             onOpenDir: () => openRemoteDirectory(hostId, path)
           })
         : null
@@ -1261,13 +1539,33 @@
           void openEditor()
         }
       })
+      // Rendered in every branch below: the confirmation only mounts when its
+      // `open` flag is true, so a state change never unmounts it mid-decision.
+      const stopConfirm = h(Modal, {
+        open: stopConfirmOpen,
+        title: t('editor.stopConfirmTitle'),
+        subtitle: t('editor.stopConfirmBody'),
+        width: 420,
+        onClose: () => setStopConfirmOpen(false),
+        footer: h('div', { className: 'sshR-files-settings-actions' },
+          h(Btn, { kind: 'outline', disabled: busy, onClick: () => setStopConfirmOpen(false) }, t('editor.stopConfirmKeep')),
+          h(Btn, {
+            kind: 'danger',
+            disabled: busy,
+            onClick: () => {
+              setStopConfirmOpen(false)
+              void stopEditing()
+            }
+          }, t('editor.stopConfirmStop'))
+        )
+      })
 
       if (state.status === 'loading') {
-        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
           h('p', { className: 'dsh-ssh-files-note' }, t('files.loading')))
       }
       if (state.status === 'failed') {
-        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
           h(ErrorRow, {
             message: state.error || t('files.failed'),
             code: state.code || '',
@@ -1277,18 +1575,18 @@
         )
       }
       if (state.status === 'directory') {
-        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
           h('p', { className: 'dsh-ssh-files-note' }, t('files.directory')))
       }
       if (state.binary) {
-        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
           h('p', { className: 'dsh-ssh-files-note' }, t('files.binary')))
       }
       if (!state.text && state.bytes === 0) {
-        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+        return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
           h('p', { className: 'dsh-ssh-files-note' }, t('files.emptyFile')))
       }
-      return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+      return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
         state.truncated ? h('p', { className: 'dsh-ssh-files-note' }, t('files.truncated')) : null,
         h('pre', { className: 'dsh-ssh-file-code' }, state.text || '')
       )

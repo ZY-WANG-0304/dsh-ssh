@@ -1130,7 +1130,7 @@ test('classifyTransferError maps the raw failures onto the transfer family', () 
 
 // ── createSshRemote (the real SFTP/exec seam) ─────────────────────────────
 
-test('createSshRemote.stat shapes SFTP attrs and closes the channel', async () => {
+test('createSshRemote.stat shapes SFTP attrs and keeps one shared channel', async () => {
   const sftp = fakeSftp({
     stat: () => ({ size: '42', mode: 0o600, isDirectory: () => false })
   })
@@ -1141,7 +1141,11 @@ test('createSshRemote.stat shapes SFTP attrs and closes the channel', async () =
   assert.deepEqual(attrs, { size: 42, dir: false, mode: 0o600 })
   assert.deepEqual(ssh.hosts, [{ id: 'h1' }])
   assert.deepEqual(sftp.statCalls, ['/srv/a.txt'])
-  assert.equal(sftp.ended, 1, 'the SFTP channel is always closed')
+  // PERF-02: the channel is shared and parked (not closed) after one stat, so a
+  // second operation on the same host does not pay the 3-RTT open again.
+  assert.equal(sftp.ended, 0, 'the shared SFTP channel is still open')
+  await remote.dispose()
+  assert.equal(sftp.ended, 1, 'dispose closes the channel it borrowed')
 })
 
 test('createSshRemote.exists turns "no such file" into false and rethrows real errors', async () => {
@@ -1156,9 +1160,11 @@ test('createSshRemote.exists turns "no such file" into false and rethrows real e
     deniedRemote.exists({ id: 'h1' }, '/srv/x'),
     (error) => error.code === 'EACCES'
   )
+  await missingRemote.dispose()
+  await deniedRemote.dispose()
 })
 
-test('createSshRemote.openWrite passes path/mode/flags and close() tears the channel down', async () => {
+test('createSshRemote.openWrite passes path/mode/flags and close() only releases the lease', async () => {
   const sftp = fakeSftp()
   const remote = createSshRemote({ ssh: fakeSsh(sftp), targets: fakeTargets() })
 
@@ -1171,7 +1177,10 @@ test('createSshRemote.openWrite passes path/mode/flags and close() tears the cha
   ])
   sink.close()
   resumed.close()
-  assert.ok(sftp.ended >= 2)
+  // close() releases the lease only; the shared channel survives for reuse.
+  assert.equal(sftp.ended, 0)
+  await remote.dispose()
+  assert.ok(sftp.ended >= 1, 'dispose closes the channels this seam opened')
 })
 
 test('createSshRemote.moveIntoPlace uses mv -f on posix and caches the platform probe', async () => {

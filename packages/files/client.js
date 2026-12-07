@@ -2205,6 +2205,8 @@ Object.assign(DICT.zh, {
 'transfers.retryFailed': '重试失败，任务可能已过期；刷新列表后再试。',
 'transfers.retryBusy': '队列已满或任务还在跑，稍后再试。',
 'transfers.eta': '剩余 {eta}',
+'transfers.progressText': '{name}：已传 {percent}%（{done} / {total}）',
+'transfers.live': '传输队列：{running} 个进行中，{failed} 个失败',
 'transfers.failedFallback': '传输失败',
 'transfers.taskFiles': '{done}/{total} 个文件',
 'transfers.taskUnnamed': '传输任务',
@@ -2251,6 +2253,8 @@ Object.assign(DICT.en, {
 'transfers.retryFailed': 'Retry failed; the task may have expired. Refresh the list and try again.',
 'transfers.retryBusy': 'The queue is full or the task is still running; try again shortly.',
 'transfers.eta': '{eta} left',
+'transfers.progressText': '{name}: {percent}% ({done} / {total})',
+'transfers.live': 'Transfers: {running} in progress, {failed} failed',
 'transfers.failedFallback': 'Transfer failed',
 'transfers.taskFiles': '{done}/{total} files',
 'transfers.taskUnnamed': 'Transfer',
@@ -2283,6 +2287,18 @@ Object.assign(DICT.en, {
 })
 
 const TRANSFER_POLL_MS = 900
+const TRANSFER_IDLE_POLL_MS = 5000
+
+const transferRefreshListeners = new Set()
+
+function transferRefreshQueue() {
+for (const listener of [...transferRefreshListeners]) {
+try {
+listener()
+} catch {
+}
+}
+}
 
 
 function transferStateKey(state) {
@@ -2382,12 +2398,126 @@ const hint = english ? (error.hintEn || error.hint) : (error.hint || error.hintE
 return String(hint || '')
 }
 
+
+function transferHasActiveTasks(tasks) {
+for (const task of Array.isArray(tasks) ? tasks : []) {
+const state = String((task && task.state) || '')
+if (state === 'queued' || state === 'running') return true
+}
+return false
+}
+
+/**
+* Should one interval tick issue a read? An active queue says yes on every
+* tick; an idle one only once TRANSFER_IDLE_POLL_MS have passed since the
+* last read. The caller filters hidden pages before asking.
+*/
+function transferPollDue(input) {
+const source = input || {}
+if (source.active === true) return true
+const now = Number(source.now)
+const last = Number(source.lastPollAt)
+if (!Number.isFinite(now) || !Number.isFinite(last)) return true
+return now - last >= TRANSFER_IDLE_POLL_MS
+}
+
+/**
+* Identity key of everything one row renders. Two snapshots with the same key
+* paint the same pixels, so the old task object can be kept and the memoized
+* row can skip its re-render.
+*/
+function transferTaskSignature(task) {
+const item = task || {}
+const files = item.files || {}
+const progress = item.progress || {}
+const error = item.error || {}
+return JSON.stringify([
+String(item.id || ''),
+String(item.state || ''),
+String(item.op || ''),
+Number(item.attempts) || 0,
+files.total ?? null,
+files.done ?? null,
+progress.totalBytes ?? null,
+progress.transferredBytes ?? null,
+progress.bytesPerSec ?? null,
+progress.etaSec ?? null,
+progress.filesDone ?? null,
+progress.filesTotal ?? null,
+String(progress.currentFile || ''),
+String(error.code || ''),
+String(error.message || ''),
+String(error.hint || ''),
+String(error.hintEn || ''),
+error.retryable === true
+])
+}
+
+/**
+* Reconcile one `/transfer/list` answer with the rows already on screen.
+* Returns the previous array reference when nothing rendered changed (React
+* then bails out of the commit); otherwise a new array that reuses every task
+* object whose rendered content is identical, which is what lets the memoized
+* rows stay still while one row's progress moves.
+*/
+function transferMergeTasks(previous, incoming) {
+const rows = Array.isArray(incoming) ? incoming : []
+const before = Array.isArray(previous) ? previous : []
+const byId = new Map()
+for (const row of before) {
+const id = String((row && row.id) || '')
+if (id) byId.set(id, row)
+}
+let changed = before !== previous || before.length !== rows.length
+const next = new Array(rows.length)
+for (let index = 0; index < rows.length; index += 1) {
+const task = rows[index]
+const id = String((task && task.id) || '')
+const old = id ? byId.get(id) : undefined
+const kept = old && transferTaskSignature(old) === transferTaskSignature(task) ? old : task
+next[index] = kept
+if (!changed && kept !== before[index]) changed = true
+}
+return changed ? next : previous
+}
+
+function transferLiveSummary(tasks) {
+const counts = { running: 0, failed: 0 }
+for (const task of Array.isArray(tasks) ? tasks : []) {
+const state = String((task && task.state) || '')
+if (state === 'queued' || state === 'running') counts.running += 1
+else if (state === 'failed') counts.failed += 1
+}
+return counts
+}
+
+function transferLiveText(tasks) {
+const counts = transferLiveSummary(tasks)
+if (counts.running === 0 && counts.failed === 0) return ''
+return t('transfers.live', counts)
+}
+
+function transferProgressLabel(task) {
+const progress = (task && task.progress) || {}
+const percent = transferPercent(progress)
+if (percent === null) return ''
+const transferred = Number(progress.transferredBytes)
+const total = Number(progress.totalBytes)
+return t('transfers.progressText', {
+name: transferTaskName(task),
+percent,
+done: transferBytesText(Number.isFinite(transferred) && transferred > 0 ? transferred : 0),
+total: transferBytesText(total)
+})
+}
+
 function TransferRow(props) {
 const task = props.task || {}
 const state = String(task.state || '')
 const progress = task.progress || {}
 const percent = transferPercent(progress)
 const name = transferTaskName(task)
+const progressLabel = transferProgressLabel(task)
 const busy = props.busy === true
 const failed = state === 'failed'
 const error = task.error || {}
@@ -2428,6 +2558,12 @@ h(Tag, { tone: transferStateTone(state) }, t(transferStateKey(state)))
 ),
 h('div', {
 className: 'sshR-transfer-bar',
+role: 'progressbar',
+'aria-label': name,
+'aria-valuemin': 0,
+'aria-valuemax': 100,
+'aria-valuenow': percent === null ? undefined : percent,
+'aria-valuetext': progressLabel || undefined,
 'data-state': state,
 'data-indeterminate': percent === null ? 'true' : 'false'
 },
@@ -2466,6 +2602,9 @@ onClick: () => { void doRetry() }
 )
 }
 
+const TRANSFER_ROW_MEMO = typeof React.memo === 'function' ? React.memo : function (component) { return component }
+const TransferRowMemo = TRANSFER_ROW_MEMO(TransferRow)
+
 function TransferQueue(props) {
 const hostId = String((props && props.hostId) || '')
 const onOpenFiles = props && typeof props.onOpenFiles === 'function' ? props.onOpenFiles : null
@@ -2481,18 +2620,28 @@ const timerRef = useRef(null)
 const refreshRef = useRef(null)
 const cancelBusyRef = useRef(null)
 if (cancelBusyRef.current === null) cancelBusyRef.current = new Set()
+const tasksRef = useRef([])
+const activeRef = useRef(false)
+const lastPollAtRef = useRef(0)
+
+const applyTasks = useCallback((next) => {
+tasksRef.current = next
+activeRef.current = transferHasActiveTasks(next)
+setTasks(next)
+}, [])
 
 const refresh = useCallback(async (options) => {
 const silent = Boolean(options && options.silent)
 if (!hostId) return
 const seq = seqRef.current + 1
 seqRef.current = seq
+lastPollAtRef.current = Date.now()
 if (!silent) setLoading(true)
 try {
 const data = await api('GET', `/ssh-remote/transfer/list?hostId=${encodeURIComponent(hostId)}`)
 if (!mountedRef.current || seq !== seqRef.current) return
 const list = Array.isArray(data && data.tasks) ? data.tasks : []
-setTasks(list)
+applyTasks(transferMergeTasks(tasksRef.current, list))
 setLoadError('')
 if (!silent) {
 setRetryError(null)
@@ -2510,12 +2659,13 @@ if (!silent) setLoadError(errorMessage(failure))
 } finally {
 if (mountedRef.current && seq === seqRef.current && !silent) setLoading(false)
 }
-}, [hostId])
+}, [hostId, applyTasks])
 refreshRef.current = refresh
 
 useEffect(() => {
 mountedRef.current = true
-setTasks([])
+applyTasks([])
+lastPollAtRef.current = 0
 setLoadError('')
 setCancelBusy({})
 setRetryError(null)
@@ -2530,12 +2680,13 @@ void refresh()
 return () => {
 mountedRef.current = false
 }
-}, [hostId, refresh])
+}, [hostId, refresh, applyTasks])
 
 useEffect(() => {
 if (!hostId) return undefined
 const tick = () => {
 if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+if (!transferPollDue({ active: activeRef.current, now: Date.now(), lastPollAt: lastPollAtRef.current })) return
 if (refreshRef.current) void refreshRef.current({ silent: true }).catch((error) => pollFailure(error, 'transfers'))
 }
 timerRef.current = setInterval(tick, TRANSFER_POLL_MS)
@@ -2554,6 +2705,17 @@ if (typeof document !== 'undefined') document.removeEventListener('visibilitycha
 }
 }, [hostId])
 
+useEffect(() => {
+const listener = () => {
+if (!mountedRef.current || !refreshRef.current) return
+void refreshRef.current({ silent: true }).catch(() => {})
+}
+transferRefreshListeners.add(listener)
+return () => {
+transferRefreshListeners.delete(listener)
+}
+}, [])
+
 const cancelTask = useCallback(async (task) => {
 const id = String((task && task.id) || '')
 if (!id) return
@@ -2565,7 +2727,7 @@ const data = await api('POST', '/ssh-remote/transfer/cancel', { id })
 if (!mountedRef.current) return
 const snapshot = data && data.task
 if (snapshot && snapshot.id) {
-setTasks((current) => current.map((row) => (String(row.id) === String(snapshot.id) ? snapshot : row)))
+applyTasks(tasksRef.current.map((row) => (String(row.id) === String(snapshot.id) ? snapshot : row)))
 } else {
 void refresh({ silent: true })
 }
@@ -2583,7 +2745,7 @@ return next
 })
 }
 }
-}, [refresh])
+}, [refresh, applyTasks])
 
 const retryTask = useCallback(async (task) => {
 const id = String((task && task.id) || '')
@@ -2601,14 +2763,15 @@ next.add(id)
 return next
 })
 }
-setTasks((current) => {
-const rows = Array.isArray(current) ? current : []
+const rows = Array.isArray(tasksRef.current) ? tasksRef.current : []
 const at = rows.findIndex((row) => String(row.id) === String(snapshot.id))
-if (at < 0) return [snapshot, ...rows]
+if (at < 0) {
+applyTasks([snapshot, ...rows])
+} else {
 const next = rows.slice()
 next[at] = snapshot
-return next
-})
+applyTasks(next)
+}
 } else {
 void refresh({ silent: true })
 }
@@ -2621,7 +2784,7 @@ detail: String((failure && failure.hint) || '') || errorMessage(failure)
 })
 void refresh({ silent: true })
 }
-}, [refresh])
+}, [refresh, applyTasks])
 
 const head = h('div', { className: 'sshR-transfers-head' },
 h('h3', { className: 'sshR-transfers-title' }, t('transfers.title')),
@@ -2683,7 +2846,7 @@ message: retryError.message,
 detail: retryError.detail || undefined
 }) : null,
 h('div', { className: 'sshR-transfers-list' },
-tasks.map((task, index) => h(TransferRow, {
+tasks.map((task, index) => h(TransferRowMemo, {
 key: String(task.id || `row-${index}`),
 task: task,
 busy: Boolean(cancelBusy[String(task.id || '')]),
@@ -2695,7 +2858,11 @@ onRetry: retryTask
 )
 }
 
-return h('div', { className: 'sshR-transfers', 'data-testid': 'transfer-queue' }, head, body)
+return h('div', { className: 'sshR-transfers', 'data-testid': 'transfer-queue' },
+h('div', { className: 'sshR-sr-only', role: 'status', 'aria-live': 'polite' }, transferLiveText(tasks)),
+head,
+body
+)
 }
 
 
@@ -2789,6 +2956,7 @@ conflict
 })
 if (!aliveRef.current) return
 if (typeof showFilesNotice === 'function') showFilesNotice(t('transfers.upload.queued'))
+transferRefreshQueue()
 if (onClose) onClose()
 else setBusy(false)
 } catch (error) {
@@ -2926,11 +3094,13 @@ const REMOTE_FILE_ID = 'dsh-ssh-remote-file'
 const REMOTE_FILE_LIMIT = 256 * 1024
 const REMOTE_EDIT_MAX_BYTES = 10 * 1024 * 1024
 const REMOTE_EDIT_POLL_MS = 2000
+const REMOTE_TREE_PAGE_SIZE = 500
 
 Object.assign(DICT.zh, {
 'files.reload': '重新加载',
 'files.download': '下载',
 'files.emptyFile': '空文件',
+'files.showMore': '显示更多（还有 {count} 项）',
 'files.directory': '这是一个目录，不能预览',
 'files.unavailable': '远程文件暂不可用，请稍后再试',
 'editor.open': '用本机编辑器打开',
@@ -2941,6 +3111,10 @@ Object.assign(DICT.zh, {
 'editor.discardLocal': '放弃本地',
 'editor.retry': '重试',
 'editor.stop': '停止编辑',
+'editor.stopConfirmTitle': '停止编辑？',
+'editor.stopConfirmBody': '本地还有没处理完的改动（保存失败或远端冲突）。停止后本机临时文件会被清理，这些改动会丢失。',
+'editor.stopConfirmKeep': '继续编辑',
+'editor.stopConfirmStop': '停止并丢弃',
 'editor.localEditorFallback': '本机编辑器',
 'editor.sshOnly': '只有 SSH 设备支持用本机编辑器打开',
 'editor.tipTooLarge': '文件超过 10 MB，只能下载',
@@ -2984,6 +3158,7 @@ Object.assign(DICT.en, {
 'files.reload': 'Reload',
 'files.download': 'Download',
 'files.emptyFile': 'Empty file',
+'files.showMore': 'Show more ({count} remaining)',
 'files.directory': 'This is a directory; it cannot be previewed',
 'files.unavailable': 'Remote files are unavailable right now; try again in a moment.',
 'editor.open': 'Open in local editor',
@@ -2994,6 +3169,10 @@ Object.assign(DICT.en, {
 'editor.discardLocal': 'Discard local',
 'editor.retry': 'Retry',
 'editor.stop': 'Stop editing',
+'editor.stopConfirmTitle': 'Stop editing?',
+'editor.stopConfirmBody': 'Local changes are still unresolved (a failed save or a remote conflict). Stopping deletes the local temp copy, so those changes are lost.',
+'editor.stopConfirmKeep': 'Keep editing',
+'editor.stopConfirmStop': 'Stop and discard',
 'editor.localEditorFallback': 'Local editor',
 'editor.sshOnly': 'Only SSH devices support the local editor',
 'editor.tipTooLarge': 'File is over 10 MB; download only',
@@ -3128,6 +3307,38 @@ if (code === 'editor-unavailable') return t('editor.unavailable')
 if (code === 'file-binary') return t('files.binary')
 if (code === 'file-too-large') return t('editor.tipTooLarge')
 return failure?.message || t('common.unknownError')
+}
+
+/**
+* PERF-03: the preview answer already stats the remote file before reading it,
+* so the toolbar's size/mtime come from that same answer instead of a second
+* `/files/stat` round trip. `size` is the full remote size when the Host knows
+* it (SSH attrs.size); for a truncated WSL/Docker prefix the byte count is only
+* the capped prefix, so an unknown size stays unknown instead of pretending the
+* prefix is the file. `mode` was never read by this pane.
+*/
+function previewToolbarStat(data) {
+const source = data || {}
+const hasSize = source.size !== null && source.size !== undefined && source.size !== ''
+const rawSize = hasSize ? Number(source.size) : NaN
+let size = Number.isFinite(rawSize) ? rawSize : null
+if (size === null && source.truncated !== true) {
+const hasBytes = source.bytes !== null && source.bytes !== undefined && source.bytes !== ''
+const readBytes = hasBytes ? Number(source.bytes) : NaN
+if (Number.isFinite(readBytes) && readBytes >= 0) size = readBytes
+}
+const mtime = typeof source.mtime === 'string' && source.mtime ? source.mtime : ''
+return { size, mtime }
+}
+
+/**
+* UI-A11Y-08: stopping an edit session deletes the local temp copy. A clean
+* session stops in one click; a conflicted or failed one asks first, because
+* that is exactly the state where an unresolved local change can still exist.
+*/
+function editorStopNeedsConfirm(status) {
+const state = String((status && status.state) || '')
+return state === 'conflict' || state === 'error'
 }
 
 const filesTimers = new Set()
@@ -3283,7 +3494,69 @@ const base = coords ? coords.path.split('/').filter(Boolean).pop() : ''
 return base || t('files.previewTitle')
 }
 
-function RemoteFileRow({ entry, depth, expanded, active, onToggle, onOpen }) {
+function remoteTreeRows(root, levels, expanded, limits) {
+const source = levels || {}
+const open = expanded instanceof Set ? expanded : new Set(Array.isArray(expanded) ? expanded : [])
+const pages = limits || {}
+const rows = []
+const pageOf = (path) => {
+const value = Number(pages[path])
+if (!Number.isFinite(value) || value < REMOTE_TREE_PAGE_SIZE) return REMOTE_TREE_PAGE_SIZE
+return Math.floor(value)
+}
+const walk = (path, depth) => {
+const level = source[path]
+if (!level || level.status === 'loading') {
+rows.push({ kind: 'loading', path, depth })
+return
+}
+if (level.status === 'failed') {
+rows.push({ kind: 'failed', path, depth, error: String(level.error || '') })
+return
+}
+const entries = Array.isArray(level.entries) ? level.entries : []
+if (entries.length === 0) {
+rows.push({ kind: 'empty', path, depth })
+return
+}
+const shown = entries.slice(0, pageOf(path))
+for (const entry of shown) {
+const isOpen = entry.dir === true && open.has(entry.path)
+rows.push({ kind: 'entry', entry, depth, expanded: isOpen })
+if (isOpen) walk(entry.path, depth + 1)
+}
+if (entries.length > shown.length) {
+rows.push({ kind: 'more', path, depth, remaining: entries.length - shown.length })
+}
+}
+walk(String(root || ''), 0)
+return rows
+}
+
+/** Roving tabindex: exactly one actionable tree row is the Tab stop. */
+function remoteTreeTabStop(key, focusPath, firstActionable) {
+const target = String(focusPath || firstActionable || '')
+return target && String(key) === target ? 0 : -1
+}
+
+/** The arrow-key part of the tree keyboard model (Home/End/Up/Down). */
+function remoteTreeFocusIndex(key, current, count) {
+const size = Number(count)
+if (!Number.isFinite(size) || size <= 0) return -1
+const at = Number.isFinite(Number(current)) ? Math.max(0, Math.floor(Number(current))) : -1
+if (key === 'Home') return 0
+if (key === 'End') return size - 1
+if (key === 'ArrowDown') return at < 0 ? 0 : Math.min(size - 1, at + 1)
+if (key === 'ArrowUp') return at < 0 ? 0 : Math.max(0, at - 1)
+return -1
+}
+
+function RemoteFileRow(props) {
+const row = props.row || {}
+const entry = row.entry || {}
+const depth = Number(row.depth) || 0
+const active = props.active === true
+const tabStop = props.tabStop === true ? 0 : -1
 const style = { paddingLeft: `${8 + depth * 18}px` }
 const name = h('span', { className: 'dsh-ssh-files-name' }, entry.name)
 const icon = h('span', { className: 'dsh-ssh-files-icon' }, h(Icon, { name: entry.dir ? 'folder' : 'file', size: 16 }))
@@ -3293,8 +3566,12 @@ type: 'button',
 className: 'dsh-ssh-files-row',
 style,
 title: entry.path,
-'aria-expanded': expanded ? 'true' : 'false',
-onClick: () => onToggle(entry.path)
+role: 'treeitem',
+'aria-level': depth + 1,
+'aria-expanded': row.expanded ? 'true' : 'false',
+tabIndex: tabStop,
+onFocus: () => props.onFocus(entry.path),
+onClick: () => props.onToggle(entry.path)
 },
 h('span', { className: 'dsh-ssh-files-caret' }, h(Icon, { name: 'chevronRight', size: 16 })),
 icon,
@@ -3306,13 +3583,67 @@ type: 'button',
 className: 'dsh-ssh-files-row',
 style,
 title: entry.path,
+role: 'treeitem',
+'aria-level': depth + 1,
 'aria-current': active ? 'true' : undefined,
-onClick: () => onOpen(entry.path)
+tabIndex: tabStop,
+onFocus: () => props.onFocus(entry.path),
+onClick: () => props.onOpen(entry.path)
 },
 h('span', { className: 'dsh-ssh-files-caret' }),
 icon,
 name
 )
+}
+const REMOTE_FILE_ROW_MEMO = typeof React.memo === 'function' ? React.memo : function (component) { return component }
+const RemoteFileRowMemo = REMOTE_FILE_ROW_MEMO(RemoteFileRow)
+
+function remoteTreeRowExtra(row, options) {
+const source = row || {}
+const depth = Number(source.depth) || 0
+const level = depth + 1
+if (source.kind === 'loading') {
+return h('p', {
+key: `loading:${source.path}`,
+className: 'dsh-ssh-files-note',
+role: 'treeitem',
+'aria-level': level,
+'aria-disabled': 'true'
+}, t('files.loading'))
+}
+if (source.kind === 'failed') {
+return h('div', {
+key: `failed:${source.path}`,
+className: 'dsh-ssh-files-failed',
+role: 'treeitem',
+'aria-level': level,
+'aria-disabled': 'true'
+},
+h('p', { className: 'dsh-ssh-files-note' }, `${t('files.failed')}: ${source.error || ''}`),
+h('button', { type: 'button', className: 'dsh-ssh-files-retry', onClick: () => options.onRetry(source.path) }, t('files.retry'))
+)
+}
+if (source.kind === 'empty') {
+return h('p', {
+key: `empty:${source.path}`,
+className: 'dsh-ssh-files-note',
+role: 'treeitem',
+'aria-level': level,
+'aria-disabled': 'true'
+}, t('files.empty'))
+}
+const moreKey = `more:${source.path}`
+return h('button', {
+type: 'button',
+key: moreKey,
+className: 'dsh-ssh-files-retry',
+style: { marginLeft: `${8 + depth * 18}px` },
+role: 'treeitem',
+'aria-level': level,
+tabIndex: remoteTreeTabStop(moreKey, options.focusPath, options.firstActionable),
+onFocus: () => options.onFocus(moreKey),
+onClick: () => options.onShowMore(source.path)
+}, t('files.showMore', { count: source.remaining }))
 }
 
 function RemoteFilesBody(props) {
@@ -3322,12 +3653,16 @@ const root = coords?.path || ''
 const [levels, setLevels] = useState({})
 const [expanded, setExpanded] = useState(() => new Set(root ? [root] : []))
 const [uploadOpen, setUploadOpen] = useState(false)
+const [treeLimits, setTreeLimits] = useState({})
+const [focusPath, setFocusPath] = useState('')
 const [activePath, setActivePath] = useState('')
 const pending = useRef(new Set())
+const requested = useRef(new Set())
 
 const load = useCallback(async (path) => {
 if (!hostId || !path || pending.current.has(path)) return
 pending.current.add(path)
+requested.current.add(path)
 setLevels((prev) => ({
 ...prev,
 [path]: prev[path]?.entries ? { ...prev[path], status: 'ready' } : { status: 'loading' }
@@ -3346,17 +3681,17 @@ useEffect(() => {
 if (root) void load(root)
 }, [root, load])
 
-const toggle = (path) => {
+const toggle = useCallback((path) => {
 setExpanded((prev) => {
 const next = new Set(prev)
 if (next.has(path)) next.delete(path)
 else next.add(path)
 return next
 })
-if (!levels[path]) void load(path)
-}
+if (!requested.current.has(path)) void load(path)
+}, [load])
 
-const openFile = (path) => {
+const openFile = useCallback((path) => {
 if (!hostId) return
 setActivePath(path)
 try {
@@ -3369,48 +3704,118 @@ right?.openTab?.(REMOTE_FILE_KIND, { params: { hostId, path } })
 } catch (error) {
 console.warn('[dsh-ssh-remote] file preview failed', error)
 }
-}
+}, [hostId])
+
+const focusRow = useCallback((key) => {
+setFocusPath(String(key || ''))
+}, [])
+
+const showMore = useCallback((path) => {
+setTreeLimits((prev) => ({
+...prev,
+[path]: (Number(prev[path]) || REMOTE_TREE_PAGE_SIZE) + REMOTE_TREE_PAGE_SIZE
+}))
+}, [])
+
+const retryLevel = useCallback((path) => {
+setLevels((prev) => {
+const next = { ...prev }
+delete next[path]
+return next
+})
+void load(path)
+}, [load])
+
+const treeRows = useMemo(
+() => (hostId && root ? remoteTreeRows(root, levels, expanded, treeLimits) : []),
+[hostId, root, levels, expanded, treeLimits]
+)
 
 if (!hostId || !root) {
 return h('div', { className: 'dsh-ssh-files' },
 h('div', { className: 'dsh-ssh-files-tree' },
-h('p', { className: 'dsh-ssh-files-note' }, t('files.failed'))
+h('p', { className: 'dsh-ssh-files-note', role: 'alert' }, t('files.failed'))
 )
 )
 }
 
-const rows = []
-const walk = (path, depth) => {
-const level = levels[path]
-if (!level || level.status === 'loading') {
-rows.push(h('p', { className: 'dsh-ssh-files-note', key: `loading:${path}` }, t('files.loading')))
-return
+let firstActionable = ''
+const actionable = new Set()
+for (const row of treeRows) {
+if (row.kind === 'entry') {
+actionable.add(row.entry.path)
+if (!firstActionable) firstActionable = row.entry.path
+} else if (row.kind === 'more') {
+const moreKey = `more:${row.path}`
+actionable.add(moreKey)
+if (!firstActionable) firstActionable = moreKey
 }
-if (level.status === 'failed') {
-rows.push(h('div', { className: 'dsh-ssh-files-failed', key: `failed:${path}` },
-h('p', { className: 'dsh-ssh-files-note' }, `${t('files.failed')}: ${level.error || ''}`),
-h('button', { type: 'button', className: 'dsh-ssh-files-retry', onClick: () => { setLevels((prev) => { const next = { ...prev }; delete next[path]; return next }); void load(path) } }, t('files.retry'))
-))
-return
 }
-if (level.entries.length === 0) {
-rows.push(h('p', { className: 'dsh-ssh-files-note', key: `empty:${path}` }, t('files.empty')))
-return
-}
-for (const entry of level.entries) {
-rows.push(h(RemoteFileRow, {
-key: entry.path,
-entry,
-depth,
-expanded: expanded.has(entry.path),
-active: !entry.dir && entry.path === activePath,
+const tabTarget = focusPath && actionable.has(focusPath) ? focusPath : firstActionable
+const rows = treeRows.map((row) => {
+if (row.kind === 'entry') {
+return h(RemoteFileRowMemo, {
+key: row.entry.path,
+row,
+active: !row.entry.dir && row.entry.path === activePath,
+tabStop: remoteTreeTabStop(row.entry.path, tabTarget, firstActionable) === 0,
+onFocus: focusRow,
 onToggle: toggle,
 onOpen: openFile
-}))
-if (entry.dir && expanded.has(entry.path)) walk(entry.path, depth + 1)
+})
+}
+return remoteTreeRowExtra(row, {
+focusPath: tabTarget,
+firstActionable,
+onFocus: focusRow,
+onRetry: retryLevel,
+onShowMore: showMore
+})
+})
+const onTreeKeyDown = (event) => {
+const key = String((event && event.key) || '')
+const tree = event.currentTarget
+if (!tree || typeof tree.querySelectorAll !== 'function') return
+const items = []
+for (const node of tree.querySelectorAll('[role="treeitem"]')) {
+if (node.getAttribute('aria-disabled') !== 'true') items.push(node)
+}
+if (items.length === 0) return
+const target = event.target && typeof event.target.closest === 'function'
+? event.target.closest('[role="treeitem"]')
+: null
+const current = items.indexOf(target)
+if (key === 'ArrowRight' || key === 'ArrowLeft') {
+const node = current >= 0 ? items[current] : null
+const expanded = node ? node.getAttribute('aria-expanded') : null
+if (node && key === 'ArrowRight' && expanded === 'false') {
+event.preventDefault()
+node.click()
+return
+}
+if (node && key === 'ArrowLeft' && expanded === 'true') {
+event.preventDefault()
+node.click()
+return
+}
+if (node && key === 'ArrowLeft') {
+const level = Number(node.getAttribute('aria-level')) || 1
+for (let index = current - 1; index >= 0; index -= 1) {
+if ((Number(items[index].getAttribute('aria-level')) || 1) < level) {
+event.preventDefault()
+items[index].focus()
+return
 }
 }
-walk(root, 0)
+return
+}
+}
+const next = remoteTreeFocusIndex(key, current, items.length)
+if (next < 0) return
+event.preventDefault()
+const node = items[next]
+if (node && typeof node.focus === 'function') node.focus()
+}
 const actions = h('div', { className: 'sshR-files-actions' },
 h('button', {
 type: 'button',
@@ -3433,7 +3838,7 @@ remoteDir: root,
 onClose: () => setUploadOpen(false)
 })
 : null,
-rows
+h('div', { role: 'tree', 'aria-label': t('files.title'), onKeyDown: onTreeKeyDown }, rows)
 ),
 h('div', { className: 'dsh-ssh-files-queue' },
 h(TransferQueue, {
@@ -3763,13 +4168,13 @@ const coords = parseRemoteAddress(tabAddress(props), REMOTE_FILE_PREFIX)
 const hostId = coords?.hostId || ''
 const path = coords?.path || ''
 const [state, setState] = useState({ status: 'loading' })
-const [stat, setStat] = useState(null)
 const [hostKind, setHostKind] = useState('')
 const [edit, setEdit] = useState(null)
 const [status, setStatus] = useState(null)
 const [busy, setBusy] = useState(false)
 const [actionError, setActionError] = useState(null)
 const [settingsOpen, setSettingsOpen] = useState(false)
+const [stopConfirmOpen, setStopConfirmOpen] = useState(false)
 const [tick, setTick] = useState(0)
 const visible = useVisibility()
 const editIdRef = useRef('')
@@ -3789,34 +4194,21 @@ setState({ status: 'loading' })
 void api('GET', `/ssh-remote/files/preview?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}&maxBytes=${REMOTE_FILE_LIMIT}`)
 .then((data) => {
 if (!alive) return
+const statFields = previewToolbarStat(data)
 setState({
 status: 'ready',
 text: data.text || '',
 truncated: data.truncated === true,
 binary: data.binary === true,
 bytes: Number(data.bytes) || 0,
-totalSize: data.size ?? null
+size: statFields.size,
+mtime: statFields.mtime
 })
 })
 .catch((failure) => {
 if (!alive) return
 if (failure.code === 'file-is-directory') setState({ status: 'directory' })
 else setState({ status: 'failed', error: fileFailureText(failure), code: failure.code || '' })
-})
-return () => { alive = false }
-}, [hostId, path, tick])
-
-useEffect(() => {
-if (!hostId || !path) return undefined
-let alive = true
-setStat(null)
-void api('GET', `/ssh-remote/files/stat?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path)}`)
-.then((data) => {
-if (!alive) return
-setStat({ size: data.size ?? null, mtime: data.mtime || '', mode: data.mode || '' })
-})
-.catch(() => {
-if (alive) setStat({ error: true })
 })
 return () => { alive = false }
 }, [hostId, path, tick])
@@ -3840,6 +4232,7 @@ editIdRef.current = ''
 setEdit(null)
 setStatus(null)
 setActionError(null)
+setStopConfirmOpen(false)
 return () => {
 const editId = editIdRef.current
 editIdRef.current = ''
@@ -4006,6 +4399,15 @@ setBusy(false)
 showFilesNotice(t('editor.notice.stopped'))
 }
 
+const requestStop = () => {
+if (!edit || busy) return
+if (editorStopNeedsConfirm(status)) {
+setStopConfirmOpen(true)
+return
+}
+void stopEditing()
+}
+
 const reload = () => {
 if (busy) return
 setTick((value) => value + 1)
@@ -4027,14 +4429,14 @@ setBusy(false)
 const editBlock = (() => {
 if (!hostId || !path) return t('editor.sshOnly')
 if (hostKind !== 'ssh') return t('editor.sshOnly')
-if (stat && stat.size != null && stat.size > REMOTE_EDIT_MAX_BYTES) return t('editor.tipTooLarge')
+if (state.status === 'ready' && Number.isFinite(state.size) && state.size > REMOTE_EDIT_MAX_BYTES) return t('editor.tipTooLarge')
 if (state.status === 'ready' && state.binary === true) return t('editor.tipBinary')
 return ''
 })()
 
 const head = h(RemoteFileToolbar, {
 path,
-stat,
+stat: state.status === 'ready' ? { size: state.size, mtime: state.mtime } : null,
 hostKind,
 editing: Boolean(edit),
 busy,
@@ -4052,7 +4454,7 @@ onSave: () => void saveToRemote(false),
 onOverwrite: () => void saveToRemote(true),
 onDiscard: () => void discardLocal(),
 onRetry: () => void saveToRemote(false),
-onStop: () => void stopEditing(),
+onStop: () => requestStop(),
 onOpenDir: () => openRemoteDirectory(hostId, path)
 })
 : null
@@ -4077,13 +4479,31 @@ setSettingsOpen(false)
 void openEditor()
 }
 })
+const stopConfirm = h(Modal, {
+open: stopConfirmOpen,
+title: t('editor.stopConfirmTitle'),
+subtitle: t('editor.stopConfirmBody'),
+width: 420,
+onClose: () => setStopConfirmOpen(false),
+footer: h('div', { className: 'sshR-files-settings-actions' },
+h(Btn, { kind: 'outline', disabled: busy, onClick: () => setStopConfirmOpen(false) }, t('editor.stopConfirmKeep')),
+h(Btn, {
+kind: 'danger',
+disabled: busy,
+onClick: () => {
+setStopConfirmOpen(false)
+void stopEditing()
+}
+}, t('editor.stopConfirmStop'))
+)
+})
 
 if (state.status === 'loading') {
-return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
 h('p', { className: 'dsh-ssh-files-note' }, t('files.loading')))
 }
 if (state.status === 'failed') {
-return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
 h(ErrorRow, {
 message: state.error || t('files.failed'),
 code: state.code || '',
@@ -4093,18 +4513,18 @@ retryLabel: t('files.retry')
 )
 }
 if (state.status === 'directory') {
-return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
 h('p', { className: 'dsh-ssh-files-note' }, t('files.directory')))
 }
 if (state.binary) {
-return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
 h('p', { className: 'dsh-ssh-files-note' }, t('files.binary')))
 }
 if (!state.text && state.bytes === 0) {
-return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
 h('p', { className: 'dsh-ssh-files-note' }, t('files.emptyFile')))
 }
-return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings,
+return h('div', { className: 'dsh-ssh-file-preview' }, head, statusBar, errorRow, settings, stopConfirm,
 state.truncated ? h('p', { className: 'dsh-ssh-files-note' }, t('files.truncated')) : null,
 h('pre', { className: 'dsh-ssh-file-code' }, state.text || '')
 )

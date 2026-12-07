@@ -19,6 +19,11 @@
 // template payload is data), and the bundle must be a classic script.
 //
 // Run it from anywhere; it resolves its own paths.
+//
+// `build({ output })` writes somewhere else than the committed
+// `packages/files/client.js`; the artifact-freshness gate builds into a temp dir
+// and byte-compares, so a test can prove the bundle is up to date without ever
+// writing the tracked file (0.6.0 test-writes-repo fix).
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -32,7 +37,7 @@ const packageManifest = JSON.parse(readFileSync(path.join(packageDir, 'package.j
 const packageId = packageManifest.name
 const HEADER = /^\/\/ part:\s*\S/u
 
-function build() {
+function build({ output = outputFile, log = true } = {}) {
   const parts = readdirSync(partsDir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
     .map((entry) => entry.name)
@@ -56,8 +61,9 @@ function build() {
     return result.endsWith('\n') || chunk.startsWith('\n') ? result + chunk : `${result}\n${chunk}`
   }, '')
   if (!bundle.includes(`id: '${packageId}'`)) throw new Error(`files client loader id ${packageId} was not found`)
-  writeFileSync(outputFile, bundle, 'utf8')
-  console.log(`built ${path.relative(root, outputFile)} from ${parts.length} source parts, ${Buffer.byteLength(bundle)} bytes`)
+  writeFileSync(output, bundle, 'utf8')
+  if (log) console.log(`built ${path.relative(root, output)} from ${parts.length} source parts, ${Buffer.byteLength(bundle)} bytes`)
+  return { output, parts: parts.length, bytes: Buffer.byteLength(bundle) }
 }
 
 const executedDirectly =

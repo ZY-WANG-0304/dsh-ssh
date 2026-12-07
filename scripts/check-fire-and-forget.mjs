@@ -12,7 +12,9 @@
 //   `lib/client.js`), minus `lib/secrets.js` (its `void` occurrences are C#
 //   source text copied into a template literal, not JavaScript). Everything in
 //   the host half runs in the DSH process, which is the process this gate
-//   protects.
+//   protects. The split packages (0.6.0, AGENTS.md §12) are scanned the same way:
+//   each package's host files, minus its `client/` browser parts, its generated
+//   `client.js` bundle and its generated `vendor/**` copies of root `lib/`.
 //
 // The rule
 //   A `void` statement counts as a candidate when the voided expression calls
@@ -20,7 +22,9 @@
 //   `void size` introduces no promise and is ignored. A candidate is reported
 //   unless its **whole statement** — continuation lines included, so `.catch()`
 //   may sit on the next line or after a multi-line `.then(() => {...})` block —
-//   carries `.catch(` / `?.catch?.(`.
+//   carries `.catch(` / `?.catch?.(`, or its last `.then(...)` passes a second
+//   rejection handler (`void p.then(ok, onRejected)`; the handler is attached in
+//   exactly the same way `.catch(onRejected)` attaches it).
 //
 // The second rule: detached `.then()` chains
 //   `void` is only one way to discard a promise. `promise.then(ok)` — an
@@ -91,6 +95,27 @@ export const WHOLE_FILE_SKIP = [
       'the only `void` tokens are C# interop source (`private static extern void CredFree(IntPtr)`, ' +
       '`public static void Write(...)`) inside the template literal that is compiled with Add-Type; ' +
       'no JavaScript fire-and-forget call exists in the file.'
+  },
+  {
+    file: 'packages/terminal/client.js',
+    reason:
+      'build artifact of packages/terminal/scripts/build-client.mjs: browser code, never edited by ' +
+      'hand, and browser code cannot take the DSH host process down. Its `client/` parts are skipped ' +
+      'as a directory for the same reason.'
+  },
+  {
+    file: 'packages/files/client.js',
+    reason:
+      'build artifact of packages/files/scripts/build-client.mjs: browser code, never edited by hand, ' +
+      'and browser code cannot take the DSH host process down. Its `client/` parts are skipped as a ' +
+      'directory for the same reason.'
+  },
+  {
+    file: 'packages/client/client.js',
+    reason:
+      'build artifact of packages/client/scripts/build.mjs: the aggregate browser bundle under the ' +
+      'client package loader id, never edited by hand, and browser code cannot take the DSH host ' +
+      'process down.'
   }
 ]
 
@@ -192,6 +217,40 @@ export const WHITELIST = [
       'best-effort .part cleanup after a failed receive (lib/transfer.js:1090). unlinkLocal (1193-1200) ' +
       'is async and its only await, fs.unlink at 1196, is wrapped in try/catch (1195/1197); the empty-path ' +
       'guard is synchronous. Cannot reject.'
+  },
+  // --- split-package copies of the reviewed root whitelist entries -----------
+  // The 0.6.0 split lifted these functions from lib/ verbatim; the same call site
+  // is the same reviewed shape, so it carries the same reason instead of a new
+  // exemption. If a copy ever diverges, the snippet stops matching and the gate
+  // fails loudly rather than inheriting this reason.
+  {
+    file: 'packages/files/editor.js',
+    snippet: 'void this.cleanup()',
+    reason:
+      'files package copy of lib/editor.js cleanup() start-up sweep reviewed in the lib/ whitelist: ' +
+      'every await sits inside try/catch that logs or returns, so the returned promise always settles.'
+  },
+  {
+    file: 'packages/files/editor.js',
+    snippet: 'void this.removeLocalDir(record.localDir)',
+    reason:
+      'files package copy of lib/editor.js removeLocalDir() abortOpen cleanup reviewed in the lib/ ' +
+      'whitelist: the only await (fs.rm) is wrapped in try/catch, cannot reject.'
+  },
+  {
+    file: 'packages/files/transfer.js',
+    snippet: 'void this.unlinkLocal(partPath)',
+    reason:
+      'files package copy of lib/transfer.js unlinkLocal() best-effort .part cleanup reviewed in the ' +
+      'lib/ whitelist: the only await (fs.unlink) is wrapped in try/catch, cannot reject.'
+  },
+  {
+    file: 'packages/terminal/manager.js',
+    snippet: 'void this.tryReconnect(session, generation)',
+    reason:
+      'terminal package copy of lib/terminal.js tryReconnect() reconnect timer reviewed in the lib/ ' +
+      'whitelist: every await sits inside try/catch, the catch closes the channel in its own ' +
+      'try/catch, so the returned promise cannot reject.'
   }
 ]
 
@@ -504,7 +563,7 @@ export function scanSource(file, source) {
         snippet,
         statement: collapse(statement.text)
       }
-      if (HAS_CATCH.test(statement.text)) covered.push(entry)
+      if (HAS_CATCH.test(statement.text) || lastThenHasSecondArgument(statement.text)) covered.push(entry)
       else findings.push(entry)
     }
   }
@@ -518,10 +577,20 @@ function relPath(root, abs) {
 }
 
 function walk(dir, out) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    // A missing root (a fixture without packages/, or a moved tree) contributes
+    // nothing; the real-repository guard in the CLI reports an empty scan.
+    return out
+  }
+  for (const entry of entries) {
     const abs = join(dir, entry.name)
     if (entry.isDirectory()) {
-      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
+      // `vendor/` is generated from root lib/ (banner + byte-identical body):
+      // scanning it would duplicate the originals' findings.
+      if (entry.name === 'node_modules' || entry.name.startsWith('.') || entry.name === 'vendor') continue
       walk(abs, out)
       continue
     }
@@ -530,19 +599,43 @@ function walk(dir, out) {
   return out
 }
 
-function isSkippedDir(relativePath) {
-  return DIR_SKIP.some((prefix) => relativePath === prefix || relativePath.startsWith(`${prefix}/`))
+/** `packages/<name>/client` prefixes that hold browser shards, not host code. */
+export function packageClientDirPrefixes(root = repoRoot) {
+  let entries
+  try {
+    entries = readdirSync(join(root, 'packages'), { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const prefixes = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const client = join(root, 'packages', entry.name, 'client')
+    try {
+      if (statSync(client).isDirectory()) prefixes.push(`packages/${entry.name}/client`)
+    } catch {
+      // no client half in this package
+    }
+  }
+  return prefixes.sort()
+}
+
+function isSkippedDir(relativePath, extraPrefixes = []) {
+  return [...DIR_SKIP, ...extraPrefixes].some((prefix) => relativePath === prefix || relativePath.startsWith(`${prefix}/`))
 }
 
 /**
- * Audit the host half of the plugin.
+ * Audit the host half of the plugin (root `lib/` plus the split packages).
  * @param {{ root?: string, hostDir?: string }} options `root` is the repo root the
  *   reported paths are relative to; `hostDir` overrides the scanned tree (tests
  *   point it at a fixture directory).
  */
 export function auditFireAndForget({ root = repoRoot, hostDir } = {}) {
-  const host = hostDir ?? join(root, 'lib')
-  const abs = walk(host, []).sort()
+  const hosts = hostDir ? [hostDir] : [join(root, 'lib'), join(root, 'packages')]
+  const skipPrefixes = hostDir ? [] : packageClientDirPrefixes(root)
+  const abs = []
+  for (const host of hosts) walk(host, abs)
+  abs.sort()
   const files = abs.map((file) => relPath(root, file))
   const findings = []
   const covered = []
@@ -550,7 +643,7 @@ export function auditFireAndForget({ root = repoRoot, hostDir } = {}) {
   const thenCovered = []
   for (const [index, file] of abs.entries()) {
     const relativePath = files[index]
-    if (isSkippedDir(relativePath)) continue
+    if (isSkippedDir(relativePath, skipPrefixes)) continue
     if (WHOLE_FILE_SKIP.some((entry) => entry.file === relativePath)) continue
     let stat
     try {
@@ -565,7 +658,7 @@ export function auditFireAndForget({ root = repoRoot, hostDir } = {}) {
     thenFindings.push(...scanned.thenFindings)
     thenCovered.push(...scanned.thenCovered)
   }
-  return { files: files.filter((file) => !isSkippedDir(file)), findings, covered, thenFindings, thenCovered }
+  return { files: files.filter((file) => !isSkippedDir(file, skipPrefixes)), findings, covered, thenFindings, thenCovered }
 }
 
 /** Which whitelist entry excuses this finding, if any. */

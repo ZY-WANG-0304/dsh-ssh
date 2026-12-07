@@ -183,6 +183,18 @@ if ($req.action -eq 'readMany') {
   $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($req.payload))
   [DshCred]::Write($prefix + $req.id, $env:USERNAME, $text)
   Write-Output 'ok'
+} elseif ($req.action -eq 'writeMany') {
+  # One process, one Add-Type compile for the whole plaintext migration.
+  # A failing entry is skipped (the caller keeps its plaintext and retries on
+  # the next start); the ids that really landed are echoed back.
+  foreach ($entry in $req.entries) {
+    try {
+      $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($entry.payload))
+      [DshCred]::Write($prefix + $entry.id, $env:USERNAME, $text)
+      Write-Output ($entry.id)
+    } catch {
+    }
+  }
 } elseif ($req.action -eq 'delete') {
   $removed = [DshCred]::Delete($prefix + $req.id)
   if ($removed) { Write-Output 'removed' } else { Write-Output 'missing' }
@@ -390,6 +402,48 @@ export class SecretStore {
       this.log('warn', `无法写入系统凭据库（${this.platform}）: ${error?.message || error}`)
       return false
     }
+  }
+
+  /**
+   * Batch write, used by the one-time plaintext migration (ST-01) so N devices
+   * cost one credential-store process instead of N. Only Windows has a batch
+   * primitive; macOS/libsecret fall back to the per-entry write().
+   *
+   * Returns the set of device ids that were actually stored. A caller must keep
+   * the plaintext of every id that is NOT in the set: a batch that partially
+   * failed is retried on the next start.
+   */
+  async writeMany(entries) {
+    const rows = []
+    for (const [id, value] of entries || []) {
+      const key = String(id || '')
+      if (!key) continue
+      // A new stored value makes any copy held for this device stale.
+      this.forget(key)
+      rows.push([key, value])
+    }
+    const written = new Set()
+    if (rows.length === 0) return written
+    try {
+      const backend = await this.backend()
+      if (!backend) return written
+      if (backend === 'windows') {
+        const list = rows.map(([id, value]) => ({ id, payload: encodeValue(value) }))
+        const result = await this.windows({ action: 'writeMany', entries: list })
+        for (const line of String(result.stdout || '').split(/\r?\n/u)) {
+          const id = line.trim()
+          if (id) written.add(id)
+        }
+        return written
+      }
+    } catch (error) {
+      this.log('warn', `无法批量写入系统凭据库（${this.platform}）: ${error?.message || error}`)
+      return written
+    }
+    for (const [id, value] of rows) {
+      if (await this.write(id, value)) written.add(id)
+    }
+    return written
   }
 
   async remove(id) {

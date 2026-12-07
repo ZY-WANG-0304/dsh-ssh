@@ -4,7 +4,8 @@
 // Moved verbatim out of lib/remote.js (the bodies still use `this`) and assigned
 // onto RemoteManager.prototype at the end of that module.
 
-import { nowIso, q, stripAnsi } from '../util.js'
+import { firstLine, nowIso, q, stripAnsi } from '../util.js'
+import { isChannelBusyError } from '../ssh.js'
 import { httpProbeCommand } from './shared.js'
 
 // The remote dsh answers on 127.0.0.1; a 5xx means the process is up but the
@@ -24,6 +25,40 @@ export function deriveWorkspaceState({ active, httpStatus, desiredState, uptimeS
 }
 
 export const statusMethods = {
+  /**
+   * 0.6.0 W1（PERF-08）：连续几次状态探针被拒的「通道打开失败」（sshd MaxSessions
+   * 打满）不是设备离线。这里按主机累计连续次数，前两次保留上次状态、不标记离线；
+   * 第 3 次才走原来的 unreachable 流程（那时更像真的连不上）。成功一次即清零。
+   */
+  channelBusyKey(host) {
+    return String(host?.id || host?.host || '') || 'host'
+  },
+
+  noteChannelBusy(host) {
+    if (!this.channelBusyStreak) this.channelBusyStreak = new Map()
+    const key = this.channelBusyKey(host)
+    const next = (this.channelBusyStreak.get(key) || 0) + 1
+    this.channelBusyStreak.set(key, next)
+    return next
+  },
+
+  clearChannelBusy(host) {
+    if (!this.channelBusyStreak) return
+    this.channelBusyStreak.delete(this.channelBusyKey(host))
+  },
+
+  /** 通道繁忙时的一轮结果：保留上次状态，没有上次就是一条 unreachable 形态。 */
+  channelBusyResults(pending, results, host, error) {
+    const streak = this.noteChannelBusy(host)
+    const busyText = firstLine(error?.message || String(error)).slice(0, 120)
+    this.log('warn', `[remote] 状态探针通道繁忙（第 ${streak} 次，ssh 会话数已满），本轮不标记离线：${busyText}`)
+    if (streak >= 3) return false
+    for (const { workspace, index } of pending) {
+      results[index] = workspace.lastStatus || this.unreachableStatus(workspace, error)
+    }
+    return true
+  },
+
   /**
    * Shell fragment that puts the real dsh pid in `$pid`: the pidfile is
    * authoritative for setsid runs, systemd's MainPID for services (a pidfile
@@ -241,8 +276,11 @@ export const statusMethods = {
       const { workspace, index } = pending[0]
       try {
         results[index] = await this.status(host, workspace, { fresh: true, skipLog, includeMetrics })
+        this.clearChannelBusy(host)
         await this.markHostConnected(host).catch(() => {})
       } catch (error) {
+        // PERF-08：通道繁忙前两次不标记离线，保留上次状态。
+        if (isChannelBusyError(error) && this.channelBusyResults(pending, results, host, error)) return results
         results[index] = this.unreachableStatus(workspace, error)
         await this.markHostUnreachable(host, error).catch(() => {})
       }
@@ -259,6 +297,8 @@ export const statusMethods = {
       const result = await this.pool.exec(host, script, { timeoutMs })
       text = stripAnsi(result.stdout)
     } catch (error) {
+      // PERF-08：整批探针因通道打满失败时，前两次保留上次状态且不标记离线。
+      if (isChannelBusyError(error) && this.channelBusyResults(pending, results, host, error)) return results
       for (const { workspace, index } of pending) results[index] = this.unreachableStatus(workspace, error)
       await this.markHostUnreachable(host, error).catch(() => {})
       return results
@@ -276,6 +316,7 @@ export const statusMethods = {
       workspace.lastStatusAt = Date.now()
       results[index] = status
     }
+    this.clearChannelBusy(host)
     await this.markHostConnected(host).catch(() => {})
     return results
   },

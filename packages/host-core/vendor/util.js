@@ -100,6 +100,48 @@ export function stripAnsi(text) {
 }
 
 // ---------------------------------------------------------------------------
+// 单行值（0.6.0 SEC-02）：workspace 名、SSH 用户名、远端路径、hostKey 都可能
+// 进入把换行当记录分隔符的地方（systemd unit、Windows 命令行、一行日志、一个
+// 错误响应体）。输入边界用 `assertSingleLine` 拒绝；生成边界用 `singleLine`
+// 再中和一次，老 state 里已存的坏值也不会变成第二行。
+// ---------------------------------------------------------------------------
+
+/** 会打断单行/单条记录的字符。 */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/u
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_ALL = /[\u0000-\u001f\u007f]/gu
+
+/** 这个值是否会破坏单行/单条记录。 */
+export function hasControlChars(value) {
+  return CONTROL_CHARS.test(String(value ?? ''))
+}
+
+/**
+ * 断言值可以单行传递；不满足时抛出中文错误，路由直接回 400，不用另编文案。
+ *
+ * @param {unknown} value
+ * @param {{ max?: number, label?: string }} [options]
+ * @returns {string}
+ */
+export function assertSingleLine(value, { max = 256, label = '值' } = {}) {
+  const text = String(value ?? '')
+  if (CONTROL_CHARS.test(text)) throw new Error(`${label}不能包含换行或控制字符`)
+  if (max > 0 && text.length > max) throw new Error(`${label}长度不能超过 ${max} 个字符`)
+  return text
+}
+
+/**
+ * 生成边界的尽力单行化：控制字符换成 `replacement`，再限长。不能拒绝的老记录
+ * 也要能写出合法 unit/脚本，所以这里只中和不抛错。
+ */
+export function singleLine(value, { max = 256, replacement = ' ' } = {}) {
+  let text = String(value ?? '').replace(CONTROL_CHARS_ALL, replacement)
+  if (max > 0 && text.length > max) text = text.slice(0, max)
+  return text
+}
+
+// ---------------------------------------------------------------------------
 // Redaction (0.6.0, BACKLOG B-25 + B-14)
 //
 // One pair of helpers for every string that leaves this process: the plugin
@@ -166,6 +208,25 @@ const REGEX_SPECIALS = /[.*+?^${}()|[\]\\]/gu
 /** The internal spelling of a path field; it never travels on a payload. */
 const INTERNAL_PATH_KEY = /^nativePath$/iu
 
+// 0.6.0 SEC-05：旧实现每次调用都重建每条路径的 RegExp。编译结果是纯的（同路径
+// 同结果），按路径缓存最近 200 条；路径更多的 store 也只在淘汰轮次付编译成本。
+// `lastIndex` 使用前归零，因为带 /g。
+const PATTERN_CACHE_LIMIT = 200
+const MASK_PATTERNS = new Map()
+const PARK_PATTERNS = new Map()
+
+function cachedPattern(cache, key, build) {
+  const hit = cache.get(key)
+  if (hit) {
+    hit.lastIndex = 0
+    return hit
+  }
+  const pattern = build()
+  if (cache.size >= PATTERN_CACHE_LIMIT) cache.delete(cache.keys().next().value)
+  cache.set(key, pattern)
+  return pattern
+}
+
 /** Escape one path and let either separator spell it. */
 function escapePath(path) {
   return path
@@ -196,7 +257,10 @@ function uniqueLongestFirst(values) {
 function maskKnownPath(text, path) {
   // Spec S.8 boundary: a *prefix* of the root (`<root>-backup`) is a different
   // path. The lookahead keeps that behaviour while still masking `<root>/x`.
-  const pattern = new RegExp(`${escapePath(path)}(?:[\\\\/]${PATH_RUN})?(?=$|[\\s'";,:)}\\]])`, 'giu')
+  const pattern = cachedPattern(MASK_PATTERNS, path, () => (
+    new RegExp(`${escapePath(path)}(?:[\\\\/]${PATH_RUN})?(?=$|[\\s'";,:)}\\]])`, 'giu')
+  ))
+  pattern.lastIndex = 0
   return text.replace(pattern, REDACTED_PATH)
 }
 
@@ -209,10 +273,38 @@ function parkToken(index) {
  * layout. Returns `null` when the text does not spell it at all.
  */
 function parkRemotePath(text, path, token) {
-  const literal = path.replace(REGEX_SPECIALS, '\\$&')
-  const pattern = new RegExp(`(?<![A-Za-z0-9_.\\\\/-])${literal}(?![A-Za-z0-9_.-])`, 'gu')
+  const pattern = cachedPattern(PARK_PATTERNS, path, () => {
+    const literal = path.replace(REGEX_SPECIALS, '\\$&')
+    return new RegExp(`(?<![A-Za-z0-9_.\\\\/-])${literal}(?![A-Za-z0-9_.-])`, 'gu')
+  })
+  pattern.lastIndex = 0
   const next = text.replace(pattern, token)
   return next === text ? null : next
+}
+
+/**
+ * 稳定的空上下文：`redactText(text)`（不传 store）复用同一个计划，不必每次新建
+ * 一个临时 `{}`。
+ */
+const EMPTY_CONTEXT = Object.freeze({})
+
+/**
+ * 0.6.0 SEC-05：计划只从 store 读字符串，所以按 store 对象缓存；任一输入变化就
+ * 重建。签名覆盖构建器读的全部字段，改名 `remotePath` 也会重建 keep 列表，不会
+ * 留下旧列表。`home` 也算进去，因为 `{ store, home: false }` 是同一 store 的另
+ * 一个计划。
+ */
+const PLAN_CACHE = new WeakMap()
+
+/** 计划签名：内容变化（不只长度变化）就失效。 */
+function planSignature(source, store, workspaces, hosts) {
+  const parts = [store.root == null ? '' : String(store.root)]
+  parts.push(source.home === false ? 'home:off' : typeof source.home === 'string' ? `home:${source.home}` : 'home:default')
+  for (const value of Array.isArray(source.paths) ? source.paths : []) parts.push(`p:${value}`)
+  for (const value of Array.isArray(source.keep) ? source.keep : []) parts.push(`k:${value}`)
+  for (const workspace of workspaces) parts.push(`w:${workspace.nativePath ?? ''}\u0001${workspace.remotePath ?? ''}`)
+  for (const host of hosts) parts.push(`h:${host.defaultPath ?? ''}`)
+  return parts.join('\u0000')
 }
 
 /**
@@ -221,10 +313,13 @@ function parkRemotePath(text, path, token) {
  * more evidence than the store carries.
  */
 function redactionPlan(context) {
-  const source = context && typeof context === 'object' ? context : {}
+  const source = context && typeof context === 'object' ? context : EMPTY_CONTEXT
   const store = source.store && typeof source.store === 'object' ? source.store : source
   const workspaces = Array.isArray(store.workspaces) ? store.workspaces.filter((row) => row && typeof row === 'object') : []
   const hosts = Array.isArray(store.hosts) ? store.hosts.filter((row) => row && typeof row === 'object') : []
+  const signature = planSignature(source, store, workspaces, hosts)
+  const cached = PLAN_CACHE.get(store)
+  if (cached && cached.signature === signature) return cached.plan
 
   const local = []
   const addLocal = (value) => {
@@ -250,7 +345,9 @@ function redactionPlan(context) {
   for (const value of Array.isArray(source.keep) ? source.keep : []) addKeep(value)
   for (const workspace of workspaces) addKeep(workspace.remotePath)
   for (const host of hosts) addKeep(host.defaultPath)
-  return { local: uniqueLongestFirst(local), keep: uniqueLongestFirst(keep) }
+  const plan = { local: uniqueLongestFirst(local), keep: uniqueLongestFirst(keep) }
+  PLAN_CACHE.set(store, { signature, plan })
+  return plan
 }
 
 /**

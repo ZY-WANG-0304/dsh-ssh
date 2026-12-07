@@ -29,6 +29,15 @@ import {
 import { StringDecoder } from 'node:string_decoder'
 import { Client } from 'ssh2'
 import { errorText, firstLine, nowIso, shq } from './util.js'
+// 0.6.0 W1 (PERF-02/PERF-01): 共享 SFTP 通道 + 流水线读写。连接池关闭一条
+// 连接时必须连带回收它的共享通道，所以收尾钩子放在传输层这一侧。
+import {
+  SFTP_IDLE_TIMEOUT_MS,
+  acquireSftp,
+  closeAllSftpSessions,
+  closeSftpSession,
+  createSftpWriteStream
+} from './sftp-io.js'
 import {
   MAX_OUTPUT_BYTES,
   CONNECT_ATTEMPTS,
@@ -108,6 +117,21 @@ const PROXY_HOP_CODES = new Set([
  * add a row that nothing ever reads.
  */
 export const HOST_KEY_EVIDENCE_LIMIT = 20
+
+/**
+ * 0.6.0 W1 (PERF-08): sshd 的 MaxSessions（默认 10）打满时的通道打开失败。
+ *
+ * 一条 TCP 连接上的所有 channel 共享这个名额；轮询一多就会瞬时打出
+ * `Channel open failure: open failed` / `administratively prohibited`。
+ * 这种错误发生在「通道还没打开」的时候，远端命令根本没执行过，所以等一小会
+ * 重试一次是安全的；状态轮询也据此判「连接繁忙」而不是「设备离线」。
+ */
+export const CHANNEL_BUSY_RETRY_MS = 250
+
+export function isChannelBusyError(error) {
+  if (String(error?.code || '') === 'remote-channel-busy') return true
+  return /channel open failure|administratively prohibited|no free channels available|open failed/iu.test(errorText(error))
+}
 
 /**
  * Agent auth needs a live `SSH_AUTH_SOCK`. When it is missing this is a hard
@@ -602,6 +626,8 @@ export class SSHPool {
   }
 
   closeEntry(entry, key = '') {
+    // 共享 SFTP 通道属于这条连接：先关通道，再关连接，避免句柄悬挂。
+    if (entry?.client) closeSftpSession(entry.client)
     try {
       entry?.client?.end()
     } catch {
@@ -1145,6 +1171,8 @@ export class SSHPool {
       }))
       entry.client.on('error', (error) => {
         entry.connected = false
+        // 连接出错后共享 SFTP 通道已不可用，丢掉缓存，下一次操作重建。
+        closeSftpSession(entry.client)
         this.log('warn', `[ssh] ${key} error: ${errorText(error)}`)
         // While the handshake is pending, fail() must still see this entry as
         // owner so it can discard a newly accepted, unfinished host key too.
@@ -1163,6 +1191,8 @@ export class SSHPool {
       entry.client.on('close', () => {
         entry.connected = false
         entry.state = 'closed'
+        // 连接关闭会带走它的全部 channel；共享 SFTP 记录一并丢弃。
+        closeSftpSession(entry.client)
         const ownsEntry = this.entries.get(key) === entry
         if (ownsEntry) this.entries.delete(key)
         // A connection that closes on its own (network drop, server restart)
@@ -1216,6 +1246,8 @@ export class SSHPool {
     return await new Promise((resolvePromise, reject) => {
       let settled = false
       let channel = null
+      let busyRetried = false
+      let retryTimer = null
       let stdout = ''
       let stderr = ''
       let stdoutBytes = 0
@@ -1226,6 +1258,7 @@ export class SSHPool {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        clearTimeout(retryTimer)
         stdout += stdoutDecoder.end()
         stderr += stderrDecoder.end()
         if (error) reject(error)
@@ -1247,61 +1280,73 @@ export class SSHPool {
         }
         finish(Object.assign(new Error(`远程命令超时（${Math.round(timeoutMs / 1000)}s）`), { code: 'remote-connection-timeout' }))
       }, timeoutMs)
-      try {
-        client.exec(command, (error, stream) => {
-          if (error) {
-            finish(normalizeSshError(error, host))
-            return
-          }
-          if (settled) {
-            // The timeout fired before the channel opened: close it immediately.
-            try { stream.close() } catch { /* ignore */ }
-            return
-          }
-          channel = stream
-          const append = (text, chunk, decoder, used, cap) => {
-            if (used >= cap) return { text, used }
-            const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-            const room = cap - used
-            const slice = buffer.length > room ? buffer.subarray(0, room) : buffer
-            return { text: text + decoder.write(slice), used: used + slice.length }
-          }
-          stream.on('data', (chunk) => {
-            const next = append(stdout, chunk, stdoutDecoder, stdoutBytes, MAX_OUTPUT_BYTES)
-            stdout = next.text
-            stdoutBytes = next.used
-          })
-          stream.stderr.on('data', (chunk) => {
-            const next = append(stderr, chunk, stderrDecoder, stderrBytes, MAX_OUTPUT_BYTES)
-            stderr = next.text
-            stderrBytes = next.used
-          })
-          stream.on('exit', (code) => {
-            stream.__exitCode = code
-          })
-          stream.on('close', (code) => {
-            if (settled) return
-            const exitCode = stream.__exitCode ?? code
-            // No exit status means the channel ended with the transport, not
-            // with the command: a dropped SSH connection used to resolve here
-            // with empty stdout, so callers acted on a truncated `test -d` or
-            // probe as if it had succeeded.
-            if (exitCode == null) {
-              finish(Object.assign(new Error(`SSH 连接在命令结束前断开（${firstLine(command).slice(0, 80)}）`), {
-                code: 'remote-connection-closed'
-              }))
+      const openChannel = () => {
+        if (settled) return
+        try {
+          client.exec(command, (error, stream) => {
+            if (error) {
+              // PERF-08: 通道打开失败（sshd MaxSessions 打满）时命令没执行过，
+              // 等一个调度回合让位后重试一次，而不是把设备标成离线。
+              if (!busyRetried && isChannelBusyError(error)) {
+                busyRetried = true
+                this.log('warn', `[ssh] ${host?.id || ''} 通道繁忙，${CHANNEL_BUSY_RETRY_MS}ms 后重试一次：${firstLine(command).slice(0, 80)}`)
+                retryTimer = setTimeout(openChannel, CHANNEL_BUSY_RETRY_MS)
+                return
+              }
+              finish(normalizeSshError(error, host))
               return
             }
-            finish(null, exitCode)
+            if (settled) {
+              // The timeout fired before the channel opened: close it immediately.
+              try { stream.close() } catch { /* ignore */ }
+              return
+            }
+            channel = stream
+            const append = (text, chunk, decoder, used, cap) => {
+              if (used >= cap) return { text, used }
+              const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+              const room = cap - used
+              const slice = buffer.length > room ? buffer.subarray(0, room) : buffer
+              return { text: text + decoder.write(slice), used: used + slice.length }
+            }
+            stream.on('data', (chunk) => {
+              const next = append(stdout, chunk, stdoutDecoder, stdoutBytes, MAX_OUTPUT_BYTES)
+              stdout = next.text
+              stdoutBytes = next.used
+            })
+            stream.stderr.on('data', (chunk) => {
+              const next = append(stderr, chunk, stderrDecoder, stderrBytes, MAX_OUTPUT_BYTES)
+              stderr = next.text
+              stderrBytes = next.used
+            })
+            stream.on('exit', (code) => {
+              stream.__exitCode = code
+            })
+            stream.on('close', (code) => {
+              if (settled) return
+              const exitCode = stream.__exitCode ?? code
+              // No exit status means the channel ended with the transport, not
+              // with the command: a dropped SSH connection used to resolve here
+              // with empty stdout, so callers acted on a truncated `test -d` or
+              // probe as if it had succeeded.
+              if (exitCode == null) {
+                finish(Object.assign(new Error(`SSH 连接在命令结束前断开（${firstLine(command).slice(0, 80)}）`), {
+                  code: 'remote-connection-closed'
+                }))
+                return
+              }
+              finish(null, exitCode)
+            })
+            stream.on('error', (streamError) => {
+              closeChannel()
+              finish(streamError)
+            })
           })
-          stream.on('error', (streamError) => {
-            closeChannel()
-            finish(streamError)
-          })
-        })
-      } catch (error) {
-        finish(normalizeSshError(error, host))
+        } catch (error) {
+          finish(normalizeSshError(error, host))
+        }
       }
+      openChannel()
     })
   }
 
@@ -1380,31 +1425,35 @@ export class SSHPool {
   }
 
   async upload(host, localPath, remotePath, options = {}) {
-    const client = await this.client(host, { timeoutMs: Number(options.connectTimeoutMs) || 30000, attempts: options.attempts })
     const openTimeoutMs = Number(options.openTimeoutMs) || 20000
     // Reset on every chunk: a slow but moving transfer must not be killed,
     // while a stalled SFTP channel has to fail instead of hanging the job.
     const idleTimeoutMs = Number(options.idleTimeoutMs) || 120000
     return await new Promise((resolvePromise, reject) => {
-      let sftp = null
+      let lease = null
       let source = null
+      let sink = null
       let settled = false
       const settle = (error) => {
         if (settled) return
         settled = true
         clearTimeout(openTimer)
         clearTimeout(idleTimer)
+        try { source?.destroy() } catch { /* ignore */ }
         if (error) {
-          try { source?.destroy() } catch { /* ignore */ }
-          try { sftp?.end() } catch { /* ignore */ }
+          try { sink?.destroy() } catch { /* ignore */ }
+          // 共享通道不能 end()：release 只减引用；连接坏了才销毁 client，
+          // 连接池的 close 钩子会连带丢弃这条共享 SFTP 通道。
+          lease?.release()
           // A stalled transfer leaves the transport unusable; drop it so the
           // next call reconnects instead of hanging on the same socket. Local
           // read errors (ENOENT and friends) keep their original shape.
           if (isTransientTransportError(error)) {
-            try { client.destroy() } catch { /* ignore */ }
+            try { lease?.client?.destroy() } catch { /* ignore */ }
           }
           reject(error)
         } else {
+          lease?.release()
           resolvePromise()
         }
       }
@@ -1420,30 +1469,31 @@ export class SSHPool {
         clearTimeout(idleTimer)
         idleTimer = setTimeout(() => settle(timeoutError()), idleTimeoutMs)
       }
-      try {
-        client.sftp((error, handle) => {
-          if (error) {
-            settle(normalizeSshError(error, host))
-            return
-          }
-          sftp = handle
-          clearTimeout(openTimer)
-          source = createReadStream(localPath)
-          const sink = sftp.createWriteStream(remotePath, { mode: 0o600 })
-          let transferred = 0
-          source.on('data', (chunk) => {
-            transferred += chunk.length
-            touch()
-            options.onProgress?.(transferred)
-          })
-          sink.on('close', () => settle(null))
-          sink.on('error', (uploadError) => settle(uploadError))
-          source.on('error', (uploadError) => settle(uploadError))
-          source.pipe(sink)
+      // PERF-02：复用连接池里这台设备的共享 SFTP 通道；PERF-01：写流按窗口
+      // 流水线发 WRITE，不再一块一个 RTT。
+      acquireSftp(this, host, { idleMs: SFTP_IDLE_TIMEOUT_MS }).then((handle) => {
+        lease = handle
+        if (settled) {
+          lease.release()
+          return
+        }
+        clearTimeout(openTimer)
+        touch()
+        source = createReadStream(localPath)
+        // 真实 ssh2 走进流水线写流；只有极简 fake 通道退回 createWriteStream。
+        sink = createSftpWriteStream(lease.sftp, remotePath, { mode: 0o600 })
+          || lease.sftp.createWriteStream(remotePath, { mode: 0o600 })
+        let transferred = 0
+        source.on('data', (chunk) => {
+          transferred += chunk.length
+          touch()
+          options.onProgress?.(transferred)
         })
-      } catch (error) {
-        settle(normalizeSshError(error, host))
-      }
+        sink.on('close', () => settle(null))
+        sink.on('error', (uploadError) => settle(uploadError))
+        source.on('error', (uploadError) => settle(uploadError))
+        source.pipe(sink)
+      }, (error) => settle(normalizeSshError(error, host)))
     })
   }
 
@@ -2041,6 +2091,8 @@ export class SSHPool {
       destroyQuietly(entry.sock)
     }
     this.entries.clear()
+    // 连接全都闭上了，它们名下的共享 SFTP 通道也必须一起收尾（0.6.0 W1）。
+    closeAllSftpSessions()
     // Nothing can be reconnected from this pool, so the pending evidence of a
     // refused key goes with it.
     this.hostKeyEvidence.clear()

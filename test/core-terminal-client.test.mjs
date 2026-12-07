@@ -21,7 +21,9 @@
 // M2 view part and a live host.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
@@ -826,7 +828,7 @@ test('terminalWriteClipboard 非空时走 navigator.clipboard 并解析 true', a
 
 // ── 5. the build script is the only writer of the bundle ──────────────────
 
-test('构建脚本能重建出与提交一致的 bundle（确定性）', async () => {
+test('构建脚本能重建出与提交一致的 bundle（确定性，且不写仓库）', async () => {
   const script = join(PACKAGE_DIR, 'scripts', 'build-client.mjs')
   const source = readFileSync(script, 'utf8')
   // The script reuses the root build's transforms instead of copying them.
@@ -836,12 +838,15 @@ test('构建脚本能重建出与提交一致的 bundle（确定性）', async (
   assert.match(source, /id: '\$\{packageId\}'/u, 'the build asserts the package loader id')
   const { build } = await import(pathToFileURL(script).href)
   const before = readFileSync(BUNDLE_FILE, 'utf8')
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-terminal-build-'))
   try {
-    build()
-    const after = readFileSync(BUNDLE_FILE, 'utf8')
-    assert.equal(after, before, 'the build must be deterministic: rebuild equals the committed bundle')
+    // Build into a temp path, never over the tracked bundle: a freshness test
+    // must not write the repository it is checking (0.6.0 test-writes-repo fix).
+    const result = build({ output: join(dir, 'client.js'), log: false })
+    assert.equal(result.bytes, Buffer.byteLength(before))
+    assert.equal(readFileSync(result.output, 'utf8'), before, 'the build must be deterministic: rebuild equals the committed bundle')
+    assert.equal(readFileSync(BUNDLE_FILE, 'utf8'), before, 'the tracked bundle must be untouched')
   } finally {
-    // Never leave a surprise artifact behind if the assertion above fails.
-    if (readFileSync(BUNDLE_FILE, 'utf8') !== before) writeFileSync(BUNDLE_FILE, before, 'utf8')
+    await rm(dir, { recursive: true, force: true })
   }
 })

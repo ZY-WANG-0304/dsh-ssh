@@ -207,7 +207,10 @@ test('五处后台 tick 各自 catch 并带自己的 label', () => {
     ['65-forward-pane.js', /void refresh\(\{ silent: true \}\)\.catch\(\(error\) => pollFailure\(error, 'forwards'\)\)/u],
     ['83-transfers.js', /void refreshRef\.current\(\{ silent: true \}\)\.catch\(\(error\) => pollFailure\(error, 'transfers'\)\)/u],
     ['84-remote-files.js', /void poll\(\)\.catch\(\(error\) => pollFailure\(error, 'files'\)\)/u],
-    ['86-row-decoration.js', /try \{ scheduleRowDecorate\(true\) \} catch \(error\) \{ pollFailure\(error, 'decorate'\) \}/u]
+    // W1 (opt-rowhover): the 5 s tick no longer force-refreshes /overview; it goes
+    // through the freshness cache (`false`) and skips the request when there is no
+    // remote row to decorate. The try/catch + own label shape is unchanged.
+    ['86-row-decoration.js', /try \{ scheduleRowDecorate\(false\) \} catch \(error\) \{ pollFailure\(error, 'decorate'\) \}/u]
   ]
   for (const [name, shape] of wanted) {
     assert.match(SOURCES.get(name), shape, `${name} does not handle its background tick`)

@@ -11,6 +11,11 @@
 //     a build artifact, and a finding there would be unfixable by hand.
 //   * every other `lib/**/*.js` -- the host half, where a leaked interval keeps a
 //     Node process (and an SSH pool) alive after the plugin unloads.
+//   * the split packages (0.6.0, AGENTS.md §12): `packages/<name>/client/*.js`
+//     parts the same way as `lib/client`, and each package's host files. Their
+//     generated `packages/<name>/client.js` bundles are whole-file artifacts,
+//     and `packages/<name>/vendor/**` is generated from root `lib/` (banner +
+//     byte-identical body), so scanning the copies would duplicate findings.
 //
 // The four rules (all matched per file, no data-flow analysis)
 //   1. `setInterval(...)` / `setTimeout(...)` must have their return value
@@ -64,6 +69,25 @@ export const WHOLE_FILE_WHITELIST = [
   {
     file: 'lib/client/31-styles-vendor.js',
     reason: 'vendored xterm.css text part; contains no JavaScript timers, observers or listeners.'
+  },
+  {
+    file: 'packages/terminal/client.js',
+    reason:
+      'build artifact of packages/terminal/scripts/build-client.mjs (concatenation of ' +
+      'packages/terminal/client/*.js). Never edited by hand; the parts are audited instead.'
+  },
+  {
+    file: 'packages/files/client.js',
+    reason:
+      'build artifact of packages/files/scripts/build-client.mjs (concatenation of ' +
+      'packages/files/client/*.js). Never edited by hand; the parts are audited instead.'
+  },
+  {
+    file: 'packages/client/client.js',
+    reason:
+      'build artifact of packages/client/scripts/build.mjs (the aggregate client parts restamped ' +
+      'with the client package loader id). Never edited by hand; lib/client/*.js and ' +
+      'packages/client/scripts are audited instead.'
   }
 ]
 
@@ -151,6 +175,15 @@ export const WHITELIST = [
       '1500ms "copied" flash reset. The handle is intentionally not kept: the timer only calls ' +
       'setCopied(false), component unmount already drops that state, and a late fire is a no-op.'
   },
+  {
+    file: 'packages/files/client/15-atoms.js',
+    line: 368,
+    reason:
+      'split-package copy of the exact PathLabel copy-flash timer whitelisted above for ' +
+      'lib/client/35-ui-primitives.js:744 (the atoms part is lifted verbatim from the aggregate ' +
+      'during the 0.6.0 split). Kept as the same reviewed shape, not a new exemption: the timer only ' +
+      'calls setCopied(false) and unmount already drops that state.'
+  },
   // --- listeners on nodes that live and die with the row/button they sit on ---
   {
     file: 'lib/client/86-row-decoration.js',
@@ -195,7 +228,10 @@ export const STRUCTURAL_EXEMPTIONS = {
 const ARTIFACT_ALLOWED = new Set([
   'lib/client.js',
   'lib/client/05-vendor-xterm.js',
-  'lib/client/31-styles-vendor.js'
+  'lib/client/31-styles-vendor.js',
+  'packages/terminal/client.js',
+  'packages/files/client.js',
+  'packages/client/client.js'
 ])
 
 const TIMER_WITH_NAME = /(?:\b(?:window|globalThis)\s*\.\s*)?\b(setInterval|setTimeout)\s*\(/gu
@@ -659,10 +695,18 @@ function relPath(root, abs) {
 }
 
 function walk(dir, out) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    // A missing root (a fixture without packages/, or a moved tree) contributes
+    // nothing; the real-repository guard in the CLI reports an empty scan.
+    return out
+  }
+  for (const entry of entries) {
     const abs = join(dir, entry.name)
     if (entry.isDirectory()) {
-      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
+      if (entry.name === 'node_modules' || entry.name.startsWith('.') || entry.name === 'vendor') continue
       walk(abs, out)
       continue
     }
@@ -672,21 +716,53 @@ function walk(dir, out) {
 }
 
 /**
+ * The split packages' hand-written client part directories that exist under
+ * `<root>/packages/<name>/client` (0.6.0 split, same part layout as lib/client).
+ */
+export function packageClientDirs(root = repoRoot) {
+  let entries
+  try {
+    entries = readdirSync(join(root, 'packages'), { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const dirs = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const dir = join(root, 'packages', entry.name, 'client')
+    try {
+      if (statSync(dir).isDirectory()) dirs.push(dir)
+    } catch {
+      // no client half in this package
+    }
+  }
+  return dirs.sort()
+}
+
+/**
  * Audit the repository (or `clientDir` + `hostDir`, for tests with fixtures).
  * @returns {{ files: string[], violations: object[], exempt: object[] }}
  */
 export function auditTimers({ root = repoRoot, clientDir, hostDir } = {}) {
-  const parts = clientDir ?? join(root, 'lib', 'client')
-  const host = hostDir ?? join(root, 'lib')
+  const clientDirs = clientDir ? [clientDir] : [join(root, 'lib', 'client'), ...packageClientDirs(root)]
+  const hostDirs = hostDir ? [hostDir] : [join(root, 'lib'), join(root, 'packages')]
+  const partDirSet = new Set(clientDirs)
 
   const abs = []
-  for (const entry of readdirSync(parts, { withFileTypes: true })) {
-    if (entry.isFile() && /\.js$/u.test(entry.name)) abs.push(join(parts, entry.name))
+  for (const parts of clientDirs) {
+    for (const entry of readdirSync(parts, { withFileTypes: true })) {
+      if (entry.isFile() && /\.js$/u.test(entry.name)) abs.push(join(parts, entry.name))
+    }
   }
-  for (const file of walk(host, [])) {
-    // `lib/client.js` is the bundle; keep it only so the ledger below can prove
-    // it is deliberately skipped rather than silently missed.
-    if (!abs.includes(file)) abs.push(file)
+  for (const host of hostDirs) {
+    for (const file of walk(host, [])) {
+      // The split packages' `client/` trees are scanned as parts above, not as
+      // host code (they are browser shards with their own artifact rules).
+      if (partDirSet.has(dirname(file))) continue
+      // `lib/client.js` is the bundle; keep it only so the ledger below can prove
+      // it is deliberately skipped rather than silently missed.
+      if (!abs.includes(file)) abs.push(file)
+    }
   }
 
   const relPaths = abs.map((file) => relPath(root, file)).sort()

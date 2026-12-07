@@ -17,6 +17,8 @@ import { DEFAULT_ASSET_INSTALL_MODE, INSTALL_TIMEOUT_MS, PROBE_INTERVAL_MS, asse
 // old installer exited.
 const INSTALL_LOCK_STALE_MS = 30 * 60 * 1000
 const RUNTIME_CANDIDATE_LIMIT = 8
+// PERF-12：`hostHome` 缓存上限。
+const HOST_HOME_CACHE_MAX = 64
 
 function lockError(code, message, reason) {
   const error = new Error(message)
@@ -56,12 +58,41 @@ function lockFailureMessage(code, host) {
 }
 
 export const runtimeMethods = {
+  /**
+   * PERF-12：`$HOME` 的缓存键不能只是 `host.id`。设备页允许改 host/port/
+   * username，同 id 换了账号或地址后旧 home 会被一直返回（指向另一台机器的
+   * 路径），而且缓存没有上限。键带上身份字段，命中面不变、串号不可能。
+   */
+  hostHomeKey(host) {
+    const id = String(host?.id ?? '')
+    const address = [host?.host, host?.port, host?.username].map((value) => String(value ?? '').trim()).join(':')
+    return `${id}|${address}`
+  },
+
+  /** 设备被编辑/删除后由路由调用，避免下一次解析仍拿旧 home。 */
+  invalidateHostHome(hostId) {
+    const id = String(hostId ?? '')
+    let dropped = 0
+    for (const key of [...this.homeCache.keys()]) {
+      if (key === id || key.startsWith(`${id}|`)) {
+        this.homeCache.delete(key)
+        dropped += 1
+      }
+    }
+    return dropped
+  },
+
   async hostHome(host) {
-    const key = host.id
+    const key = this.hostHomeKey(host)
     if (this.homeCache.has(key)) return this.homeCache.get(key)
     const result = await this.pool.run(host, 'printf %s "$HOME"', { timeoutMs: 20000 })
     const home = result.stdout.trim()
     if (!home) throw new Error('无法解析远程 $HOME')
+    // 有界缓存：设备很多时不让它无上限增长（键含地址，条目数约等于设备数）。
+    if (this.homeCache.size >= HOST_HOME_CACHE_MAX) {
+      const oldest = this.homeCache.keys().next().value
+      if (oldest !== undefined) this.homeCache.delete(oldest)
+    }
     this.homeCache.set(key, home)
     return home
   },

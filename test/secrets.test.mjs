@@ -214,15 +214,49 @@ test('loading migrates plaintext into the OS store and strips the file', async (
   assert.deepEqual(store.secretStatus(), { enabled: true, backend: 'windows', keychain: 1, plaintext: 0, migrated: 1 })
 })
 
-test('a later start hydrates the record from the OS store', async (t) => {
+test('a later start hydrates on demand, reading the OS store only once', async (t) => {
   const home = await makeHome(t)
   await seedState(home, [{ ...HOST, auth: { kind: 'password', password: '', passphrase: '', secretBackend: 'windows' } }])
   const secrets = fakeSecrets({ initial: new Map([['host-1', { password: 'from-vault', passphrase: '' }]]) })
-  const store = new RemoteStore({ dshHome: home, secrets })
+  const reads = []
+  const readMany = secrets.readMany
+  secrets.readMany = async (ids) => {
+    reads.push([...ids])
+    return readMany(ids)
+  }
+  const store = new RemoteStore({ dshHome: home, secrets, secretsMode: 'lazy' })
   await store.load()
+  // 0.6.0 optimization (ST-01): startup must not wait for the credential store.
+  assert.equal(reads.length, 0, 'load() must not read stored credentials')
+  assert.equal(store.host('host-1').auth.password, '')
+  // The first connection that needs the device reads it, and the value is kept
+  // on the in-memory record so a later connect does not pay again.
+  await store.ensureSecrets('host-1')
   assert.equal(store.host('host-1').auth.password, 'from-vault')
+  await store.ensureSecrets('host-1')
+  await store.ensureSecrets(store.host('host-1'))
+  assert.equal(reads.length, 1, 'the credential is read exactly once per process')
   assert.equal(store.host('host-1').auth.secretBackend, 'windows')
   assert.equal(store.secretStatus().plaintext, 0)
+})
+
+test('the default background restore does not block load', async (t) => {
+  const home = await makeHome(t)
+  await seedState(home, [{ ...HOST, auth: { kind: 'password', password: '', passphrase: '', secretBackend: 'windows' } }])
+  const secrets = fakeSecrets({ initial: new Map([['host-1', { password: 'from-vault', passphrase: '' }]]) })
+  const readMany = secrets.readMany
+  secrets.readMany = async (ids) => {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    return readMany(ids)
+  }
+  const store = new RemoteStore({ dshHome: home, secrets })
+  await store.load()
+  // load() resolved while the batched read is still in flight: the sidebar,
+  // /overview and the device page are usable while credentials are restored.
+  assert.equal(store.host('host-1').auth.password, '', 'the load must not await the credential store')
+  await store.secretsReady
+  assert.equal(store.host('host-1').auth.password, 'from-vault')
+  assert.equal(store.secretStatus().keychain, 1)
 })
 
 test('a failed keychain write keeps the plaintext and reports it', async (t) => {
