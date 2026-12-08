@@ -420,3 +420,86 @@ test('设置面板有语言选项：跟随 DSH / 中文 / English，接到 langM
     assert.equal(panel.split(`'${key}':`).length - 1, 2, `${key} must be paired in zh and en`)
   }
 })
+
+// ── W7d C2 residual: two later parts branched on the captured `LANG` ───────
+//
+// U-06 resolves the language inside `t()` and rewrites the module-level `LANG`
+// only there. Two surfaces read `LANG` directly instead, so after an in-page
+// host-language switch they could render the previous language until something
+// else called `t()`: the diagnostics check rows (`56-diagnostics.js`
+// `checkText`) and the preflight rows the wizard appends to its connect log
+// (`67-dialog-flow.js`). Both now go through `isEnglishUi()` (12's single
+// language decision). These tests drive the real functions against the real 12
+// part with an in-place `<html lang>` switch and never call `t()`.
+
+const DIAG_PART = readFileSync(join(CLIENT_DIR, '56-diagnostics.js'), 'utf8')
+const FLOW_PART = readFileSync(join(CLIENT_DIR, '67-dialog-flow.js'), 'utf8')
+
+/**
+ * Evaluate the real 12 part plus functions sliced out of a later part in one
+ * vm scope. The only language signal is the host `<html lang>`, which the test
+ * flips in place exactly like the DSH locale plugin does.
+ */
+function languageSurface(partSource, names) {
+  const context = {
+    window: { localStorage: { getItem: () => null, setItem: () => {} }, location: { reload: () => {} } },
+    navigator: { language: 'zh-CN' },
+    document: { documentElement: { lang: 'zh-CN' } },
+    DICT: Object.freeze({ zh: Object.freeze({}), en: Object.freeze({}) })
+  }
+  const slices = names.map((name) => extractFunction(partSource, name)).join('\n')
+  const api = vm.runInNewContext(
+    `(function () {\n${LANG_BODY}\n${slices}\nreturn { ${names.join(', ')} };\n})()`,
+    context
+  )
+  const setHostLang = (lang) => { context.document.documentElement.lang = lang }
+  return { ...api, setHostLang }
+}
+
+test('C2: 诊断检查行随宿主语言实时切换（不读缓存的 LANG）', () => {
+  assert.doesNotMatch(DIAG_PART, /LANG === 'en'/u, 'the diagnostics panel must not branch on the captured LANG')
+  const diag = languageSurface(DIAG_PART, ['checkText'])
+  const row = {
+    title: '操作系统',
+    titleEn: 'Operating system',
+    detail: '需要 Node ≥ 20',
+    detailEn: 'Node 20 or newer is required'
+  }
+  assert.equal(diag.checkText(row, 'title'), '操作系统')
+  // DSH switches the host language in place; no t() call follows, so a captured
+  // LANG would still say zh here.
+  diag.setHostLang('en')
+  assert.equal(diag.checkText(row, 'title'), 'Operating system')
+  assert.equal(diag.checkText(row, 'detail'), 'Node 20 or newer is required')
+  diag.setHostLang('zh-CN')
+  assert.equal(diag.checkText(row, 'title'), '操作系统')
+  // The documented "whichever half exists" fallback stays.
+  diag.setHostLang('en')
+  assert.equal(diag.checkText({ title: '只有中文' }, 'title'), '只有中文')
+  assert.equal(diag.checkText({ titleEn: 'English only' }, 'title'), 'English only')
+})
+
+test('C2: 向导连接日志的环境检查行随宿主语言实时切换（不直接读 LANG）', () => {
+  // The old statement lived inline in the dialog's large closure; the row
+  // formatter is now the seam under test. Pin the wiring so the connect log
+  // cannot fall back to the captured variable.
+  assert.doesNotMatch(FLOW_PART, /LANG === 'en'/u, 'the connect log must not branch on the captured LANG')
+  assert.match(FLOW_PART, /\.map\(\(row\) => preflightCheckLine\(row\)\)/u, 'the preflight rows go through the language-aware formatter')
+
+  const flow = languageSurface(FLOW_PART, ['preflightCheckLine'])
+  const warn = { state: 'warn', title: '磁盘可用空间不足', titleEn: 'Not enough free disk space' }
+  const ok = { state: 'ok', title: '操作系统', titleEn: 'Operating system' }
+  assert.equal(flow.preflightCheckLine(ok), '✓ 操作系统')
+  assert.equal(flow.preflightCheckLine(warn), '! 磁盘可用空间不足')
+  flow.setHostLang('en')
+  assert.equal(flow.preflightCheckLine(ok), '✓ Operating system')
+  assert.equal(flow.preflightCheckLine(warn), '! Not enough free disk space')
+  flow.setHostLang('zh-CN')
+  assert.equal(flow.preflightCheckLine(warn), '! 磁盘可用空间不足')
+  // Every row state keeps its symbol.
+  const symbols = { ok: '✓', warn: '!', skip: '-', error: '✗' }
+  flow.setHostLang('en')
+  for (const [state, symbol] of Object.entries(symbols)) {
+    assert.equal(flow.preflightCheckLine({ state, title: '状态', titleEn: 'State' }), `${symbol} State`, `${state} row`)
+  }
+})

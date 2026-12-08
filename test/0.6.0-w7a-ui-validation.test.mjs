@@ -424,6 +424,72 @@ test('U-05: 后端裸英文校验消息映射回中文，不把英文原句摆�
   assert.equal(harness.focusCalls[0], host.props.id, 'focus moves to the field the Host named')
 })
 
+// ── B1 (Wave 7D): focus must reach the WSL-user / private-key controls ────
+//
+// The card's validation keys are the form keys (`wslUser`, `privateKey`), but
+// those two controls render kebab-case DOM ids (`-wsl-user`, `-private-key`).
+// focusPanelHostFormError used the raw key as the id suffix, so
+// `getElementById` returned null and the promised "focus the first invalid
+// field" silently did nothing for these two fields. These cases exercise the
+// three ways the card reaches those errors: the WSL rule, the key-auth rule,
+// and the Host's bare-English 400 mapped back to a field.
+
+test('B1: WSL 用户名非法时焦点落在 Linux 用户输入框', async () => {
+  const zh = getDictionary('zh')
+  const harness = mountForm({ fixtureForm: { kind: 'wsl', distro: 'Ubuntu', wslUser: 'bad:user' } })
+  harness.clickSave()
+  await flush()
+
+  assert.equal(harness.saveHostCalls.length, 0, 'an invalid WSL user must not reach the Host')
+  const wslUser = harness.input('-wsl-user')
+  assert.ok(wslUser, 'the WSL user input is rendered')
+  assert.equal(wslUser.props.invalid, true, 'the field is marked invalid')
+  assert.equal(wslUser.props['aria-invalid'], 'true')
+  const error = harness.fieldErrors().find((node) => node.props.code === 'wsl-user-invalid')
+  assert.ok(error, 'the field has its own error line')
+  assert.equal(error.props.message, zh.t('z.wslInvalidUser'), 'the localized copy is shown')
+  assert.equal(wslUser.props['aria-describedby'], error.props.id, 'the error is wired to the input')
+  assert.equal(harness.focusCalls[0], wslUser.props.id, 'focus moves to the first invalid field')
+})
+
+test('B1: 私钥认证但路径为空时焦点落在私钥路径输入框', async () => {
+  const zh = getDictionary('zh')
+  const harness = mountForm({ fixtureForm: { host: 'example.com', port: '22', authKind: 'key', privateKeyPath: '' } })
+  harness.clickSave()
+  await flush()
+
+  assert.equal(harness.saveHostCalls.length, 0, 'a missing key path must not reach the Host')
+  const key = harness.input('-private-key')
+  assert.ok(key, 'the private-key input is rendered')
+  assert.equal(key.props.invalid, true)
+  assert.equal(key.props['aria-invalid'], 'true')
+  const error = harness.fieldErrors().find((node) => node.props.code === 'private-key-required')
+  assert.ok(error)
+  assert.equal(error.props.message, zh.t('z.validation.key'))
+  assert.equal(key.props['aria-describedby'], error.props.id)
+  assert.equal(harness.focusCalls[0], key.props.id, 'focus moves to the first invalid field')
+})
+
+test('B1: 后端裸英文私钥校验映射后焦点落在私钥路径输入框', async () => {
+  const zh = getDictionary('zh')
+  const harness = mountForm({
+    fixtureForm: { host: 'example.com', port: '22', authKind: 'key', privateKeyPath: '~/.ssh/id_ed25519' },
+    // What /hosts/save answers when the browser-side check is bypassed.
+    saveHost: async () => { throw new Error('private key path is required') }
+  })
+  harness.clickSave()
+  await flush()
+
+  assert.equal(harness.saveHostCalls.length, 1, 'a valid form still sends the request')
+  const row = harness.errorRow()
+  assert.ok(row, 'the Host validation error is displayed')
+  assert.equal(row.props.message, zh.t('z.validation.key'), 'the raw English sentence is localized')
+  assert.equal(row.props.code, 'private-key-required')
+  const key = harness.input('-private-key')
+  assert.equal(key.props.invalid, true, 'the field the Host named is marked invalid')
+  assert.equal(harness.focusCalls[0], key.props.id, 'focus moves to the field the Host named')
+})
+
 // ── the validation table (pure function, real dictionaries) ───────────────
 
 test('U-05: 校验规则与旧向导一致（端口/用户名/认证/名称/WSL/Docker）', () => {

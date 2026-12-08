@@ -7784,14 +7784,30 @@ return errors
 * Move focus to the first invalid control, in the order the card renders
 * them. Returns the field key or '' so the caller can check the outcome in
 * tests; the browser focus itself is not observable there otherwise.
+*
+* B1/W7d: the list below is keyed by the validation key (the form key), but
+* two controls render a kebab-case DOM id (`wslUser` → `wsl-user`,
+* `privateKey` → `private-key`). Passing the validation key straight to
+* `fieldId()` makes `getElementById` return null, so focus() silently did
+* nothing for those two fields. Each entry carries the actual id suffix.
 */
 function focusPanelHostFormError(errors, fieldId) {
 if (!errors || typeof fieldId !== 'function') return ''
-const order = ['name', 'host', 'port', 'username', 'password', 'privateKey', 'wslUser', 'container']
-const key = order.find((name) => errors[name])
-if (!key) return ''
+const order = [
+['name', 'name'],
+['host', 'host'],
+['port', 'port'],
+['username', 'username'],
+['password', 'password'],
+['privateKey', 'private-key'],
+['wslUser', 'wsl-user'],
+['container', 'container']
+]
+const entry = order.find(([key]) => errors[key])
+if (!entry) return ''
+const key = entry[0]
 if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return ''
-const target = document.getElementById(fieldId(key))
+const target = document.getElementById(fieldId(entry[1]))
 if (target && typeof target.focus === 'function') {
 target.focus()
 return key
@@ -9278,7 +9294,7 @@ skip: 'diag.state.skip'
 }
 
 function checkText(row, field) {
-if (LANG === 'en') return row[`${field}En`] || row[field] || ''
+if (isEnglishUi()) return row[`${field}En`] || row[field] || ''
 return row[field] || row[`${field}En`] || ''
 }
 
@@ -15723,6 +15739,11 @@ return next
 })
 }
 
+function preflightCheckLine(row) {
+const symbol = row.state === 'ok' ? '✓' : row.state === 'warn' ? '!' : row.state === 'skip' ? '-' : '✗'
+return `${symbol} ${isEnglishUi() ? (row.titleEn || row.title) : row.title}`
+}
+
 const submitSettings = async () => {
 setImportOpen(false)
 setHostKeyConfirm(null)
@@ -15778,7 +15799,7 @@ preflight = checked?.preflight || null
 if (probeToken.current !== token) return
 if (preflight) {
 setChecks(preflight.checks || [])
-setConnectLog((old) => `${old}${old ? '\n' : ''}${(preflight.checks || []).map((row) => `${row.state === 'ok' ? '✓' : row.state === 'warn' ? '!' : row.state === 'skip' ? '-' : '✗'} ${LANG === 'en' ? (row.titleEn || row.title) : row.title}`).join('\n')}`)
+setConnectLog((old) => `${old}${old ? '\n' : ''}${(preflight.checks || []).map((row) => preflightCheckLine(row)).join('\n')}`)
 }
 if (preflight && preflight.ok === false) {
 const blocked = new Error(t('z.preflightBlocked'))

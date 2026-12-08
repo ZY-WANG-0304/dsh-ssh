@@ -1116,6 +1116,10 @@ export class RemoteStore {
   async save() {
     this.assertWritable()
     // Inside beginBatch()/endBatch() the write is deferred to the batch end.
+    // This only marks the batch dirty: the caller has no way to observe when the
+    // write really happens, and `batchDirty` does not mean memory already is a
+    // committable state (a pre-batch mutation may still be half-applied).
+    // endBatch() is responsible for waiting for the queue barrier before flushing.
     if (this.batchDepth > 0) {
       this.batchDirty = true
       return undefined
@@ -1329,6 +1333,16 @@ export class RemoteStore {
     let failure = null
     const flush = () => this.flushBatchWrite()
     try {
+      // W7D/F-A: an external `save()`/`saveSoon()` issued while the batch was
+      // open only marks `batchDirty` (see save()); unlike the batch's own writes
+      // it never waited for the queue barrier, so the mutations that were queued
+      // when the batch opened may still be half-applied. Flushing now would
+      // serialize that in-flight memory and a later rollback would leave disk
+      // holding a state the user was told failed. The hold resolves only after
+      // those mutations settled (commit or rollback), so wait for it first.
+      // A batch opened inside a mutation has no barrier (`ready` is already
+      // resolved) and the mutation itself already provides the serialisation.
+      if (dirty && txn.barrier) await txn.ready
       // With a barrier the flush must run inline: a queue slot could only start
       // after this batch releases the hold it is waiting for. A batch opened
       // inside a mutation has no hold, so its flush takes the queue slot like any

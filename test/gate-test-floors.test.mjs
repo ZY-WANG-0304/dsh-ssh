@@ -282,7 +282,34 @@ const PINNED_REQUIRED_TEST_FILES = {
   'test/gate-test-floors.test.mjs': { tests: 20, assertions: 89 },
   'test/gate-tarball-budget.test.mjs': { tests: 8, assertions: 22 },
   'test/0.6.0-w5b-survivors.test.mjs': { tests: 3, assertions: 15 },
-  'test/0.6.0-w5b-verify-gates.test.mjs': { tests: 5, assertions: 25 }
+  'test/0.6.0-w5b-verify-gates.test.mjs': { tests: 5, assertions: 25 },
+  // Wave 7 regression suites: literal copies of the entries in scripts/verify.mjs
+  // (measured static counts, comments stripped, 2026-12-08).
+  'test/0.6.0-w7a-build-atomic.test.mjs': { tests: 5, assertions: 21 },
+  'test/0.6.0-w7a-carrier-dispose.test.mjs': { tests: 7, assertions: 61 },
+  'test/0.6.0-w7a-errors-missing.test.mjs': { tests: 5, assertions: 17 },
+  'test/0.6.0-w7a-exempt-sinks.test.mjs': { tests: 8, assertions: 31 },
+  'test/0.6.0-w7a-fallback-modal-focus.test.mjs': { tests: 7, assertions: 37 },
+  'test/0.6.0-w7a-files-parity.test.mjs': { tests: 8, assertions: 21 },
+  'test/0.6.0-w7a-get-sideeffects.test.mjs': { tests: 6, assertions: 32 },
+  'test/0.6.0-w7a-host-state.test.mjs': { tests: 12, assertions: 91 },
+  'test/0.6.0-w7a-i18n-tab-retry.test.mjs': { tests: 7, assertions: 67 },
+  'test/0.6.0-w7a-log-prefix.test.mjs': { tests: 6, assertions: 22 },
+  'test/0.6.0-w7a-primitives-shape.test.mjs': { tests: 5, assertions: 27 },
+  'test/0.6.0-w7a-split-log-redaction.test.mjs': { tests: 5, assertions: 27 },
+  'test/0.6.0-w7a-terminal-visibility.test.mjs': { tests: 8, assertions: 74 },
+  'test/0.6.0-w7a-ui-keyboard.test.mjs': { tests: 10, assertions: 39 },
+  'test/0.6.0-w7a-ui-validation.test.mjs': { tests: 12, assertions: 98 },
+  'test/0.6.0-w7c-files-reply-leak.test.mjs': { tests: 5, assertions: 37 },
+  'test/0.6.0-w7c-language-follow.test.mjs': { tests: 18, assertions: 95 },
+  'test/0.6.0-w7c-split-client-parity.test.mjs': { tests: 11, assertions: 81 },
+  'test/0.6.0-w7c-store-batch.test.mjs': { tests: 10, assertions: 117 },
+  'test/0.6.0-w7c-store-concurrency.test.mjs': { tests: 10, assertions: 73 },
+  'test/0.6.0-w7c-store-gaps.test.mjs': { tests: 3, assertions: 44 },
+  'test/0.6.0-w7c-terminal-redact.test.mjs': { tests: 7, assertions: 26 },
+  'test/0.6.0-w7c-ui-datasync.test.mjs': { tests: 11, assertions: 61 },
+  'test/0.6.0-w7c-ui-misc.test.mjs': { tests: 8, assertions: 85 },
+  'test/0.6.0-w7c-ui-nav-focus.test.mjs': { tests: 10, assertions: 42 }
 }
 
 test('the required regression files are pinned: deleting or gutting one is a reviewable gate change', () => {

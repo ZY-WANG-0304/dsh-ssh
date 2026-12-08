@@ -2,8 +2,9 @@
 // lib/ssh-routes.js (spec G.3): GET wire shape, add/update/remove/activate,
 // validation, 404/400/405 mapping, store persistence + pool.closeHost, the
 // last-route rule, active-route reselection, reconnectRequired, and the
-// config-write-failed rollback. The transport itself (candidate order) is
-// lib/ssh.js's job and is not re-tested here.
+// config-write-failed mapping (W7D/F-C: store.patchHost owns the rollback now;
+// the route layer no longer keeps a stale snapshot of its own). The transport
+// itself (candidate order) is lib/ssh.js's job and is not re-tested here.
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -445,13 +446,26 @@ test('POST: unknown device is 404, unknown op is 400', async () => {
   assert.equal(unknownOp.body.code, 'unknown-route-op')
 })
 
-test('POST: a disk write failure is config-write-failed and rolls the host back', async () => {
+test('POST: a disk write failure is config-write-failed; the store, not the route, rolls back', async () => {
   const host = routeHost()
   const failing = fakeStore([host], {
     patchHost: async (id, patch, byId) => {
-      // Mimic patchHost: mutate in memory, then fail to persist.
-      Object.assign(byId.get(id), patch)
-      throw new Error('EACCES: permission denied, open state.json')
+      // Mimic the real store.patchHost contract: snapshot the record, apply the
+      // patch, and restore exactly that snapshot when the write fails. W7D/F-C
+      // removed the route layer's second, stale-snapshot rollback: a route-level
+      // `previous` would erase a write another request committed in the meantime.
+      const record = byId.get(id)
+      const previous = structuredClone(record)
+      Object.assign(record, patch)
+      try {
+        throw new Error('EACCES: permission denied, open state.json')
+      } catch (error) {
+        for (const key of Object.keys(record)) {
+          if (!Object.hasOwn(previous, key)) delete record[key]
+        }
+        for (const [key, value] of Object.entries(previous)) record[key] = structuredClone(value)
+        throw error
+      }
     }
   })
   const routes = createRouteRoutes({ store: failing, pool: fakePool() })
@@ -464,7 +478,8 @@ test('POST: a disk write failure is config-write-failed and rolls the host back'
   assert.equal(body.ok, false)
   assert.equal(body.code, 'config-write-failed')
   assert.match(body.error, /写入失败/u)
-  assert.equal(host.routes[1].name, '备用')
+  assert.equal(host.routes[1].name, '备用', 'the store rollback put the line back')
+  assert.equal(host.routes.length, 2, 'no half-applied route list is left behind')
 })
 
 test('POST: a malformed JSON body is 400, not a crash', async () => {
