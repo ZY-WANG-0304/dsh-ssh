@@ -47,6 +47,12 @@
 //    a raw `error.message` (the directory branch), which let the local editor's
 //    spawn path reach a 400 body; both now go through `sendRedacted`/the core
 //    DTO too, and only E.2's deliberate code-free 404 answers stay plain text.
+//    0.6.0 Wave 7E closed the last readable surface of that chain: the
+//    `/files/edit-status` **200** body carries `EditorManager`'s status
+//    snapshot, whose `message` is built by `markError` from the raw error text
+//    (a local fs failure can spell the edit temp/home directory). It is masked
+//    with the vendored `redactText` before the 200 is sent; the failure bodies
+//    are unchanged.
 // 4. The device record is resolved once per request and only its `kind` is used,
 //    for the one legacy decision that depended on it: whether
 //    `/files/download` may stream raw bytes (SSH) or must answer base64
@@ -68,6 +74,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { ERROR_CATALOG, actionForCode, stageForCode } from './vendor/errors.js'
 import { readBody, sendJson } from './vendor/http-routes.js'
+import { redactText } from './vendor/util.js'
 
 const REMOTE = '/ssh-remote/remote'
 const LOCAL = '/ssh-remote/local'
@@ -521,6 +528,25 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
 
   const respond = (res, task, paths = []) => sendJson(res, 200, { ok: true, task: redactTask(task, paths) })
 
+  /**
+   * The editor's status snapshot, minus anything readable that could name this
+   * machine's layout. This is the second 200 surface (after `redactTask`'s
+   * transfer snapshot): `publicStatus().message` is built by
+   * `EditorManager.markError` from the **raw** error text, so a local fs failure
+   * can spell the edit temp directory or the home directory in a body that is
+   * not an error response at all (W7C review F-D). The failure DTO only covers
+   * `replyFailure`, never this success body.
+   *
+   * `redactText` is the vendored copy of the one redaction implementation the
+   * package log sink already uses (no second rule set, no core round trip: a
+   * status poll must keep working when the core is disposed). Normal prose,
+   * remote paths, error codes and empty messages pass through unchanged.
+   */
+  const redactStatus = (status) => {
+    if (!status || typeof status !== 'object' || typeof status.message !== 'string' || !status.message) return status
+    return { ...status, message: redactText(status.message) }
+  }
+
   /** Stream one SSH file straight to a Node response; the caller keeps headers. */
   const streamDownload = async (res, hostId, remotePath) => {
     const opened = await core.files.openReadStream({ hostId, path: remotePath })
@@ -910,7 +936,9 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           if (!editor) throw editorMissingError()
           const url = new URL(req.url, 'http://localhost')
           const data = editor.status(url.searchParams.get('editId') || '')
-          return sendJson(res, 200, { ok: true, ...data })
+          // This is a 200 status snapshot, not a failure body: the failure DTO
+          // below never sees it. Mask the readable half here instead (W7E F-D).
+          return sendJson(res, 200, { ok: true, ...redactStatus(data) })
         } catch (error) {
           return replyFailure(res, error)
         }

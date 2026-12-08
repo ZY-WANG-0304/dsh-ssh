@@ -321,25 +321,65 @@ export function assertIsolated(sandbox) {
   }
 }
 
-function walkState(dir, base, entries) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+/**
+ * 递归遍历 `dir`，把每个条目的相对路径/目录标记/size/mtime 记进 `entries`。
+ *
+ * 单个条目在 `readdirSync()` 与 `lstatSync()` 之间**消失**不算快照失败：活着的 DSH 实例
+ * 每约 5s 用「`state.json.<pid>.<ts>.tmp` 写完再 rename」原子重写自己的 state.json，
+ * 系统 I/O 被压满时（全量套件并发、Windows 扫描/索引短锁 rename）这个临时文件的可见
+ * 窗口会拉长，快照恰好把它列进 readdir、再 stat 时它已经被 rename 掉了。它此刻**确实
+ * 不存在**，按「不存在」记录才是对的（不进 `entries`，记进 `skipped` 供诊断）；旧实现
+ * 让这一条 ENOENT 中止整个遍历，已收集的 entries 变成半截清单，比对时会把半截清单之后
+ * 的每个文件都误报成「消失」，驱动 teardown 因此偶发把共享环境抖动判成「真环境被改动」。
+ *
+ * 只容忍「条目自己消失了」这一种（ENOENT）：权限、坏链接等真正的读取错误仍原样抛出，
+ * 由 `snapshotRealState` 变成 `{ error }`，fail-closed 语义不变。
+ */
+function walkState(dir, base, entries, skipped) {
+  let children
+  try {
+    children = readdirSync(dir, { withFileTypes: true })
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    skipped.push(relative(base, dir).split(sep).join('/'))
+    return false
+  }
+  for (const entry of children) {
     const abs = join(dir, entry.name)
     const path = relative(base, abs).split(sep).join('/')
-    const stat = lstatSync(abs)
+    let stat
+    try {
+      stat = lstatSync(abs)
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      skipped.push(path)
+      continue
+    }
     entries.push({
       path,
       dir: entry.isDirectory(),
       size: stat.size,
       mtimeMs: stat.mtimeMs
     })
-    if (entry.isDirectory()) walkState(abs, base, entries)
+    if (entry.isDirectory()) {
+      const index = entries.length - 1
+      // false 只表示这一次 readdir 的 ENOENT，尚未添加任何后代；不捕获整段递归异常。
+      if (!walkState(abs, base, entries, skipped)) entries.splice(index, 1)
+    }
   }
+  return true
 }
 
 /**
  * 对真 `~/.dsh/ssh-remote` 做**只读**递归快照：`[{ path(相对), dir, size, mtimeMs }]`，按路径排序。
  * 目录不存在 → `{ missing: true }`；其它读不到（权限、坏链接）→ `{ error }`，**不抛**：
  * 调用方要能在跑测试前就拿到「读不到」这个事实，而不是把环境问题当成测试失败。
+ *
+ * 遍历期间被别的进程删掉/rename 掉的条目（典型：活实例原子写的 `state.json.<pid>.<ts>.tmp`）
+ * 按「不存在」处理：不进 `entries`，记进 `skipped`（相对路径，只供诊断，不参与比对判定）。
+ * 这不是放宽：真被留下的持久文件在下一次快照里仍然存在，会照常产生 `+`/`-` 差异；这里
+ * 只是拒绝把「同一瞬间读目录与 stat 之间的正常竞态」当成快照读取失败（那是半截清单，
+ * 会把后面的每个文件误报成消失）。
  *
  * @param {string} [realHome] 真家目录；不传就用 `createSandbox()` 存下的那个规则解析。
  *   传入的值会原样记进快照，`verifyRealStateUnchanged()` 之后就用它回来重取，
@@ -352,7 +392,14 @@ export function snapshotRealState(realHome) {
   if (resolved.realHomeSource === 'suspect') fail(SUSPECT_HINT, 'SANDBOX_REAL_HOME_UNKNOWN')
   const home = resolved.realHome
   const target = join(home, '.dsh', 'ssh-remote')
-  const snapshot = { realHome: home, realHomeSource: resolved.realHomeSource, target, missing: false, entries: [] }
+  const snapshot = {
+    realHome: home,
+    realHomeSource: resolved.realHomeSource,
+    target,
+    missing: false,
+    entries: [],
+    skipped: []
+  }
   let stat
   try {
     stat = lstatSync(target)
@@ -362,13 +409,20 @@ export function snapshotRealState(realHome) {
   }
   if (!stat.isDirectory()) return { ...snapshot, error: `不是目录: ${target}` }
   const entries = []
+  const skipped = []
   try {
-    walkState(target, target, entries)
+    if (!walkState(target, target, entries, skipped)) return { ...snapshot, missing: true, skipped }
   } catch (error) {
-    return { ...snapshot, entries: entries.sort(byPath), error: `${error.code ?? 'EUNKNOWN'}: ${error.message}` }
+    return {
+      ...snapshot,
+      entries: entries.sort(byPath),
+      skipped: skipped.sort(),
+      error: `${error.code ?? 'EUNKNOWN'}: ${error.message}`
+    }
   }
   entries.sort(byPath)
-  return { ...snapshot, entries }
+  skipped.sort()
+  return { ...snapshot, entries, skipped }
 }
 
 function byPath(a, b) {

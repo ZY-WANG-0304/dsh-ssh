@@ -27,7 +27,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -414,6 +414,103 @@ test('A8 dispose 幂等：目录消失、env 收回、二次调用不抛', () =>
   assertEnvRestored(before)
 })
 
+test('A9 快照遍历确定性处理条目消失，保留后续清单，其它错误仍 fail-closed', () => {
+  // mock 只活在独立子进程；同步 Node 的 ESM 内建导出后，测试的是真正的文件系统调用点。
+  // 每次注入都有命中计数，不依赖并发调度或等待时间，也不改产品模块的测试接口。
+  const probe = `
+    import assert from 'node:assert/strict'
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    import { join, relative, sep } from 'node:path'
+    import { tmpdir } from 'node:os'
+    import { mock } from 'node:test'
+    import { snapshotRealState, verifyRealStateUnchanged } from './scripts/sandbox-env.mjs'
+    const root = fs.mkdtempSync(join(tmpdir(), 'dsh-ssh-snapshot-probe-'))
+    const home = join(root, 'home')
+    const target = join(home, '.dsh', 'ssh-remote')
+    fs.mkdirSync(join(target, 'b-parent', 'b-gone-dir'), { recursive: true })
+    for (const path of ['a-gone-file', 'b-parent/a-kept', 'b-parent/b-gone-dir/child', 'b-parent/z-kept', 'z-kept']) {
+      fs.writeFileSync(join(target, path), 'stable')
+    }
+    const originalStat = fs.lstatSync
+    const originalRead = fs.readdirSync
+    const rel = (path) => relative(target, path).split(sep).join('/')
+    let mode = null
+    const hits = []
+    const inject = (operation, path) => {
+      const name = rel(path)
+      if (mode && mode.operation === operation && mode.path === name) {
+        hits.push(operation + ':' + name)
+        if (mode.remove) fs.rmSync(path, { recursive: true, force: true })
+        throw Object.assign(new Error('injected ' + mode.code + ' at ' + name), { code: mode.code })
+      }
+    }
+    mock.method(fs, 'lstatSync', (path, ...args) => {
+      inject('lstat', path)
+      return originalStat(path, ...args)
+    })
+    mock.method(fs, 'readdirSync', (path, ...args) => {
+      inject('readdir', path)
+      // 顺序固定，确保消失点之前和之后都真的有已检查/待检查的条目。
+      return originalRead(path, ...args).sort((a, b) => a.name.localeCompare(b.name))
+    })
+    syncBuiltinESMExports()
+    try {
+      const before = snapshotRealState(home)
+      assert.equal(before.error, undefined)
+      for (const scenario of [
+        { operation: 'lstat', path: 'a-gone-file', code: 'ENOENT', remove: true },
+        { operation: 'readdir', path: 'b-parent/b-gone-dir', code: 'ENOENT', remove: true }
+      ]) {
+        mode = scenario
+        const start = hits.length
+        const snapshot = snapshotRealState(home)
+        assert.equal(hits.length, start + 1, '必须精确命中一次消失调用')
+        assert.equal(snapshot.error, undefined, snapshot.error)
+        assert.deepEqual(snapshot.skipped, [scenario.path])
+        const paths = snapshot.entries.map((entry) => entry.path)
+        for (const kept of ['b-parent', 'b-parent/a-kept', 'b-parent/z-kept', 'z-kept']) {
+          assert.ok(paths.includes(kept), '后续/已收集的稳定条目不能丢: ' + kept)
+        }
+        assert.equal(paths.some((path) => path === scenario.path || path.startsWith(scenario.path + '/')), false,
+          '消失目录及其后代不能留下半截条目')
+      }
+      mode = null
+      const changed = verifyRealStateUnchanged(before)
+      assert.equal(changed.ok, false, '真实删除必须仍然被前后快照比对发现')
+      for (const path of ['a-gone-file', 'b-parent/b-gone-dir', 'b-parent/b-gone-dir/child']) {
+        assert.ok(changed.diffs.includes('- ' + path), '真实删除差异必须完整: ' + path)
+      }
+      const cleanBefore = snapshotRealState(home)
+      for (const operation of ['lstat', 'readdir']) {
+        for (const code of ['EACCES', 'EIO', 'ENOTDIR']) {
+          mode = { operation, path: operation === 'lstat' ? 'b-parent/a-kept' : 'b-parent', code }
+          const start = hits.length
+          const snapshot = snapshotRealState(home)
+          assert.equal(hits.length, start + 1, '错误分支必须命中')
+          assert.ok(snapshot.error.startsWith(code + ':'), '非 ENOENT 错误不能被吞: ' + snapshot.error)
+          assert.deepEqual(snapshot.skipped, [])
+          const checked = verifyRealStateUnchanged(cleanBefore, { jittery: ['state.json'], atomicWrites: ['state.json'] })
+          assert.equal(checked.ok, false, '快照读取错误必须导致验证失败')
+          assert.ok(checked.diffs.some((diff) => diff.startsWith('! 跑后快照读取失败: ' + code)))
+        }
+      }
+      mode = null
+    } finally {
+      mock.restoreAll()
+      syncBuiltinESMExports()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  `
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    timeout: 10000
+  })
+  assert.equal(result.error, undefined, `确定性快照子进程未完成: ${result.error}`)
+  assert.equal(result.status, 0, `确定性快照回归失败:\n${result.stderr}\n${result.stdout}`)
+})
+
 // ---------------------------------------------------------------------------
 // B. sandbox-host：假宿主 + 真 loopback 载体
 // ---------------------------------------------------------------------------
@@ -765,6 +862,94 @@ test('C6c 原子写临时文件例外只在显式 atomicWrites + 严格 pid.ts.t
     assert.ok(mixed.diffs.some((diff) => diff.includes(FAKE_TEMP)), `被判红时全部原始差异都要保留: ${mixed.diffs.join(', ')}`)
   } finally {
     sandbox.dispose()
+  }
+})
+
+test('C6d 真驱动仅放行 state/bridge 数字原子写形状，未知路径与读取失败仍红', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-ssh-driver-proof-'))
+  const cases = [
+    ...['state', 'bridge'].flatMap((name) => ['add', 'remove', 'size', 'mtime'].map((action) => ({
+      path: `${name}.json.123.456.tmp`, action, ok: true
+    }))),
+    ...['unknown.json.123.456.tmp', 'nested/state.json.123.456.tmp', 'state.json.pid.456.tmp',
+      'bridge.json.123.ts.tmp', 'state.json.123.456.tmp.extra', 'state.json.evil.tmp',
+      'state.json', 'bridge.json'].map((path) => ({ path, action: 'remove', ok: false })),
+    { path: 'state.json.123.456.tmp', action: 'add', extra: 'unexpected.json', ok: false },
+    { path: 'state.json.123.456.tmp', action: 'add', extra: 'late.json', late: 3, ok: false },
+    { path: 'state.json.123.456.tmp', action: 'add', extra: 'later.json', late: 4, ok: false },
+    { path: 'state.json.123.456.tmp', action: 'add', readError: true, ok: false }
+  ]
+  // 子进程在真实驱动第二次列合成 home 时才改文件，精确落在跑前/跑后快照之间。
+  // 第三/四次列目录的反证锁住“重比期间也不能忽略新出现的未知文件”。
+  const probe = `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    import { join, resolve } from 'node:path'
+    import { pathToFileURL } from 'node:url'
+    import { mock } from 'node:test'
+    const scenario = JSON.parse(process.env.SNAPSHOT_SCENARIO)
+    const target = join(process.env.HOME, '.dsh', 'ssh-remote')
+    const original = fs.readdirSync
+    let reads = 0
+    mock.method(fs, 'readdirSync', (path, ...args) => {
+      if (resolve(path) === resolve(target)) {
+        reads += 1
+        if (reads === 2) {
+          const file = join(target, scenario.path)
+          if (scenario.action === 'remove') fs.rmSync(file)
+          else if (scenario.action === 'mtime') fs.utimesSync(file, 100, 100)
+          else fs.writeFileSync(file, 'new content')
+          if (scenario.extra && !scenario.late) fs.writeFileSync(join(target, scenario.extra), 'unexpected')
+        }
+        if (reads === scenario.late) fs.writeFileSync(join(target, scenario.extra), 'unexpected')
+        if (reads >= 2 && scenario.readError) throw Object.assign(new Error('injected read failure'), { code: 'EACCES' })
+      }
+      return original(path, ...args)
+    })
+    syncBuiltinESMExports()
+    const driver = resolve('scripts/sandbox.mjs')
+    process.argv = [process.execPath, driver, '--only=env', '--json']
+    await import(pathToFileURL(driver).href)
+  `
+  try {
+    for (const [index, scenario] of cases.entries()) {
+      const home = join(root, String(index))
+      const target = join(home, '.dsh', 'ssh-remote')
+      mkdirSync(join(target, 'nested'), { recursive: true })
+      for (const path of new Set(['state.json', 'bridge.json', 'stable.json', ...(scenario.action !== 'add' ? [scenario.path] : [])])) {
+        writeFileSync(join(target, path), 'x')
+      }
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', probe], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, HOME: home, USERPROFILE: home, SNAPSHOT_SCENARIO: JSON.stringify(scenario) },
+        encoding: 'utf8',
+        timeout: 10000
+      })
+      const label = JSON.stringify(scenario)
+      assert.equal(result.error, undefined, `${label}: ${result.error}`)
+      assert.equal(result.status, scenario.ok ? 0 : 1, `${label}: ${result.stderr}`)
+      const report = JSON.parse(result.stdout.trim())
+      assert.equal(report.ok, scenario.ok, label)
+      assert.equal(report.phases.find((phase) => phase.name === 'env').status, 'pass', label)
+      assert.equal(report.phases.find((phase) => phase.name === 'teardown').status, scenario.ok ? 'pass' : 'fail', label)
+      assert.equal(report.realState.ok, scenario.ok, label)
+      if (scenario.ok) {
+        assert.equal(report.realState.jitter, true, label)
+        assert.equal(report.realState.attempts, 2, label)
+        assert.deepEqual(report.realState.atomicTemps, [scenario.path], label)
+        assert.ok(report.realState.firstAttemptDiffs.some((diff) => diff.includes(scenario.path)), label)
+        assert.ok(report.realState.ignored.includes('state.json.<pid>.<ts>.tmp'), label)
+        assert.ok(report.realState.ignored.includes('bridge.json.<pid>.<ts>.tmp'), label)
+      } else {
+        const rejected = scenario.readError ? '! 跑后快照读取失败: EACCES' : scenario.extra ?? scenario.path
+        assert.ok(report.realState.diffs.some((diff) => diff.includes(rejected)), `${label}: 原始失败差异不能丢失`)
+        if (scenario.extra && !scenario.late) {
+          assert.ok(report.realState.diffs.some((diff) => diff.includes(scenario.path)), '混合失败保留全部差异')
+        }
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
 

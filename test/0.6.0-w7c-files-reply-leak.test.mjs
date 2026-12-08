@@ -276,12 +276,16 @@ test('W7C 默认分支：编辑器 spawn 失败的本机可执行文件路径不
 test('W7C 端到端：真实 EditorManager 的 spawn 失败经真实路由后不泄漏本机路径', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-w7c-editor-'))
   const made = makeCore({ root, remoteFiles: { '/r/a.txt': 'hello\n' }, localEditor: EDITOR_PATH })
+  let cleanupExpected = false
+  let finishCleanup
+  const cleanupFinished = new Promise((resolve) => { finishCleanup = resolve })
   const manager = new EditorManager({
     core: made.core,
     log: () => {},
     // 同步 throw 正是 launch() 的 try/catch 分支（editor.js 的「打开本机编辑器
     // 失败：${errorText(error)}」出口），也是本用例要覆盖的真实原始 message。
     spawn: () => {
+      cleanupExpected = true
       const error = new Error(SPAWN_MESSAGE)
       error.code = 'ENOENT'
       throw error
@@ -289,7 +293,15 @@ test('W7C 端到端：真实 EditorManager 的 spawn 失败经真实路由后不
     spawnSync: () => ({ status: 1 }),
     // 设置里的编辑器路径必须「存在」，否则会先停在 detectEditor 的 probe 分支；
     // watcher 换成惰性对象，避免真 watcher 留在测试进程里。
-    fs: { existsSync: () => true, watch: () => ({ on() {}, close() {} }) },
+    fs: {
+      existsSync: () => true,
+      watch: () => ({ on() {}, close() {} }),
+      rm: (...args) => {
+        const pending = rm(...args)
+        pending.then(() => finishCleanup(), (error) => finishCleanup(error))
+        return pending
+      }
+    },
     platform: 'win32',
     env: {},
     homedir: () => String.raw`C:\Users\alice`,
@@ -297,8 +309,11 @@ test('W7C 端到端：真实 EditorManager 的 spawn 失败经真实路由后不
   })
   t.after(async () => {
     await manager.dispose()
-    // 打开失败会 fire-and-forget 地清临时目录；等一拍再删根目录，避免两处清理互撞。
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    // 打开失败的清理先异步检查目录归属；必须等到其真实 rm 完成，不能依赖固定延时。
+    if (cleanupExpected) {
+      const error = await cleanupFinished
+      if (error) throw error
+    }
     await rm(root, { recursive: true, force: true })
   })
   const { call } = buildRoutes({ core: made.core, editor: manager })

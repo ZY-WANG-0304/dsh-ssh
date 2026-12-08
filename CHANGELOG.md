@@ -2,7 +2,9 @@
 
 ## 未发布（iter/0.6.0 优化迭代，版本号与发布由 root 决定）
 
-> 本节记录 0.6.0-next.6 之后、尚未发布的迭代工作（Wave 1–7d，含 Wave 4A 复审补丁、Wave 5A 复审 / Wave 5B 修复与门禁加固、Wave 6 终端引擎加载体验修复、Wave 7/7d 真实浏览器 / 主机 / 拆分包审计驱动修复）。**未升版本、未发布、未推送 tag**；root 已在最终工作树跑绿（`npm run verify`，见下），历史 next.6 及更早段落保持原样。
+> 本节记录 0.6.0-next.6 之后、尚未发布的迭代工作（Wave 1–7e，含 Wave 4A 复审补丁、Wave 5A 复审 / Wave 5B 修复与门禁加固、Wave 6 终端引擎加载体验修复、Wave 7/7d 真实浏览器 / 主机 / 拆分包审计驱动修复，以及 Wave 7e 收尾）。**未升版本、未发布、未推送 tag**；最终验收见 `docs/0.6.0-acceptance.md` 文首，以下 Wave 7d 及更早数字保留为历史快照。
+
+- **Wave 7e 收尾（2026-12-08）**：完整插件与拆分 files 包的编辑状态消息在 HTTP 200 出口也隐藏本机路径和凭据，保留普通提示、远端路径和状态字段；拆分包自定义 POSIX store root 缺少上下文的边界继续记在 B-68。同步四处过时的语言来源注释并重建聚合客户端。测试辅助层修复目录列举与文件读取之间临时文件消失造成的半截快照，补确定性回归；驱动沿用显式、严格文件名形状的原子写临时文件例外，名单外变化与读取权限错误仍然失败。没有调整测试下限或产物上限。
 
 - **门禁与 CI**：`npm run verify` 扩到 10 道门禁，按 fail-fast 顺序执行——全仓语法（`scripts/check.mjs` 现在覆盖 `packages/`，跳过 `vendor/` 与生成产物，并校验 client 分片首行）、根 bundle 重建后逐字节比对 + 体积上限、三个拆分包产物重建比对 + 各自体积上限（`scripts/verify-package-budgets.mjs`）、错误表、样式双向覆盖、fire-and-forget、timer/observer/listener 清理、单测、tarball 泄漏、tarball 体积趋势。CI 三个 job 加硬超时与同 ref 取消策略；ubuntu+windows 在 verify 后跑 `npm run e2e:fake`，macOS 仅 nightly 跑 verify + `npm run sandbox:soak`。`test/install-lock.test.mjs` 的真实 shell 用例并发化（本机约 19 s），断言收紧为「恰好一个赢家 + 失败方 fail-closed 到受控错误码」。
 - **门禁加固（Wave 4）**：第 2 道改为根**两产物**（`lib/client.js` + 按需分块 `lib/client.xterm.js`）双新鲜度 + 双上限——根 bundle 上限由 root 批准从 1,258,291 收紧到 **1,000,000 B**、分块新增 **320,000 B** 上限（`test/gate-client-chunk.test.mjs` pin 住两个数字；收紧就是为了防止 vendor 字节悄悄回到首屏包）；第 8 道新增防假绿下限（套件 `tests >= 2600`、`skipped <= 15`；静态 corpus 文件数 `>= 185`、断言数 `>= 12,000`、静态 skip 点 `<= 15`，`test/gate-test-floors.test.mjs` pin）；第 10 道 tarball 上限改为字面值 pin（调大必须先让 `test/gate-tarball-budget.test.mjs` 红，属评审可见的预算变更）；`test/gate-*.test.mjs` 纳入 `check.mjs` 语法门禁（139 个文件）。**root 决策：`e2e:fake` 不并入 `verify`**——CI 已在 ubuntu+windows 的 4 个 leg 显式跑它，本地 verify 要保持 host-free、不引入 socket/子进程 flake 面。

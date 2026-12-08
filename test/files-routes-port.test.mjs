@@ -445,7 +445,20 @@ test('the route table is exactly the 21 ported endpoints with their verbs', () =
 test('the package routes import only the neutral helpers and the error catalog', async () => {
   const source = await readTextFile(join(HERE, '..', 'packages', 'files', 'routes.js'), 'utf8')
   const specs = importSpecifiers(source)
-  const allowed = new Set(['node:buffer', 'node:fs/promises', 'node:os', 'node:path', './vendor/errors.js', './vendor/http-routes.js'])
+  // `./vendor/util.js` is the vendored copy of `lib/util.js` (pure node helpers,
+  // no legacy plugin module): it is where the one `redactText` implementation
+  // lives, and `packages/files/index.js` already imports it for the log sink.
+  // The routes use it for the `/files/edit-status` 200 body (W7E F-D); allowing
+  // it does not weaken the legacy-graph guard below.
+  const allowed = new Set([
+    'node:buffer',
+    'node:fs/promises',
+    'node:os',
+    'node:path',
+    './vendor/errors.js',
+    './vendor/http-routes.js',
+    './vendor/util.js'
+  ])
   for (const spec of specs) assert.ok(allowed.has(spec), `unexpected import: ${spec}`)
   // `sendRedactedError` must stay in `lib/routes/transfer.js` for
   // `hosts-extra.js`/`ssh-config-routes.js`; a package import of that module

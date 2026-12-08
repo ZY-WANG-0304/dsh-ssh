@@ -188,28 +188,18 @@ fail-closed 的含义是：证明不了在沙箱里就算失败 —— 不降级
 的仍然是真目录。驱动还会额外断言：插件确实把 `state.json` 写进了**沙箱**的
 `dsh-home/ssh-remote/`（证明 `DSH_HOME` 解析走的是沙箱，而不是真 `~/.dsh`）。
 
-已知外部写者（见 §6）：真 DSH 实例每约 5s 重写自己的 `state.json`。驱动先用最严格口径比对；
-只有 diff **恰好**是 `~ state.json (mtime)` 或 `~ state.json (size A → B)` 时，才把 `state.json`
-显式排除后重新严格比对其余全部文件与路径集合，并把 `ignored`/`jitter`/首次 diff 写进报告 —— 这
-不是静默放宽，报告里看得见。新增/消失文件、其它文件任何变化，一律失败。
+已知外部写者（见 §6）：真 DSH 实例会持续重写自己的 `state.json` 和 `bridge.json`。驱动先按最严格口径比对；只有差异全部属于这两个文件的大小/mtime 变化，或顶层 `state.json.<数字pid>.<数字ts>.tmp`、`bridge.json.<数字pid>.<数字ts>.tmp` 时，才进入显式重比。其它新增、消失或改动仍然失败。
 
-### 4.1 抖动例外：`state.json` 是唯一被允许抖的文件
+### 4.1 明确列出的状态文件和原子写临时文件
 
-底座 `scripts/sandbox-env.mjs` 的 `verifyRealStateUnchanged(before, { jittery: ['state.json'] })`
-把同一条策略做成了共用实现，测试（A7/C6）与驱动都走它：
+底座 `scripts/sandbox-env.mjs` 的 `verifyRealStateUnchanged` 提供两项显式选项：`jittery` 允许指定主文件的大小/mtime 变化；`atomicWrites` 只允许对应的顶层数字 `pid.ts.tmp` 临时文件。默认不启用这些例外。驱动仅为 `state.json`、`bridge.json` 传入这两项。
 
-1. **严格优先**：先按最严口径比对；过了就返回 `jitter:false`，连 `jittery` 都不看。
-2. 严格失败且差异**全部**落在 `jittery` 名单内：排除这些文件，重新取快照，路径集合与其余
-   每个文件的 `size`/`mtime` **重新严格比对**一遍；这次通过才 `ok:true`。
-3. 例外**生效时必须在报告里显式出现**：`ignored:["state.json"] jitter:true`（外加被忽略的
-   原始 diff）。调用方不许吞掉这两个字段。
-4. **任何**名单外的差异 —— 其它文件的新增/消失/大小/mtime 改动、整体目录被建/被删、快照读取
-   失败 —— 都是真失败，立即 `ok:false`，且**保留全部原始 diff**，不许只报一部分。
+1. **严格优先**：首次比对通过就返回，不启用例外。
+2. 首次差异全部属于明确列出的形状，才重新取快照并严格比较其余路径和文件；重比时出现未知差异也必须失败。
+3. 生效时报告必须保留 `ignored`、`jitter`、`firstAttemptDiffs`；`atomicTemps` 记录具体临时文件名，不得静默吞掉这些证据。
+4. 主文件删除、未知文件、嵌套路径、非数字名称、额外后缀、整体目录变化和快照读取错误均失败，并保留原始差异。`C6b`、`C6c`、`C6d` 包含这些反证。
 
-`state.json` 是**唯一**被允许抖动的文件（活的 DSH 实例在写它，与沙箱动作无关）。名单之外的
-任何变化都不存在「抖动」解释，一律立即红。测试 `C6b` 是这条的反证：合成一个 before，让它
-**同时**抖 `state.json` 并改掉一个其它文件 → 必须 `ok:false`、`jitter:false`，且两条原始 diff
-都在。别把 `jittery` 当放行开关用。
+快照遍历中若某条目刚被其它进程删除或重命名，`lstat`/`readdir` 的 `ENOENT` 只表示该条目现在不存在；快照继续读取后续条目，并在 `skipped` 中记下相对路径。目录消失时也撤回对应目录条目。其它读取错误仍使快照失败。`A9` 在独立子进程精确注入消失点和读取错误，验证后续清单完整、实际持久删除仍会被前后比较发现，不依赖调度碰运气。
 
 ## 5. 每个 phase 断言什么
 
@@ -507,11 +497,11 @@ python 监听），一旦连上就会留下半开的 SSH socket + 计时器（�
 - `scripts/sandbox-env.mjs` —— 环境隔离层（一次性沙箱、`assertIsolated()`、真环境快照比对）。
 - `scripts/sandbox-host.mjs` —— 假 DSH 宿主（真 loopback + 进程内 connection 载体 + `ctx` 动词
   + `host.chaos` 故障注入钩子）。
-- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（42 例；含 W8-E 的 3 例 soak 内存
+- `test/0.6.0-sandbox-harness.test.mjs` —— 两个底座的回归锁（当前 46 例；含 W8-E 的 3 例 soak 内存
   基线：`memoryVerdict` 双阈值判定、采样点公式、真 driver 的 `--json` 形状；含 W8-F 的 3 例 chaos：
   PRNG 确定性、`--only=chaos` 快速跑、注入非空跑 + 恢复；含 W8-G 的 3 例 write：真 driver 的
   `--only=write` 形状、判定器拒绝「只验 200」、全量 GET 分布比较器与残留；含 W11-3 的 5 例 write
   抗抖动：`waitForBaseline` 首次采样就干净 / 第 3 次才干净 / 一直不干净必失败（判定没放宽）、
   `numericDelta` 的零项省略形状、静态断言「`runWrite` 的残留判定必须用有界等待且窗口 ≥1000 ms」；
-  42 = 37（W8-G 时点）+ 这 5 例）。
+  42 = 37（W8-G 时点）+ 这 5 例，为历史计数；当前另外包含 C6b/C6c 严格例外反证、A9 确定性快照消失点与 C6d 真驱动反证，共 46 例）。
 - `package.json` —— `sandbox` / `sandbox:soak` / `sandbox:stress` / `check:fire` 四个脚本行。

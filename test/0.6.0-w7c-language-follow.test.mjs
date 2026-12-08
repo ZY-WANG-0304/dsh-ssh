@@ -415,7 +415,7 @@ test('设置面板有语言选项：跟随 DSH / 中文 / English，接到 langM
     'choosing a language persists it through setLangMode()'
   )
   assert.match(panel, /'aria-label': t\('panel\.language'\)/u, 'the group has an accessible name')
-  // Paired copy in this feature part (10/11/12 stay frozen).
+  // Paired copy in this feature part (10/11 stay frozen; 12 was restructured once by U-06).
   for (const key of ['panel.language', 'panel.languageDescription', 'panel.languageFollow']) {
     assert.equal(panel.split(`'${key}':`).length - 1, 2, `${key} must be paired in zh and en`)
   }

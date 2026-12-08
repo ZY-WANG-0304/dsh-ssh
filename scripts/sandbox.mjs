@@ -114,14 +114,14 @@ const DWELL_MS = 1500
  * 真 DSH 实例会持续重写自己的 `~/.dsh/ssh-remote/` 下两个文件：
  *   - `state.json`：每约 5s 重写（连接健康计数）；
  *   - `bridge.json`：每约 10s 重写（本机实测 56842 B，mtime 12s 内跳两次）。
- * 只有**恰好**是这两个文件的 stat 抖动才走「显式排除 + 重新严格比对」的已知路径；
- * 新增/消失文件、以及其它任何文件的改动一律按失败处理。见 docs/sandbox-testing.md。
+ * 这两个文件的 stat 抖动及其严格数字 pid.ts.tmp 临时文件才走「显式排除 + 重新严格比对」；
+ * 其它新增/消失文件、以及其它任何文件的改动一律按失败处理。见 docs/sandbox-testing.md。
  *
  * 为什么不能只排除 state.json：本机开着 DSH 时 bridge.json 的抖动会让 teardown
  * 稳定误报「真环境被改动」，把 5–6 个沙箱用例长期拖红，等于让门禁失去意义。
  * 排除范围严格限定在这两个文件名，不用通配符，避免把真回归一起放过去。
  */
-const KNOWN_STATE_JITTER = /^~ (?:state|bridge)\.json \((?:mtime|size \d+ → \d+)\)$/u
+const KNOWN_STATE_JITTER = /^(?:~ (?:state|bridge)\.json \((?:mtime|size \d+ → \d+)\)|[-+~] (?:state|bridge)\.json\.\d+\.\d+\.tmp(?: \((?:mtime|size \d+ → \d+)\))?)$/u
 
 const USAGE = `用法: node scripts/sandbox.mjs [--json] [--keep] [--only=<phase,...>] [--soak=<N>]
        [--load-concurrency=<N>] [--load-rounds=<N>] [--mem-every=<N>]
@@ -737,18 +737,22 @@ function checkRealState(before) {
   // 这里不是「放宽阈值」：把这两个文件显式排除后，**其余全部文件与整个路径集合**
   // 重新严格比对一遍；排除项、首次 diff 都写进结果和报告
   // （docs/sandbox-testing.md「已知边界 / 残余」）。
-  const second = verifyRealStateUnchanged(before, { ignore: KNOWN_JITTER_FILES })
+  const second = verifyRealStateUnchanged(before, {
+    jittery: KNOWN_JITTER_FILES,
+    atomicWrites: KNOWN_JITTER_FILES
+  })
   return {
     ok: second.ok,
     diffs: second.diffs,
     target: second.target,
     ignored: second.ignored,
+    atomicTemps: second.atomicTemps,
     jitter: true,
     attempts: 2,
     firstAttemptDiffs: first.diffs,
     diagnostic:
       '真 DSH 实例持续重写 ~/.dsh/ssh-remote/{state,bridge}.json（mtime/size 抖动，与沙箱无关）；' +
-      '已显式排除这两个文件的 stat 比对，其余文件与路径集合仍严格比对。'
+      '已显式排除这两个文件的 stat 比对及其严格数字 pid.ts.tmp 临时文件，其余文件与路径集合仍严格比对。'
   }
 }
 
@@ -2176,7 +2180,7 @@ async function runTeardown(state) {
   state.realState = realState
   if (!realState.ok) {
     const diagnostic = !realState.jitter
-      ? '；诊断：若真 DSH 实例正在运行，它每约 5–10s 重写 state.json / bridge.json；本驱动只对「恰好是这两个文件的 stat 抖动」走显式排除，新增/消失文件一律失败。请停止该实例后重跑。'
+      ? '；诊断：若真 DSH 实例正在运行，它每约 5–10s 重写 state.json / bridge.json；本驱动只对这两个文件的 stat 抖动及严格数字 pid.ts.tmp 临时文件走显式排除，其它新增/消失文件一律失败。请停止该实例后重跑。'
       : ''
     throw new PhaseError(`真环境被改动: ${realState.diffs.join(', ') || '(ok=false 但没有 diffs)'}${diagnostic}`)
   }
