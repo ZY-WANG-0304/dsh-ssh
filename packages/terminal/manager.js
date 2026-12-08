@@ -61,6 +61,12 @@
 // (`lib/terminal.js`, `lib/ssh.js`, `lib/store.js`, `lib/targets.js`,
 // `lib/routes/support.js`, `lib/index.js`, `lib/util.js`); `randomId` and
 // `errorText` are reproduced locally below.
+//
+// Redaction of user-visible failure text is therefore *injected*, not imported:
+// the package entry passes its vendored `redactText` wrapper in as `redact`
+// (0.6.0 Wave 7C). The option defaults to the identity function, so a direct
+// construction (fake cores in tests, an integrator splicing the manager without
+// the package entry) keeps its pre-Wave-7C behaviour byte for byte.
 
 import { randomBytes } from 'node:crypto'
 import headless from '@xterm/headless'
@@ -113,11 +119,32 @@ function terminalError(code, message) {
   return error
 }
 
-/** Transport failures must surface as `terminal-offline`, with the address short. */
-function offlineError(error) {
+/**
+ * Mask one diagnostic string through the injected `redact` callback. The default
+ * (no `redact`, or a callback that throws) is the identity function: a diagnostic
+ * must never change the failure it is describing.
+ */
+function maskText(redact, value) {
+  if (typeof redact !== 'function') return value
+  try {
+    const masked = redact(value)
+    return typeof masked === 'string' ? masked : value
+  } catch {
+    return value
+  }
+}
+
+/**
+ * Transport failures must surface as `terminal-offline`, with the address short.
+ * The readable cause is masked: an ssh failure can spell this machine's private
+ * key path (`C:\Users\<user>\.ssh\id_rsa`) and this message is what a route puts
+ * in its HTTP 400 body, so it must not carry the local layout (Wave 7C, W7B H-4
+ * residue).
+ */
+function offlineError(error, redact) {
   const code = String(error?.code || '')
   if (TERMINAL_CODES.has(code)) return error
-  const wrapped = terminalError('terminal-offline', `终端打开失败：${errorText(error)}`)
+  const wrapped = terminalError('terminal-offline', `终端打开失败：${maskText(redact, errorText(error))}`)
   wrapped.cause = error
   return wrapped
 }
@@ -219,13 +246,16 @@ export class TerminalManager {
    * @param {object} options
    * @param {object} options.core  frozen core service (§17.1: terminal + events)
    * @param {Function} [options.log]
+   * @param {Function} [options.redact]  text -> masked text (injected by the package entry)
    * @param {Function} [options.now]  clock injection for tests/limits
    * @param {object} [options.limits]
    * @param {boolean} [options.autoReap]  background idle sweep (tests disable it)
    */
-  constructor({ core = null, log = () => {}, now = Date.now, limits = {}, autoReap = true } = {}) {
+  constructor({ core = null, log = () => {}, redact = null, now = Date.now, limits = {}, autoReap = true } = {}) {
     this.core = core
     this.log = typeof log === 'function' ? log : () => {}
+    // Injected redactor (Wave 7C); null keeps the identity default for fakes.
+    this.redact = typeof redact === 'function' ? redact : null
     this.now = typeof now === 'function' ? now : Date.now
     this.limits = normalizeLimits(limits)
     this.sessions = new Map()
@@ -311,7 +341,7 @@ export class TerminalManager {
       this.log('warn', `[ssh-remote] terminal open failed host=${id}: ${errorText(error)}`)
       // A host deleted during the open is rejected by Core as terminal-offline;
       // the coded error passes through unchanged (spec §17.2).
-      throw offlineError(error)
+      throw offlineError(error, this.redact)
     } finally {
       const left = (this.opening.get(id) || 1) - 1
       if (left > 0) this.opening.set(id, left)
@@ -468,8 +498,8 @@ export class TerminalManager {
     } catch (error) {
       // The channel can die between the state check and the write; keep the
       // bytes and start a reconnect instead of failing the keystroke.
-      session.errorText = errorText(error)
-      if (!this.beginReconnect(session)) throw offlineError(error)
+      session.errorText = maskText(this.redact, errorText(error))
+      if (!this.beginReconnect(session)) throw offlineError(error, this.redact)
       this.queueInput(session, buffer)
     }
     return { id: session.id, bytes: buffer.length }
@@ -607,7 +637,7 @@ export class TerminalManager {
         // ignore
       }
       if (!this.isCurrentReconnect(session, generation)) return false
-      session.errorText = errorText(error)
+      session.errorText = maskText(this.redact, errorText(error))
       if (session.reconnectAttempts < this.limits.reconnectDelays.length) {
         this.log('warn', `[ssh-remote] terminal reconnect retry id=${session.id} attempt=${attempt} error=${session.errorText}`)
         this.scheduleReconnect(session)
@@ -664,7 +694,7 @@ export class TerminalManager {
     try {
       session.channel.stream.write(Buffer.concat(pending))
     } catch (error) {
-      session.errorText = errorText(error)
+      session.errorText = maskText(this.redact, errorText(error))
       if (this.beginReconnect(session)) {
         session.pendingInput = pending
         session.pendingInputBytes = bytes
@@ -857,7 +887,10 @@ export class TerminalManager {
       },
       onError: (error) => {
         // Remember why the channel dropped (spec D.2: `errorText`); never log the payload.
-        session.errorText = errorText(error)
+        // Masked at the source (Wave 7C): this is the rawest user-visible error
+        // text the manager keeps, and the log line below / any future diagnostic
+        // reads it from here.
+        session.errorText = maskText(this.redact, errorText(error))
       },
       onClose: () => {
         if (session.channel?.stream !== stream) return

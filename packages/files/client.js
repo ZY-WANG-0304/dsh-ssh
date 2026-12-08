@@ -13,7 +13,7 @@ const PACKAGE_NAME = '@looooong/dsh-ssh-files'
 function loadDshPrimitives(load) {
 try {
 const ui = load('@deepseek-ai/dsh-client-ui-primitives')
-if (!ui || typeof ui.Button !== 'function' || typeof ui.Input !== 'function' || typeof ui.Modal !== 'function') return null
+if (!ui || ui.Button == null || ui.Input == null || ui.Modal == null) return null
 return ui
 } catch (error) {
 return null
@@ -76,7 +76,9 @@ function t(key, vars) {
 const dict = DICT[LANG] || DICT.en
 let text = dict[key] ?? DICT.en[key] ?? key
 if (vars) {
-for (const [name, value] of Object.entries(vars)) text = text.replaceAll(`{${name}}`, String(value))
+for (const [name, value] of Object.entries(vars)) {
+text = text.replaceAll(`{${name}}`, () => String(value))
+}
 }
 return text
 }
@@ -122,7 +124,7 @@ const passthrough = {
 name: props.name,
 value: props.value
 }
-if (DshUI && typeof DshUI.Button === 'function') {
+if (DshUI && DshUI.Button != null) {
 return h(DshUI.Button, {
 ...common,
 ...passthrough,
@@ -150,7 +152,7 @@ const passthrough = {
 'aria-controls': props['aria-controls'],
 'aria-haspopup': props['aria-haspopup']
 }
-if (DshUI && typeof DshUI.Button === 'function') {
+if (DshUI && DshUI.Button != null) {
 return h(DshUI.Button, {
 type: 'button',
 variant: props.kind === 'danger' ? 'primary' : 'toolbar',
@@ -224,7 +226,7 @@ onBlur: props.onBlur,
 onFocus: props.onFocus,
 onKeyUp: props.onKeyUp
 }
-if (DshUI && typeof DshUI.Input === 'function') {
+if (DshUI && DshUI.Input != null) {
 return h(DshUI.Input, {
 ...passthrough,
 type: props.type || 'text',
@@ -293,22 +295,33 @@ label ? h('span', null, label) : null
 function ModalFallback(props) {
 const cardRef = useRef(null)
 const restoreRef = useRef(null)
-useEffect(() => {
-if (props.open === false) return undefined
+const wasOpenRef = useRef(false)
+const open = props.open !== false
+if (open && !wasOpenRef.current) {
 restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+}
+wasOpenRef.current = open
+useEffect(() => {
+if (!open) return undefined
 const card = cardRef.current
 if (card && typeof card.querySelector === 'function') {
-const marked = card.querySelector('[data-autofocus="true"]')
+const marked = card.querySelector('[autofocus]') || card.querySelector('[data-autofocus="true"]')
+const active = typeof document === 'undefined' ? null : document.activeElement
+const inside = Boolean(active && typeof card.contains === 'function' && card.contains(active))
+if (marked && typeof marked.focus === 'function') {
+marked.focus()
+} else if (!inside) {
 const fallbackTarget = card.querySelector('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[href],[tabindex]')
-const target = marked || fallbackTarget || card
+const target = fallbackTarget || card
 if (target && typeof target.focus === 'function') target.focus()
+}
 }
 return () => {
 const previous = restoreRef.current
 restoreRef.current = null
-if (previous && typeof previous.focus === 'function') previous.focus()
+if (previous && typeof previous.focus === 'function' && previous.isConnected !== false) previous.focus()
 }
-}, [props.open])
+}, [open])
 useEffect(() => {
 const onKey = (event) => {
 if (event.key === 'Escape' && props.onClose) {
@@ -4379,6 +4392,7 @@ return true
 }
 const FILES_TAB_RETRY_MS = 250
 const FILES_TAB_ATTEMPTS = 40
+const FILES_TAB_REGISTER_RETRIES = 2
 
 let filesTabsDisposed = false
 let filesTabTimer = 0
@@ -4396,6 +4410,7 @@ filesTabTimer = 0
 tabAttempts = 0
 remoteFilesTabReady = false
 const disposers = []
+let registerFailures = 0
 
 const clearTimer = () => {
 if (!filesTabTimer) return
@@ -4410,11 +4425,21 @@ try { dispose() } catch { /* already disposed */ }
 }
 remoteFilesTabReady = false
 }
-const schedule = () => {
+const schedule = (delayMs = FILES_TAB_RETRY_MS) => {
 if (filesTabsDisposed || filesTabTimer) return
+filesTabTimer = setTimeout(attempt, delayMs)
+}
+const scheduleAvailabilityRetry = () => {
 tabAttempts += 1
-if (tabAttempts >= FILES_TAB_ATTEMPTS) return
-filesTabTimer = setTimeout(attempt, FILES_TAB_RETRY_MS)
+if (tabAttempts < FILES_TAB_ATTEMPTS) schedule()
+}
+const retryRegistration = (error) => {
+registerFailures += 1
+if (registerFailures > FILES_TAB_REGISTER_RETRIES) {
+console.warn('[dsh-ssh-files] files tab registration failed', error)
+return
+}
+schedule(FILES_TAB_RETRY_MS * registerFailures)
 }
 
 const attempt = () => {
@@ -4425,13 +4450,14 @@ let slots = null
 try { tabTypes = ctx.get('sidebarRightTabs') } catch { tabTypes = null }
 try { slots = ctx.get('slots') } catch { slots = null }
 if (!tabTypes || typeof tabTypes.register !== 'function') {
-schedule()
+scheduleAvailabilityRetry()
 return
 }
 if (!slots || typeof slots.register !== 'function' || typeof slots.inject !== 'function') {
-schedule()
+scheduleAvailabilityRetry()
 return
 }
+const mark = disposers.length
 try {
 for (const definition of [
 {
@@ -4469,7 +4495,10 @@ if (typeof dispose === 'function') disposers.push(dispose)
 ensureFilesCloseHandler()
 remoteFilesTabReady = true
 } catch (error) {
-console.warn('[dsh-ssh-files] files tab registration failed', error)
+for (const dispose of disposers.splice(mark)) {
+try { dispose() } catch { /* already gone */ }
+}
+retryRegistration(error)
 }
 }
 

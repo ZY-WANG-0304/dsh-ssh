@@ -1,6 +1,6 @@
 // part: 31-styles-atoms -- design-base CSS for the primitive wrappers (31 verbatim)
 // 原子组件/宿主 primitive 包装器的 design-base 样式。CSS 文本逐字来自聚合
-// lib/client/31-styles-base.js（L14-242 一个字符不改，含 files 界面用不到的规则，
+// 31-styles-base.js（L14-242 一个字符不改，含 files 界面用不到的规则，
 // 按 S4 规格不做取舍）；只做了三件允许的事：
 //   1. 声明行按 S4 规格改名 BASE_CSS → CSS_ATOMS（CSS 文本不变）；
 //   2. 删掉源文件末尾的 addCss(BASE_CSS, 'design-base') 调用；

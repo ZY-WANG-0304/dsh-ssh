@@ -35,10 +35,13 @@ const NS = '@looooong/dsh-ssh-client'
     //   * a view whose load failed or stalled does not have to be the one that
     //     recovers: it subscribes to `onTerminalVendorReady` while it waits (and
     //     after a failure), so another tab's retry, or the stalled request finally
-    //     landing, remounts it without a per-tab Retry click. The bounded wait that
-    //     turns a hung request into a retryable failure lives in the view
-    //     (63-terminal-view.js, `terminalEngineWatch`), not here: this loader owns
-    //     the single page-level request, not the per-tab status;
+    //     landing, remounts it without a per-tab Retry click. The view's bounded
+    //     wait that turns a hung request into a retryable failure lives in
+    //     63-terminal-view.js (`terminalEngineWatch`); this loader owns the single
+    //     page-level request. For the plain-script fallback it also owns a
+    //     request-level deadline (w7b-chunk F-05): a tag that fires neither load
+    //     nor error settles with a readable error and is detached, so Retry can
+    //     never stack same-URL elements in <head>;
     //   * anything else (no chunk route, chunk 404, blocked script) rejects with a
     //     readable error; the terminal view shows it with a Retry button instead of
     //     a white pane, and the rest of the plugin is unaffected.
@@ -67,8 +70,25 @@ const NS = '@looooong/dsh-ssh-client'
     const TERMINAL_VENDOR_CHUNK = './client.xterm.js'
     const TERMINAL_VENDOR_CHUNK_FILE = 'client.xterm.js'
     const TERMINAL_VENDOR_GLOBAL = '__dshSshTerminalVendor'
+    // Marks the <script> elements this loader creates for the fallback path, so a
+    // later Retry can prove a node is ours before detaching it (a chunk script the
+    // module system injected is not).
+    const TERMINAL_VENDOR_SCRIPT_MARK = 'data-dsh-ssh-terminal-vendor-chunk'
+    // Request-level bound for the plain-script fallback (w7b-chunk F-05). It
+    // echoes the view's 20 s watchdog (63-terminal-view.js,
+    // `TERMINAL_ENGINE_LOAD_TIMEOUT_MS`): the view owns the per-tab status, this
+    // loader owns the page-level request, and the same deadline means a request
+    // never outlives the status layer. Without it a script tag that fires neither
+    // load nor error parked the promise and the element in <head> forever, and
+    // every Retry appended another copy of the same URL.
+    const TERMINAL_VENDOR_SCRIPT_TIMEOUT_MS = 20000
     let terminalVendorCache = null
     let terminalVendorLoading = null
+    // Plain-script requests that have not settled yet. Retry detaches their
+    // elements (only nodes this loader created and marked) but never rejects the
+    // abandoned promises: a <script> has no abort handle we own, so the request
+    // keeps running, and its own deadline settles and cleans it up.
+    const terminalVendorScriptPending = new Set()
     // Page-level "the engine has landed" subscribers (w6-engine-ux F8). A tab
     // that already failed cannot notice another tab's later success by itself --
     // its own load promise is already settled rejected -- and a tab whose request
@@ -120,13 +140,50 @@ const NS = '@looooong/dsh-ssh-client'
       return ''
     }
 
+    /**
+     * Detaches a plain-script fallback element exactly once. Only elements this
+     * loader created and marked reach here; a `<script>` the module system
+     * injected for `require.async` is not ours to touch, and removing a detached
+     * node twice must stay a no-op (Retry may detach it, its deadline then settles
+     * the request).
+     */
+    function terminalVendorScriptDetach(record) {
+      if (!record || record.detached) return
+      record.detached = true
+      try {
+        if (record.script && typeof record.script.remove === 'function') record.script.remove()
+      } catch {
+        // A document that refuses the removal must not mask the request result.
+      }
+    }
+
     function terminalVendorScript(url) {
       return new Promise((resolve, reject) => {
+        const record = { script: null, timer: 0, settled: false, detached: false }
+        const settle = (error) => {
+          if (record.settled) return
+          record.settled = true
+          terminalVendorScriptPending.delete(record)
+          if (record.timer) {
+            clearTimeout(record.timer)
+            record.timer = 0
+          }
+          terminalVendorScriptDetach(record)
+          if (error) reject(error)
+          else resolve()
+        }
         const script = document.createElement('script')
+        record.script = script
         script.async = true
         script.src = url
-        script.addEventListener('load', () => { script.remove(); resolve() }, { once: true })
-        script.addEventListener('error', () => { script.remove(); reject(new Error(`terminal engine chunk failed to load: ${url}`)) }, { once: true })
+        script.setAttribute(TERMINAL_VENDOR_SCRIPT_MARK, '')
+        script.addEventListener('load', () => { settle(null) }, { once: true })
+        script.addEventListener('error', () => { settle(new Error(`terminal engine chunk failed to load: ${url}`)) }, { once: true })
+        terminalVendorScriptPending.add(record)
+        record.timer = setTimeout(() => {
+          record.timer = 0
+          settle(new Error(`terminal engine chunk script timed out after ${TERMINAL_VENDOR_SCRIPT_TIMEOUT_MS} ms: ${url}`))
+        }, TERMINAL_VENDOR_SCRIPT_TIMEOUT_MS)
         document.head.appendChild(script)
       })
     }
@@ -216,13 +273,20 @@ const NS = '@looooong/dsh-ssh-client'
     /**
      * Retry entry point for the view: forgets an in-flight single-flight load so
      * the next `loadTerminalVendor()` starts a FRESH request. The old request is
-     * not cancelled (a `require.async`/`<script>` load has no abort handle we
-     * own); if it ever lands it still publishes, because the first success wins.
-     * The identity guard in `loadTerminalVendor` keeps the abandoned attempt's
-     * completion from clearing a newer attempt's slot.
+     * not cancelled (a `require.async` load has no abort handle we own, and a
+     * `<script>` is not abortable either); if it ever lands it still publishes,
+     * because the first success wins. The identity guard in `loadTerminalVendor`
+     * keeps the abandoned attempt's completion from clearing a newer attempt's
+     * slot.
+     *
+     * The plain-script fallback's elements are ours to clean, though: leftover
+     * same-URL `<script>` nodes must not stack in `<head>` on every Retry. Only
+     * tracked, marked nodes are detached; the abandoned request keeps running and
+     * is settled by its own bounded deadline (w7b-chunk F-05).
      */
     function terminalVendorRetryLoad() {
       terminalVendorLoading = null
+      for (const record of terminalVendorScriptPending) terminalVendorScriptDetach(record)
     }
 
     // Cached, single-flight, retryable: a rejected load clears the pending slot so
@@ -972,34 +1036,97 @@ if (saved === 'zh' || saved === 'en') return saved
 }
 return ''
 }
-/** Effective plugin language: explicit choice first, then navigator.language. */
+/**
+* 0.6.0 W7c U-06: the DSH host UI language.
+*
+* The host locale plugin (`@deepseek-ai/dsh-client-locale`, client half)
+* mirrors its active locale onto the standard public `<html lang>` attribute
+* through `syncDocumentLanguage()` — `zh-CN` for Chinese, the active locale
+* id otherwise — during activation and on every language switch. DSH's own
+* client packages read that attribute for language decisions
+* (`dsh-client-ui-tool`, `dsh-experimental-liveshare`), so it is the public,
+* update-in-place host signal available to a plugin bundle. The live
+* `ctx.locale` service cannot be used from this file: it is a cordis client
+* service reachable only from `apply(ctx)`, while `12` is a plain client
+* part (and requiring the locale MODULE gives the plugin definition, not
+* the service).
+*
+* @returns 'zh' | 'en' for a readable host tag, or '' when there is no
+*   browser document / no readable `<html lang>` (non-browser runs, tests,
+*   hosts that do not ship the locale plugin).
+*/
+function hostLang() {
+try {
+if (typeof document === 'undefined' || document === null) return ''
+const tag = document.documentElement && document.documentElement.lang
+if (typeof tag === 'string' && tag.trim() !== '') return normalizeLang(tag)
+} catch {
+}
+return ''
+}
+let SAVED_LANG = savedLang()
+/**
+* Effective plugin language, resolved at every call: the plugin's explicit
+* choice first, then the DSH host UI language, then navigator.language.
+* @returns 'zh' | 'en'.
+*/
 function readLang() {
-return savedLang() || normalizeLang(navigator.language)
+return SAVED_LANG || hostLang() || normalizeLang(typeof navigator === 'undefined' ? '' : navigator.language)
 }
 let LANG = readLang()
+/** The plugin's stored choice: 'zh' | 'en', or 'follow' for the DSH UI language. */
+function langMode() {
+return SAVED_LANG || 'follow'
+}
 /** Only entry point for "which language is the plugin UI in" — always one of 'zh' | 'en'. */
 function currentLang() {
-return LANG
+return readLang()
 }
 /** true on the English UI. Error copy/hints must branch on this, not on documentElement.lang. */
 function isEnglishUi() {
-return LANG === 'en'
+return currentLang() === 'en'
+}
+/**
+* Store the plugin language choice and make it visible.
+*
+* 'follow' removes the override (the plugin follows the DSH UI language);
+* 'zh'/'en' pin the plugin regardless of the host. The page reloads only
+* when the visible language actually changes, because already-mounted
+* plugin surfaces outside the settings slot keep their previous render until
+* the next reload. The DSH locale switch itself needs no reload: slot
+* outlets re-render on the host locale revision and every lookup below
+* re-reads the live host language.
+* @param mode - 'follow' | 'zh' | 'en'; anything else is treated as 'follow'.
+*/
+function setLangMode(mode) {
+const next = mode === 'zh' || mode === 'en' ? mode : 'follow'
+const before = currentLang()
+try {
+if (next === 'follow') window.localStorage.removeItem(LANG_KEY)
+else window.localStorage.setItem(LANG_KEY, next)
+SAVED_LANG = next === 'follow' ? '' : next
+} catch {
+SAVED_LANG = savedLang()
+}
+if (currentLang() !== before) window.location.reload()
 }
 function setLang(next) {
-LANG = next === 'en' ? 'en' : 'zh'
-try {
-window.localStorage.setItem(LANG_KEY, LANG)
-} catch {
-}
-window.location.reload()
+setLangMode(next === 'en' ? 'en' : 'zh')
 }
 function t(key, vars) {
 const dict = DICT[LANG] || DICT.en
 let text = dict[key] ?? DICT.en[key] ?? key
 if (vars) {
-for (const [name, value] of Object.entries(vars)) text = text.replaceAll(`{${name}}`, String(value))
+for (const [name, value] of Object.entries(vars)) {
+text = text.replaceAll(`{${name}}`, () => String(value))
+}
 }
 return text
+}
+const tLookup = t
+t = (key, vars) => {
+LANG = readLang()
+return tLookup(key, vars)
 }
 const FAILURE_EN = {
 'config-parse-failed': 'The SSH config file could not be parsed.',
@@ -1068,6 +1195,10 @@ return window.location && window.location.protocol === 'dsh-app:' ? `/api${path}
 function rawFailureMessage(data, status) {
 return (data && (data.error || data.message)) || `HTTP ${status}`
 }
+const SPEC_T_FIELD_LIMIT = 64
+function specTField(value) {
+return typeof value === 'string' && value.length <= SPEC_T_FIELD_LIMIT ? value : ''
+}
 /**
 * Whether the plugin UI is English. The one source of truth is
 * 12-i18n-lang.js `isEnglishUi()` (explicit choice, else navigator.language),
@@ -1117,6 +1248,8 @@ failure.hint = failureUiIsEnglish()
 ? (data?.hintEn || data?.hint || '')
 : (data?.hint || data?.hintEn || '')
 failure.retryable = data?.retryable
+failure.stage = specTField(data?.stage)
+failure.action = specTField(data?.action)
 const raw = rawFailureMessage(data, response.status)
 if (raw !== failure.message) failure.rawMessage = raw
 if (data?.hop === 'jump') {
@@ -1949,7 +2082,9 @@ if (timer) clearTimeout(timer)
 .sshR-panel-search .sshR-input,.sshR-panel-search .sshR-fieldInput input,.sshR-panel-search input{flex:1 1 auto;min-width:0}
 .sshR-panel-search-icon{display:inline-flex;align-items:center;justify-content:center;width:24px;flex:0 0 auto;color:var(--dsw-alias-label-tertiary)}
 .sshR-panel-search-input{padding-left:4px}
-.sshR-panel-sort{flex:0 0 auto;width:108px;min-width:0}
+/* Sort trigger sizes to its current label instead of clipping it at 108px
+   (w7a U-01); 50% keeps the search field usable at the 272px sidebar width. */
+.sshR-panel-sort{flex:0 0 auto;width:max-content;min-width:108px;max-width:min(200px,50%)}
 
 /* ── loading / empty ───────────────────────────────────────────────────── */
 .sshR-panel-loading{display:flex;align-items:center;justify-content:center;gap:8px;padding:24px 12px;color:var(--dsw-alias-label-tertiary)}
@@ -2479,7 +2614,6 @@ Object.assign(DICT.zh, {
 'common.daysAgo': '{count} 天前',
 'common.monthsAgo': '{count} 个月前',
 'common.yearsAgo': '{count} 年前',
-'common.empty': '暂无内容',
 'common.copyFailed': '复制失败，请手动选中文本复制',
 'common.uptimeDays': '{count}天',
 'common.uptimeHours': '{count}小时',
@@ -2496,7 +2630,6 @@ Object.assign(DICT.en, {
 'common.daysAgo': '{count} d ago',
 'common.monthsAgo': '{count} mo ago',
 'common.yearsAgo': '{count} yr ago',
-'common.empty': 'Nothing here',
 'common.copyFailed': 'Copy failed — select the text and copy it manually',
 'common.uptimeDays': '{count}d',
 'common.uptimeHours': '{count}h',
@@ -2507,7 +2640,7 @@ Object.assign(DICT.en, {
 function loadDshPrimitives(load) {
 try {
 const ui = load('@deepseek-ai/dsh-client-ui-primitives')
-if (!ui || typeof ui.Button !== 'function' || typeof ui.Input !== 'function' || typeof ui.Modal !== 'function') return null
+if (!ui || ui.Button == null || ui.Input == null || ui.Modal == null) return null
 return ui
 } catch (error) {
 return null
@@ -2664,7 +2797,7 @@ const passthrough = {
 name: props.name,
 value: props.value
 }
-if (DshUI && typeof DshUI.Button === 'function') {
+if (DshUI && DshUI.Button != null) {
 return h(DshUI.Button, {
 ...common,
 ...passthrough,
@@ -2692,7 +2825,7 @@ const passthrough = {
 'aria-controls': props['aria-controls'],
 'aria-haspopup': props['aria-haspopup']
 }
-if (DshUI && typeof DshUI.Button === 'function') {
+if (DshUI && DshUI.Button != null) {
 return h(DshUI.Button, {
 type: 'button',
 variant: props.kind === 'danger' ? 'primary' : 'toolbar',
@@ -2766,7 +2899,7 @@ onBlur: props.onBlur,
 onFocus: props.onFocus,
 onKeyUp: props.onKeyUp
 }
-if (DshUI && typeof DshUI.Input === 'function') {
+if (DshUI && DshUI.Input != null) {
 return h(DshUI.Input, {
 ...passthrough,
 type: props.type || 'text',
@@ -2856,11 +2989,42 @@ onChange: props.onChange ? (event) => props.onChange(event.target.value) : undef
 })
 }
 
+function clampFallbackPopup(anchorRect, popupRect, viewport) {
+const margin = 8
+const style = {}
+if (!anchorRect || !popupRect || !viewport) return style
+const viewWidth = Number(viewport.width) || 0
+const viewHeight = Number(viewport.height) || 0
+const popupLeft = Number(popupRect.left) || 0
+const popupRight = Number(popupRect.right) || 0
+const popupBottom = Number(popupRect.bottom) || 0
+const popupHeight = Number(popupRect.height) || 0
+let shift = 0
+if (viewWidth > 0 && popupRight > viewWidth - margin) shift = viewWidth - margin - popupRight
+if (shift < 0 && popupLeft + shift < margin) shift = margin - popupLeft
+if (shift !== 0) {
+style.left = `${Math.round(shift)}px`
+style.right = 'auto'
+}
+if (viewHeight > 0 && popupHeight > 0 && popupBottom > viewHeight - margin) {
+const aboveTop = (Number(anchorRect.top) || 0) - popupHeight - 6
+if (aboveTop >= margin) {
+style.top = 'auto'
+style.bottom = 'calc(100% + 6px)'
+} else {
+style.top = `${Math.round(viewHeight - margin - popupHeight - (Number(anchorRect.top) || 0))}px`
+}
+}
+return style
+}
+
 function Select(props) {
 const options = Array.isArray(props.options) ? props.options : []
 const [open, setOpen] = useState(false)
 const [activeIndex, setActiveIndex] = useState(-1)
+const [popupStyle, setPopupStyle] = useState(null)
 const wrapRef = useRef(null)
+const popupRef = useRef(null)
 const selectedIndex = options.findIndex((option) => option.value === props.value)
 const current = selectedIndex >= 0 ? options[selectedIndex] : null
 const disabled = Boolean(props.disabled)
@@ -2873,6 +3037,23 @@ if (wrapRef.current && !wrapRef.current.contains(event.target)) setOpen(false)
 }
 document.addEventListener('mousedown', onOutside, true)
 return () => document.removeEventListener('mousedown', onOutside, true)
+}, [open, menuAvailable])
+
+useEffect(() => {
+if (menuAvailable) return undefined
+if (!open) {
+setPopupStyle((previous) => (previous ? null : previous))
+return undefined
+}
+const wrap = wrapRef.current
+const popup = popupRef.current
+if (!wrap || !popup || typeof window === 'undefined') return undefined
+if (typeof wrap.getBoundingClientRect !== 'function' || typeof popup.getBoundingClientRect !== 'function') return undefined
+setPopupStyle(clampFallbackPopup(wrap.getBoundingClientRect(), popup.getBoundingClientRect(), {
+width: window.innerWidth,
+height: window.innerHeight
+}))
+return undefined
 }, [open, menuAvailable])
 
 const choose = (value) => {
@@ -2968,7 +3149,7 @@ onChange: props.onChange ? (event) => props.onChange(event.target.value) : undef
 
 return h('div', { ref: wrapRef, className: joinClasses(['sshR-select', props.className]) },
 trigger,
-open ? h('div', { className: 'sshR-select-popup sshR-menu', role: 'listbox', 'aria-label': props.label || props['aria-label'] },
+open ? h('div', { ref: popupRef, className: 'sshR-select-popup sshR-menu', style: popupStyle || undefined, role: 'listbox', 'aria-label': props.label || props['aria-label'] },
 options.map((option, index) => h('button', {
 key: String(option.value),
 type: 'button',
@@ -3064,22 +3245,33 @@ h('span', { className: 'sshR-hostMeta' }, hostAuthLabel(host))
 function ModalFallback(props) {
 const cardRef = useRef(null)
 const restoreRef = useRef(null)
-useEffect(() => {
-if (props.open === false) return undefined
+const wasOpenRef = useRef(false)
+const open = props.open !== false
+if (open && !wasOpenRef.current) {
 restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+}
+wasOpenRef.current = open
+useEffect(() => {
+if (!open) return undefined
 const card = cardRef.current
 if (card && typeof card.querySelector === 'function') {
-const marked = card.querySelector('[data-autofocus="true"]')
+const marked = card.querySelector('[autofocus]') || card.querySelector('[data-autofocus="true"]')
+const active = typeof document === 'undefined' ? null : document.activeElement
+const inside = Boolean(active && typeof card.contains === 'function' && card.contains(active))
+if (marked && typeof marked.focus === 'function') {
+marked.focus()
+} else if (!inside) {
 const fallbackTarget = card.querySelector('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[href],[tabindex]')
-const target = marked || fallbackTarget || card
+const target = fallbackTarget || card
 if (target && typeof target.focus === 'function') target.focus()
+}
 }
 return () => {
 const previous = restoreRef.current
 restoreRef.current = null
-if (previous && typeof previous.focus === 'function') previous.focus()
+if (previous && typeof previous.focus === 'function' && previous.isConnected !== false) previous.focus()
 }
-}, [props.open])
+}, [open])
 useEffect(() => {
 const onKey = (event) => {
 if (event.key === 'Escape' && props.onClose) {
@@ -3255,7 +3447,7 @@ onClick: onCopy
 }
 
 function DisclosureRow(props) {
-if (DshUI && typeof DshUI.DisclosureRow === 'function') {
+if (DshUI && DshUI.DisclosureRow != null) {
 return h(DshUI.DisclosureRow, { expandable: props.expandable !== false, ...props })
 }
 return h('div', { className: joinClasses(['rem-disclosure', props.className]) },
@@ -4666,7 +4858,9 @@ h('div', { style: { marginTop: 10, display: 'flex', gap: 8 } },
 h('button', {
 type: 'button',
 className: 'rem-btn rem-btn-ghost rem-btn-sm',
-onClick: () => navigator.clipboard?.writeText(log)
+onClick: () => {
+void copyText(log).catch(() => copyFailureNotice())
+}
 }, t('job.copyLog'))
 )
 )
@@ -4736,11 +4930,9 @@ Object.assign(DICT.zh, {
 'routes.activateConfirm': '设为当前',
 'routes.activated': '已切换为当前线路，下次连接生效。',
 'routes.reconnectNow': '立即重连',
-'routes.reconnectFailed': '重连失败',
 'routes.removeTitle': '删除线路？',
 'routes.removeBody': '将删除「{name}」（{target}）的本机配置，不影响设备上的服务与项目；下次重连生效。',
 'routes.removeConfirm': '删除线路',
-'routes.removeLast': '最后一条线路不能删除',
 'routes.removeLastHint': '至少要保留一条线路；可以先添加新线路再删除。',
 'routes.switchNote': '线路按顺序自动切换；只有超时、拒绝连接、DNS 失败会换线，密码或主机密钥错误会立即停止。',
 'routes.loadFailed': '线路加载失败',
@@ -4811,11 +5003,9 @@ Object.assign(DICT.en, {
 'routes.activateConfirm': 'Use this route',
 'routes.activated': 'Current route changed; it applies to the next connection.',
 'routes.reconnectNow': 'Reconnect now',
-'routes.reconnectFailed': 'Reconnect failed',
 'routes.removeTitle': 'Delete this route?',
 'routes.removeBody': 'Removes "{name}" ({target}) from this machine; the service and projects on the device stay untouched. Applies after the next reconnect.',
 'routes.removeConfirm': 'Delete route',
-'routes.removeLast': 'The last route cannot be deleted',
 'routes.removeLastHint': 'Keep at least one route; add a new one before deleting this.',
 'routes.switchNote': 'Routes switch automatically in order. Only timeouts, connection refusals and DNS failures switch; a wrong password or host key stops immediately.',
 'routes.loadFailed': 'Could not load routes',
@@ -5835,8 +6025,6 @@ removeDialog
 )
 }
 Object.assign(DICT.zh, {
-'panel.presence.online': '在线',
-'panel.presence.offline': '离线',
 'panel.presence.connecting': '连接中',
 'panel.presence.connected': '已连接',
 'panel.presence.deploying': '部署中',
@@ -5844,7 +6032,6 @@ Object.assign(DICT.zh, {
 'panel.presence.reconnecting': '重连中',
 'panel.presence.disconnected': '已断开',
 'panel.presence.unconnected': '未连接',
-'panel.presence.unknown': '未知',
 'panel.summary': '{devices} 台设备 · {projects} 个工作区',
 'panel.summaryAttention': '{count} 个需要处理',
 'panel.summaryEmpty': '还没有设备',
@@ -5891,14 +6078,10 @@ Object.assign(DICT.zh, {
 'panel.knownHostsCount': '已知主机 ({count})',
 'panel.knownHostsUnavailable': '已知主机列表尚未就绪，稍后再试',
 'panel.settings': '设置',
-'panel.settingsUnavailable': '设置入口尚未就绪',
 'panel.refreshTitle': '刷新设备列表',
-'panel.refreshing': '正在刷新',
 'panel.loading': '正在连接本机服务…',
 'panel.loadFailed': '无法连接本机服务',
-'panel.retry': '重试',
 'panel.viewLogs': '查看日志',
-'panel.errorCode': '错误码',
 'panel.prefsTitle': '设备页偏好',
 'panel.detail.back': '返回设备列表',
 'panel.detail.notFound': '设备已不存在',
@@ -5913,10 +6096,8 @@ Object.assign(DICT.zh, {
 'panel.section.unavailable': '{name}区块尚未就绪',
 'panel.projects.empty': '还没有工作区',
 'panel.projects.emptyHint': '在设备上打开一个目录后，它会作为工作区出现在这里。',
-'panel.projects.new': '新建工作区',
 'panel.projects.open': '打开',
 'panel.projects.terminal': '终端',
-'panel.projects.files': '文件',
 'panel.projects.more': '工作区操作',
 'panel.projects.rename': '重命名',
 'panel.projects.renameTitle': '重命名工作区',
@@ -5937,10 +6118,7 @@ Object.assign(DICT.zh, {
 'panel.filesUnavailable': '文件浏览功能尚未就绪',
 'panel.importUnavailable': '导入功能尚未就绪',
 'panel.copyDone': '已复制',
-'panel.job.running': '正在处理',
 'panel.list.label': '设备列表',
-'panel.footer.knownHosts': '已知主机',
-'panel.footer.settings': '设置',
 'error.stage.label': '阶段：{stage}',
 'error.stage.ssh.network': '网络连接',
 'error.stage.ssh.auth': '身份验证',
@@ -5959,8 +6137,6 @@ Object.assign(DICT.zh, {
 'error.action.reviewHostKey': '核对主机密钥'
 })
 Object.assign(DICT.en, {
-'panel.presence.online': 'Online',
-'panel.presence.offline': 'Offline',
 'panel.presence.connecting': 'Connecting',
 'panel.presence.connected': 'Connected',
 'panel.presence.deploying': 'Deploying',
@@ -5968,7 +6144,6 @@ Object.assign(DICT.en, {
 'panel.presence.reconnecting': 'Reconnecting',
 'panel.presence.disconnected': 'Disconnected',
 'panel.presence.unconnected': 'Not connected',
-'panel.presence.unknown': 'Unknown',
 'panel.summary': '{devices} devices · {projects} workspaces',
 'panel.summaryAttention': '{count} need attention',
 'panel.summaryEmpty': 'No devices yet',
@@ -6015,14 +6190,10 @@ Object.assign(DICT.en, {
 'panel.knownHostsCount': 'Known hosts ({count})',
 'panel.knownHostsUnavailable': 'The known hosts list is not ready yet; try again later.',
 'panel.settings': 'Settings',
-'panel.settingsUnavailable': 'The settings entry is not ready yet',
 'panel.refreshTitle': 'Refresh the device list',
-'panel.refreshing': 'Refreshing',
 'panel.loading': 'Connecting to the local plugin service…',
 'panel.loadFailed': 'Cannot reach the local plugin service',
-'panel.retry': 'Retry',
 'panel.viewLogs': 'View logs',
-'panel.errorCode': 'Error code',
 'panel.prefsTitle': 'Device page preferences',
 'panel.detail.back': 'Back to device list',
 'panel.detail.notFound': 'This device is gone',
@@ -6037,10 +6208,8 @@ Object.assign(DICT.en, {
 'panel.section.unavailable': 'The {name} section is not ready yet',
 'panel.projects.empty': 'No workspaces yet',
 'panel.projects.emptyHint': 'Open a folder on this device and it shows up here as a workspace.',
-'panel.projects.new': 'New workspace',
 'panel.projects.open': 'Open',
 'panel.projects.terminal': 'Terminal',
-'panel.projects.files': 'Files',
 'panel.projects.more': 'Workspace actions',
 'panel.projects.rename': 'Rename',
 'panel.projects.renameTitle': 'Rename workspace',
@@ -6061,10 +6230,7 @@ Object.assign(DICT.en, {
 'panel.filesUnavailable': 'The file browser is not ready yet',
 'panel.importUnavailable': 'Import is not ready yet',
 'panel.copyDone': 'Copied',
-'panel.job.running': 'Working',
 'panel.list.label': 'Device list',
-'panel.footer.knownHosts': 'Known hosts',
-'panel.footer.settings': 'Settings',
 'error.stage.label': 'Stage: {stage}',
 'error.stage.ssh.network': 'network',
 'error.stage.ssh.auth': 'authentication',
@@ -6939,6 +7105,18 @@ onClick: () => onChange?.(!checked)
 }, h('span', { 'aria-hidden': 'true' }))
 }
 
+Object.assign(DICT.zh, {
+'panel.sortAria': '排序方式：{value}',
+'panel.language': '语言',
+'panel.languageDescription': '插件界面语言默认跟随 DSH 界面语言；也可以在这里固定。切换后页面会重新加载。',
+'panel.languageFollow': '跟随 DSH'
+})
+Object.assign(DICT.en, {
+'panel.sortAria': 'Sort by: {value}',
+'panel.language': 'Language',
+'panel.languageDescription': 'Follow the DSH interface language, or pin the plugin language here. Switching reloads the page.',
+'panel.languageFollow': 'Follow DSH'
+})
 const PANEL_ATTENTION_ACTION_LABEL = {
 retry: 'panel.attention.action.retry',
 reconnect: 'panel.attention.action.reconnect',
@@ -7053,6 +7231,11 @@ onClick: () => onToggle?.(!expanded)
 }
 
 function PanelPreferences({ settings, onChange } = {}) {
+const [language, setLanguage] = useState(() => langMode())
+const chooseLanguage = (next) => {
+setLanguage(next)
+setLangMode(next)
+}
 const rows = [
 {
 key: 'hideProjectDeviceNames',
@@ -7065,7 +7248,27 @@ title: t('device.startupAutoReconnect'),
 description: t('device.startupAutoReconnectDescription')
 }
 ]
-return h('section', { className: 'sshR-panel-prefs', 'aria-label': t('panel.prefsTitle') },
+return h('div', null,
+h('section', { className: 'sshR-panel-prefs', 'aria-label': t('panel.language') },
+h('h3', { className: 'sshR-panel-prefs-title' }, t('panel.language')),
+h('div', { className: 'sshR-panel-pref' },
+h('div', { className: 'sshR-panel-pref-copy' },
+h('p', { className: 'sshR-panel-pref-desc' }, t('panel.languageDescription'))
+),
+h(SegmentedControl, {
+group: true,
+options: [
+{ value: 'follow', label: t('panel.languageFollow') },
+{ value: 'zh', label: '中文' },
+{ value: 'en', label: 'English' }
+],
+value: language,
+label: t('panel.language'),
+onChange: chooseLanguage
+})
+)
+),
+h('section', { className: 'sshR-panel-prefs', 'aria-label': t('panel.prefsTitle') },
 h('h3', { className: 'sshR-panel-prefs-title' }, t('panel.prefsTitle')),
 rows.map((row) => h('div', { key: row.key, className: 'sshR-panel-pref' },
 h('div', { className: 'sshR-panel-pref-copy' },
@@ -7077,6 +7280,7 @@ label: row.title,
 onChange: (value) => onChange?.(row.key, value)
 })
 ))
+)
 )
 }
 
@@ -7146,6 +7350,19 @@ rowRefs.current.clear()
 rowRefCallbacks.current.clear()
 for (const timer of warmTimers.current.values()) clearTimeout(timer)
 warmTimers.current.clear()
+}, [])
+
+useEffect(() => {
+const pending = typeof panelTakeDetailFocusReturn === 'function' ? panelTakeDetailFocusReturn() : null
+if (!pending || !pending.hostId) return
+const row = rowRefs.current.get(pending.hostId)
+if (row && typeof row.focus === 'function') {
+const index = sorted.findIndex((entry) => entry.host && entry.host.id === pending.hostId)
+if (index >= 0) focusIndexRef.current = index
+row.focus()
+return
+}
+focusSearch()
 }, [])
 
 const warmDwellStart = (host) => {
@@ -7267,6 +7484,15 @@ onClick: onCreate
 )
 )
 
+const sortOptions = [
+{ value: 'attention', label: t('panel.sort.attention') },
+{ value: 'name', label: t('panel.sort.name') },
+{ value: 'recent', label: t('panel.sort.recent') },
+{ value: 'projects', label: t('panel.sort.projects') }
+]
+const sortCurrent = (sortOptions.find((option) => option.value === ui.sort) || sortOptions[0]).label
+const sortLabel = t('panel.sortAria', { value: sortCurrent })
+
 const toolbar = h('div', { className: 'sshR-panel-toolbar' },
 h('div', { className: 'sshR-panel-search' },
 h('span', { className: 'sshR-panel-search-icon' }, h(Icon, { name: 'search', size: 14 })),
@@ -7280,9 +7506,11 @@ if (event.key === 'ArrowDown') {
 event.preventDefault()
 focusRow(0)
 }
-if (event.key === 'Escape' && ui.search) {
+if (event.key === 'Escape') {
 event.preventDefault()
-panelStore.setSearch('')
+if (ui.search) panelStore.setSearch('')
+const field = event.currentTarget || event.target
+if (field && typeof field.blur === 'function') field.blur()
 }
 },
 onChange: (value) => panelStore.setSearch(value)
@@ -7293,14 +7521,10 @@ ui.search
 ),
 h(Select, {
 className: 'sshR-panel-sort',
-label: t('panel.sortLabel'),
+label: sortLabel,
+title: sortLabel,
 value: ui.sort,
-options: [
-{ value: 'attention', label: t('panel.sort.attention') },
-{ value: 'name', label: t('panel.sort.name') },
-{ value: 'recent', label: t('panel.sort.recent') },
-{ value: 'projects', label: t('panel.sort.projects') }
-],
+options: sortOptions,
 onChange: (value) => panelStore.setSort(value)
 }),
 h('span', { className: 'sshR-sr-only' }, t('panel.sortLabel'))
@@ -7506,7 +7730,99 @@ Object.assign(DICT.en, {
 'settings.hostKeyHint': 'Default "Trust on first use" (accept-new): the host key is remembered on first connect, and any later change is rejected. "Strict" (verify) accepts only an already known key. Only choose "Off" (off) if you fully understand the risk.'
 })
 
+Object.assign(DICT.zh, {
+'panel.hostForm.usernameInvalid': '用户名不能包含空白字符、冒号、斜杠或 @，且长度不能超过 64 个字符。'
+})
+Object.assign(DICT.en, {
+'panel.hostForm.usernameInvalid': 'The username cannot contain whitespace, colons, slashes or the @ sign, and must be at most 64 characters.'
+})
+
 let hostFormUid = 0
+
+function panelHostFormValidation(form, { isCreate = false } = {}) {
+const errors = {}
+const value = (key) => String(form?.[key] ?? '')
+const kind = form?.kind === 'wsl' || form?.kind === 'docker' ? form.kind : 'ssh'
+if (form?.id && !value('name').trim()) {
+errors.name = { code: 'device-name-required', message: t('settings.deviceNameRequired') }
+}
+if (kind === 'wsl') {
+if (value('wslUser').trim() && typeof isValidWslUserClient === 'function' && !isValidWslUserClient(form.wslUser)) {
+errors.wslUser = { code: 'wsl-user-invalid', message: t('z.wslInvalidUser') }
+}
+return errors
+}
+if (kind === 'docker') {
+if (!value('container').trim()) errors.container = { code: 'container-required', message: t('z.dockerRequired') }
+return errors
+}
+if (!value('host').trim()) errors.host = { code: 'host-required', message: t('z.validation.host') }
+const rawPort = value('port').trim()
+if (rawPort) {
+const port = Number(rawPort)
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+errors.port = { code: 'port-invalid', message: t('z.validation.port') }
+}
+}
+const username = value('username').trim()
+if (!username) {
+errors.username = { code: 'username-required', message: t('z.validation.username') }
+} else if (username.length > 64 || /[\s@:/\\]/u.test(username)) {
+errors.username = { code: 'username-invalid', message: t('panel.hostForm.usernameInvalid') }
+}
+const authKind = form?.authKind === 'key' || form?.authKind === 'agent' ? form.authKind : 'password'
+if (authKind === 'key' && !value('privateKeyPath').trim()) {
+errors.privateKey = { code: 'private-key-required', message: t('z.validation.key') }
+}
+if (authKind === 'password' && isCreate && !value('password')) {
+errors.password = { code: 'password-required', message: t('z.validation.password') }
+}
+return errors
+}
+
+/**
+* Move focus to the first invalid control, in the order the card renders
+* them. Returns the field key or '' so the caller can check the outcome in
+* tests; the browser focus itself is not observable there otherwise.
+*/
+function focusPanelHostFormError(errors, fieldId) {
+if (!errors || typeof fieldId !== 'function') return ''
+const order = ['name', 'host', 'port', 'username', 'password', 'privateKey', 'wslUser', 'container']
+const key = order.find((name) => errors[name])
+if (!key) return ''
+if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return ''
+const target = document.getElementById(fieldId(key))
+if (target && typeof target.focus === 'function') {
+target.focus()
+return key
+}
+return ''
+}
+
+function PanelFieldError({ id, message, code }) {
+if (!message) return null
+return h('p', { id, className: 'rem-field-err', role: 'alert' },
+h(Icon, { name: 'alert', size: 14 }),
+h('span', null, message),
+code
+? h('span', {
+className: 'rem-pillchip',
+title: code,
+style: { height: '18px', padding: '0 6px', fontSize: '11px', marginLeft: 'auto', cursor: 'default' }
+}, code)
+: null
+)
+}
+
+function panelHostServerFailure(failure) {
+const info = panelErrorOf(failure)
+const known = {
+'host is required': { field: 'host', code: 'host-required', key: 'z.validation.host' },
+'private key path is required': { field: 'privateKey', code: 'private-key-required', key: 'z.validation.key' }
+}[info.message]
+if (!known) return { ...info, field: '' }
+return { ...info, field: known.field, code: known.code, message: t(known.key) }
+}
 
 function PanelHostForm({ mode = 'edit', host = null, onClose, onSaved } = {}) {
 const initial = host && typeof hostToForm === 'function'
@@ -7515,7 +7831,30 @@ const initial = host && typeof hostToForm === 'function'
 const [form, setForm] = useState(initial)
 const [busy, setBusy] = useState(false)
 const [error, setError] = useState(null)
-const update = (patch) => setForm((old) => ({ ...old, ...patch }))
+const [fieldErrors, setFieldErrors] = useState({})
+const update = (patch) => {
+setFieldErrors((old) => {
+if (patch.kind || patch.authKind) return {}
+const formKeys = {
+name: 'name',
+host: 'host',
+port: 'port',
+username: 'username',
+password: 'password',
+privateKeyPath: 'privateKey',
+wslUser: 'wslUser',
+container: 'container'
+}
+let next = old
+for (const [key, errorKey] of Object.entries(formKeys)) {
+if (!(key in patch) || !old[errorKey]) continue
+if (next === old) next = { ...old }
+delete next[errorKey]
+}
+return next
+})
+setForm((old) => ({ ...old, ...patch }))
+}
 const isCreate = mode === 'create'
 const uidRef = useRef(0)
 if (!uidRef.current) {
@@ -7523,13 +7862,28 @@ hostFormUid += 1
 uidRef.current = hostFormUid
 }
 const fieldId = (name) => `sshR-host-form-${uidRef.current}-${name}`
+const fieldInvalid = (key) => Boolean(fieldErrors[key])
+const fieldErrorId = (key) => fieldId(`${key}-error`)
+const fieldErrorNode = (key) => {
+const failure = fieldErrors[key]
+if (!failure) return null
+return h(PanelFieldError, { id: fieldErrorId(key), message: failure.message, code: failure.code })
+}
+const fieldValidationProps = (key) => ({
+invalid: fieldInvalid(key),
+'aria-invalid': fieldInvalid(key) ? 'true' : 'false',
+'aria-describedby': fieldInvalid(key) ? fieldErrorId(key) : undefined
+})
 const kinds = [{ value: 'ssh', label: t('z.ssh') }]
 if (typeof supportsWsl === 'function' && supportsWsl()) kinds.push({ value: 'wsl', label: t('z.wsl') })
 kinds.push({ value: 'docker', label: t('z.docker') })
 const save = async () => {
 if (busy) return
-if (form.id && !String(form.name || '').trim()) {
-setError(panelErrorOf(new Error(t('settings.deviceNameRequired'))))
+const invalid = panelHostFormValidation(form, { isCreate })
+setFieldErrors(invalid)
+if (Object.keys(invalid).length > 0) {
+setError(null)
+focusPanelHostFormError(invalid, fieldId)
 return
 }
 setBusy(true)
@@ -7559,7 +7913,13 @@ await panelStore.saveHost(payload)
 onSaved?.()
 onClose?.()
 } catch (failure) {
-setError(panelErrorOf(failure))
+const mapped = panelHostServerFailure(failure)
+setError(mapped)
+if (mapped.field) {
+const next = { [mapped.field]: { code: mapped.code, message: mapped.message } }
+setFieldErrors(next)
+focusPanelHostFormError(next, fieldId)
+}
 } finally {
 setBusy(false)
 }
@@ -7591,9 +7951,10 @@ h(Input, {
 id: fieldId('name'),
 value: form.name || '',
 autoFocus: isCreate,
-invalid: Boolean(form.id && !String(form.name || '').trim()),
-onChange: (value) => update({ name: value })
-})
+onChange: (value) => update({ name: value }),
+...fieldValidationProps('name')
+}),
+fieldErrorNode('name')
 ),
 form.kind === 'ssh'
 ? h('div', { className: 'sshR-panel-form-grid sshR-panel-form-grid-port' },
@@ -7602,8 +7963,10 @@ h(Input, {
 id: fieldId('host'),
 value: form.host || '',
 placeholder: t('z.hostPlaceholder'),
-onChange: (value) => update({ host: value })
-})
+onChange: (value) => update({ host: value }),
+...fieldValidationProps('host')
+}),
+fieldErrorNode('host')
 ),
 h(Field, { label: t('settings.port'), htmlFor: fieldId('port') },
 h(Input, {
@@ -7611,8 +7974,10 @@ id: fieldId('port'),
 value: form.port || '',
 inputMode: 'numeric',
 placeholder: '22',
-onChange: (value) => update({ port: value })
-})
+onChange: (value) => update({ port: value }),
+...fieldValidationProps('port')
+}),
+fieldErrorNode('port')
 )
 )
 : null
@@ -7632,8 +7997,10 @@ h(Input, {
 id: fieldId('wsl-user'),
 value: form.wslUser || '',
 placeholder: t('z.wslDefaultUser'),
-onChange: (value) => update({ wslUser: value })
-})
+onChange: (value) => update({ wslUser: value }),
+...fieldValidationProps('wslUser')
+}),
+fieldErrorNode('wslUser')
 )
 )
 : null,
@@ -7643,8 +8010,10 @@ h(Input, {
 id: fieldId('container'),
 value: form.container || '',
 placeholder: t('z.dockerContainerPlaceholder'),
-onChange: (value) => update({ container: value })
-})
+onChange: (value) => update({ container: value }),
+...fieldValidationProps('container')
+}),
+fieldErrorNode('container')
 )
 : null,
 form.kind === 'ssh'
@@ -7653,8 +8022,10 @@ h(Input, {
 id: fieldId('username'),
 value: form.username || '',
 placeholder: t('z.usernamePlaceholder'),
-onChange: (value) => update({ username: value })
-})
+onChange: (value) => update({ username: value }),
+...fieldValidationProps('username')
+}),
+fieldErrorNode('username')
 )
 : null,
 form.kind === 'ssh'
@@ -7678,8 +8049,10 @@ h(PasswordInput, {
 id: fieldId('password'),
 value: form.password || '',
 placeholder: form.id ? t('settings.keepSavedSecret') : t('z.passwordPlaceholder'),
-onChange: (value) => update({ password: value })
-})
+onChange: (value) => update({ password: value }),
+...fieldValidationProps('password')
+}),
+fieldErrorNode('password')
 )
 : null,
 form.kind === 'ssh' && form.authKind === 'key'
@@ -7689,8 +8062,10 @@ h(Input, {
 id: fieldId('private-key'),
 value: form.privateKeyPath || '',
 placeholder: t('z.keyPlaceholder'),
-onChange: (value) => update({ privateKeyPath: value })
-})
+onChange: (value) => update({ privateKeyPath: value }),
+...fieldValidationProps('privateKey')
+}),
+fieldErrorNode('privateKey')
 ),
 h(Field, { label: t('z.passphrase'), htmlFor: fieldId('passphrase') },
 h(PasswordInput, {
@@ -8514,6 +8889,51 @@ error ? h(ErrorRow, { message: error.message, detail: [errorDetailOf(error), err
 )
 }
 
+let panelDetailFocusReturn = null
+
+const PANEL_DETAIL_FOCUSABLE = 'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
+const PANEL_DETAIL_OVERLAY_SELECTOR = '[data-rem-popover="true"],.sshR-select-popup,.rem-overlay'
+const PANEL_DETAIL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]'
+
+/** True when the node is on screen; a hidden dialog must not block Escape. */
+function panelElementVisible(node) {
+if (!node || typeof node !== 'object') return false
+try {
+if (typeof node.checkVisibility === 'function') return node.checkVisibility()
+if (typeof node.getClientRects === 'function') return node.getClientRects().length > 0
+} catch {
+return true
+}
+return true
+}
+
+/**
+* B.9: is a dialog/menu/popover open on top of the detail page? A dialog that
+* *contains* the page is the shell surface hosting the panel (e.g. the
+* settings modal), not something the detail page opened — it must not make
+* Escape a no-op forever.
+*/
+function panelDetailOverlayOpen(page) {
+if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false
+const root = page || null
+for (const node of document.querySelectorAll(PANEL_DETAIL_OVERLAY_SELECTOR)) {
+if (root && typeof root.contains === 'function' && root.contains(node)) return true
+}
+for (const dialog of document.querySelectorAll(PANEL_DETAIL_DIALOG_SELECTOR)) {
+if (!panelElementVisible(dialog)) continue
+if (root && typeof dialog.contains === 'function' && dialog.contains(root)) continue
+return true
+}
+return false
+}
+
+/** The list page consumes the pending row target once, right after mounting. */
+function panelTakeDetailFocusReturn() {
+const pending = panelDetailFocusReturn
+panelDetailFocusReturn = null
+return pending
+}
+
 function DeviceDetail({
 hostId,
 section = '',
@@ -8534,9 +8954,10 @@ const [target, setTarget] = useState('')
 const [logsTick, setLogsTick] = useState(0)
 const sectionRefs = useRef(new Map())
 const anchorCallbacks = useRef(new Map())
+const pageRef = useRef(null)
 const snapshotHost = panelHostOf(snapshot, hostId)
 const workspaces = snapshot.data ? panelProjectsOf(snapshot, hostId) : []
-const host = snapshotHost ? { ...snapshotHost, ...(info.host || {}) } : (info.host || null)
+const host = snapshotHost ? { ...(info.host || {}), ...snapshotHost } : (info.host || null)
 
 useEffect(() => {
 if (!hostId) return undefined
@@ -8579,6 +9000,36 @@ setTarget(section)
 const timer = setTimeout(() => setTarget(''), 600)
 return () => clearTimeout(timer)
 }, [section, hostId, Boolean(host)])
+
+useEffect(() => {
+if (typeof document === 'undefined') return undefined
+if (typeof panelStore.hasRecentNavigation === 'function' && !panelStore.hasRecentNavigation()) return undefined
+const page = pageRef.current
+if (!page) return undefined
+const first = typeof page.querySelector === 'function' ? page.querySelector(PANEL_DETAIL_FOCUSABLE) : null
+const target = first && typeof first.focus === 'function' ? first : page
+if (target && typeof target.focus === 'function') target.focus()
+return undefined
+}, [hostId])
+
+useEffect(() => () => {
+const view = typeof panelStore.getState === 'function' ? panelStore.getState().view : ''
+if (view === 'list') panelDetailFocusReturn = { hostId }
+}, [hostId])
+
+useEffect(() => {
+if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+const onKeyDown = (event) => {
+if (!event || event.key !== 'Escape' || event.repeat || event.isComposing) return
+if (event.defaultPrevented) return
+if (panelDetailOverlayOpen(pageRef.current)) return
+if (typeof event.preventDefault === 'function') event.preventDefault()
+if (typeof onBack === 'function') onBack()
+else panelStore.showList()
+}
+document.addEventListener('keydown', onKeyDown)
+return () => document.removeEventListener('keydown', onKeyDown)
+}, [hostId])
 
 const anchorRef = (key) => {
 const existing = anchorCallbacks.current.get(key)
@@ -8660,7 +9111,7 @@ onClick: () => (onBack ? onBack() : panelStore.showList())
 )
 
 if (snapshot.data && !snapshotHost) {
-return h('div', { className: 'sshR-panel-page' },
+return h('div', { ref: pageRef, tabIndex: -1, className: 'sshR-panel-page' },
 backRow,
 h(ScrollArea, { className: 'sshR-panel-detail-body' },
 h(EmptyState, {
@@ -8674,7 +9125,7 @@ action: h(Btn, { kind: 'primary', size: 'sm', onClick: () => (onBack ? onBack() 
 }
 
 if (!host) {
-return h('div', { className: 'sshR-panel-page' },
+return h('div', { ref: pageRef, tabIndex: -1, className: 'sshR-panel-page' },
 backRow,
 h(ScrollArea, { className: 'sshR-panel-detail-body' },
 h('div', { className: 'sshR-panel-loading', role: 'status', 'aria-busy': 'true' },
@@ -8713,7 +9164,7 @@ return result
 return undefined
 }
 
-return h('div', { className: 'sshR-panel-page' },
+return h('div', { ref: pageRef, tabIndex: -1, className: 'sshR-panel-page' },
 backRow,
 h(ScrollArea, { className: 'sshR-panel-detail-body' },
 h(DeviceHeader, {
@@ -9205,11 +9656,17 @@ return sshModalStack.length > 0 && sshModalStack[sshModalStack.length - 1].node 
 function useSshModalA11y(active = true, options = {}) {
 const ref = useRef(null)
 const restoreFocus = options.restoreFocus !== false
+const restoreRef = useRef(null)
+const wasActiveRef = useRef(false)
+if (active && !wasActiveRef.current) {
+restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+}
+wasActiveRef.current = active
 useEffect(() => {
 if (!active || typeof document === 'undefined') return undefined
 const node = ref.current
 if (!node) return undefined
-const entry = { node, previous: document.activeElement }
+const entry = { node }
 sshModalStack.push(entry)
 sshModalScrollLock(true)
 const focusTimer = setTimeout(() => {
@@ -9247,8 +9704,9 @@ document.removeEventListener('keydown', onKeyDown, true)
 const index = sshModalStack.indexOf(entry)
 if (index >= 0) sshModalStack.splice(index, 1)
 sshModalScrollLock(false)
+const previous = restoreRef.current
+restoreRef.current = null
 if (!restoreFocus) return
-const previous = entry.previous
 if (previous && previous.isConnected !== false && typeof previous.focus === 'function') {
 try { previous.focus() } catch (error) { /* trigger disappeared */ }
 }
@@ -9325,6 +9783,12 @@ if (!titleIdRef.current) titleIdRef.current = sshA11yId('sshR-dialog-title')
 if (!descIdRef.current) descIdRef.current = sshA11yId('sshR-dialog-desc')
 const titleId = titleIdRef.current
 const descId = descIdRef.current
+const restoreRef = useRef(null)
+const openedRef = useRef(false)
+if (!openedRef.current) {
+restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+openedRef.current = true
+}
 useEffect(() => {
 escRef.current = typeof props.onEsc === 'function' ? props.onEsc : props.onClose
 }, [props.onEsc, props.onClose])
@@ -9347,11 +9811,11 @@ sshModalScrollLock(true)
 return () => sshModalScrollLock(false)
 }, [])
 useEffect(() => {
-const node = cardRef.current
-const previous = typeof document !== 'undefined' ? document.activeElement : null
-focusInsideSshDialog(node)
+focusInsideSshDialog(cardRef.current)
 return () => {
-if (previous && typeof previous.focus === 'function') {
+const previous = restoreRef.current
+restoreRef.current = null
+if (previous && previous.isConnected !== false && typeof previous.focus === 'function') {
 try {
 previous.focus()
 } catch (error) {
@@ -10889,6 +11353,7 @@ const TERMINAL_OPEN_RETRY_MS = 120
 const TERMINAL_OPEN_ATTEMPTS = 12
 const TERMINAL_TAB_RETRY_MS = 250
 const TERMINAL_TAB_ATTEMPTS = 40
+const TERMINAL_TAB_REGISTER_RETRIES = 2
 
 const terminalTitleCache = new Map()
 const terminalTitleListeners = new Set()
@@ -11204,11 +11669,22 @@ for (const dispose of disposers.splice(0)) {
 try { dispose() } catch { /* already disposed */ }
 }
 }
-const schedule = () => {
+const schedule = (delayMs = TERMINAL_TAB_RETRY_MS) => {
 if (disposed || timer) return
+timer = setTimeout(attempt, delayMs)
+}
+const scheduleAvailabilityRetry = () => {
 attempts += 1
-if (attempts >= TERMINAL_TAB_ATTEMPTS) return
-timer = setTimeout(attempt, TERMINAL_TAB_RETRY_MS)
+if (attempts < TERMINAL_TAB_ATTEMPTS) schedule()
+}
+let registerFailures = 0
+const retryRegistration = (error) => {
+registerFailures += 1
+if (registerFailures > TERMINAL_TAB_REGISTER_RETRIES) {
+console.warn('[dsh-ssh-remote] terminal tab registration failed', error)
+return
+}
+schedule(TERMINAL_TAB_RETRY_MS * registerFailures)
 }
 
 const registerClose = () => {
@@ -11234,9 +11710,10 @@ try { tabTypes = ctx.get('sidebarRightTabs') } catch { tabTypes = null }
 let slots = null
 try { slots = ctx.get('slots') } catch { slots = null }
 if (!tabTypes || typeof tabTypes.register !== 'function' || !slots || typeof slots.register !== 'function' || typeof slots.inject !== 'function') {
-schedule()
+scheduleAvailabilityRetry()
 return
 }
+const mark = disposers.length
 try {
 const dispose = tabTypes.register({
 id: TERMINAL_TAB_ID,
@@ -11260,12 +11737,15 @@ key: TERMINAL_TAB_ID
 if (typeof titleDispose === 'function') disposers.push(titleDispose)
 tabTypesReady = true
 } catch (error) {
-console.warn('[dsh-ssh-remote] terminal tab registration failed', error)
+for (const dispose of disposers.splice(mark)) {
+try { dispose() } catch { /* already gone */ }
+}
+retryRegistration(error)
 return
 }
 }
 if (!closeReady) registerClose()
-if (!closeReady) schedule()
+if (!closeReady) scheduleAvailabilityRetry()
 }
 
 attempt()
@@ -11336,25 +11816,32 @@ const [draft, setDraft] = useState(value || '~')
 const [query, setQuery] = useState('')
 const [notice, setNotice] = useState('')
 const [showHidden, setShowHidden] = useState(false)
+const seqRef = useRef(0)
 
 const load = useCallback(async (path) => {
 if (!hostId) return false
+seqRef.current += 1
+const seq = seqRef.current
 setLoading(true); setError(null); setQuery(''); setNotice('')
 try {
 const data = await api('GET', `/ssh-remote/remote/list?hostId=${encodeURIComponent(hostId)}&path=${encodeURIComponent(path || '~')}`)
+if (seq !== seqRef.current) return false
 setListing(data)
 setDraft(data.path)
 onChange(data.path)
 onNavState?.(true)
 return true
 } catch (err) {
+if (seq !== seqRef.current) return false
 setError(err && typeof err === 'object' ? err : { message: errorMessage(err) })
 onNavState?.(false)
 return false
 } finally {
-setLoading(false)
+if (seq === seqRef.current) setLoading(false)
 }
 }, [hostId, onChange, onNavState])
+
+useEffect(() => () => { seqRef.current += 1 }, [hostId])
 
 const retry = useCallback(() => { void load(draft || value || '~') }, [draft, value, load])
 
@@ -12225,10 +12712,21 @@ return false
 }
 }
 
+/**
+* Does this poller belong to a foreground tab? Deliberately ignores
+* `terminalPollState.paused`: terminalApplyPageVisibility snapshots it while
+* pausing, and the pause itself must not change the answer (w7a F-02 — asking
+* terminalPollerForeground() after setting `paused` always returned false and
+* turned the D.5 resume catch-up into dead code).
+*/
+function terminalPollerWantsForeground(poller) {
+if (!poller || !poller.active) return false
+return [...poller.subscribers].some((subscriber) => subscriber.visible)
+}
+
 function terminalPollerForeground(poller) {
 if (!poller || terminalPollState.paused) return false
-if (!poller.active) return false
-return [...poller.subscribers].some((subscriber) => subscriber.visible)
+return terminalPollerWantsForeground(poller)
 }
 
 function terminalPollerStatus(poller) {
@@ -12315,7 +12813,7 @@ terminalPollState.paused = Boolean(hidden)
 if (hidden) {
 for (const poller of terminalPollers.values()) {
 if (!poller.active) continue
-poller.pausedForeground = terminalPollerForeground(poller)
+poller.pausedForeground = terminalPollerWantsForeground(poller)
 terminalCancelTimer(poller)
 poller.waiting = false
 if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
@@ -12404,6 +12902,7 @@ poller.subscribers.delete(delegate)
 poller.active = poller.subscribers.size > 0
 if (poller.active) return
 if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
+if (poller.slot) terminalReleaseSlot(poller)
 terminalCancelTimer(poller)
 poller.waiting = false
 terminalPollers.delete(poller.sessionId)
@@ -22650,6 +23149,113 @@ Object.assign(DICT.en, {
 'app.unhandledError': 'SSH Remote: a background action failed and was logged to the console; retry if the UI did not update',
 })
 
+const FILES_TAB_RETRY_MS = 250
+const FILES_TAB_ATTEMPTS = 40
+const FILES_TAB_REGISTER_RETRIES = 2
+
+function registerFilesTabs(ctx) {
+let filesTabsDisposed = false
+let filesTabTimer = 0
+let tabAttempts = 0
+let registerFailures = 0
+let tabTypesReady = false
+const disposers = []
+
+const clearTimer = () => {
+if (!filesTabTimer) return
+clearTimeout(filesTabTimer)
+filesTabTimer = 0
+}
+const uninstall = () => {
+filesTabsDisposed = true
+clearTimer()
+remoteFilesTabReady = false
+for (const dispose of disposers.splice(0).reverse()) {
+try { dispose() } catch { /* already disposed */ }
+}
+}
+const schedule = (delayMs = FILES_TAB_RETRY_MS) => {
+if (filesTabsDisposed || filesTabTimer) return
+filesTabTimer = setTimeout(attempt, delayMs)
+}
+const scheduleAvailabilityRetry = () => {
+tabAttempts += 1
+if (tabAttempts < FILES_TAB_ATTEMPTS) schedule()
+}
+const retryRegistration = (error) => {
+registerFailures += 1
+if (registerFailures > FILES_TAB_REGISTER_RETRIES) {
+console.warn('[dsh-ssh-remote] remote files tab registration failed', error)
+return
+}
+schedule(FILES_TAB_RETRY_MS * registerFailures)
+}
+
+const attempt = () => {
+filesTabTimer = 0
+if (filesTabsDisposed) return
+if (tabTypesReady) return
+let tabTypes = null
+let slots = null
+try { tabTypes = ctx.get('sidebarRightTabs') } catch { tabTypes = null }
+try { slots = ctx.get('slots') } catch { slots = null }
+if (!tabTypes || typeof tabTypes.register !== 'function') {
+scheduleAvailabilityRetry()
+return
+}
+if (!slots || typeof slots.register !== 'function' || typeof slots.inject !== 'function') {
+scheduleAvailabilityRetry()
+return
+}
+const mark = disposers.length
+try {
+for (const definition of [
+{
+id: REMOTE_FILES_ID,
+kind: REMOTE_FILES_KIND,
+patterns: [`${REMOTE_FILES_PREFIX}**`],
+canOpen: (address) => parseRemoteAddress(address, REMOTE_FILES_PREFIX) !== null,
+title: () => t('files.title')
+},
+{
+id: REMOTE_FILE_ID,
+kind: REMOTE_FILE_KIND,
+patterns: [`${REMOTE_FILE_PREFIX}**`],
+canOpen: (address) => parseRemoteAddress(address, REMOTE_FILE_PREFIX) !== null,
+title: (address) => {
+const coords = parseRemoteAddress(address, REMOTE_FILE_PREFIX)
+const base = coords ? coords.path.split('/').filter(Boolean).pop() : ''
+return base || t('files.previewTitle')
+}
+}
+]) {
+const dispose = tabTypes.register(definition)
+if (typeof dispose === 'function') disposers.push(dispose)
+}
+for (const registration of [
+['sidebar.right.pane.tab', REMOTE_FILES_ID, RemoteFilesBody],
+['sidebar.right.pane.tab', REMOTE_FILE_ID, RemoteFilePreviewBody],
+['sidebar.right.pane.tab.title', REMOTE_FILES_ID, RemoteFilesTitle],
+['sidebar.right.pane.tab.title', REMOTE_FILE_ID, RemoteFileTitle]
+]) {
+const [name, key, component] = registration
+const dispose = slots.inject(name, () => slots.register({ name, key }, component))
+if (typeof dispose === 'function') disposers.push(dispose)
+}
+tabTypesReady = true
+remoteFilesTabReady = true
+} catch (error) {
+for (const dispose of disposers.splice(mark)) {
+try { dispose() } catch { /* already gone */ }
+}
+retryRegistration(error)
+}
+}
+
+attempt()
+return uninstall
+}
+
 function apply(ctx) {
 const stopUnhandledGuard = installUnhandledGuard()
 if (typeof stopUnhandledGuard === 'function' && typeof ctx.effect === 'function') {
@@ -22873,75 +23479,10 @@ priority: -100,
 inject: () => ({ openPanel, openNativeWorkspace })
 }, DirectoryFlow))
 }
-let tabAttempts = 0
-let filesTabsDisposed = false
-let filesTabTimer = null
-const registerFilesTabs = () => {
-if (filesTabsDisposed) return
-let tabTypes = null
-try { tabTypes = ctx.get('sidebarRightTabs') } catch { tabTypes = null }
-if (!tabTypes || typeof tabTypes.register !== 'function') {
-tabAttempts += 1
-if (tabAttempts < 40 && !filesTabsDisposed) {
-filesTabTimer = setTimeout(() => {
-filesTabTimer = null
-if (!filesTabsDisposed) registerFilesTabs()
-}, 250)
-}
-return
-}
-try {
-const disposers = []
-for (const definition of [
-{
-id: REMOTE_FILES_ID,
-kind: REMOTE_FILES_KIND,
-patterns: [`${REMOTE_FILES_PREFIX}**`],
-canOpen: (address) => parseRemoteAddress(address, REMOTE_FILES_PREFIX) !== null,
-title: () => t('files.title')
-},
-{
-id: REMOTE_FILE_ID,
-kind: REMOTE_FILE_KIND,
-patterns: [`${REMOTE_FILE_PREFIX}**`],
-canOpen: (address) => parseRemoteAddress(address, REMOTE_FILE_PREFIX) !== null,
-title: (address) => {
-const coords = parseRemoteAddress(address, REMOTE_FILE_PREFIX)
-const base = coords ? coords.path.split('/').filter(Boolean).pop() : ''
-return base || t('files.previewTitle')
-}
-}
-]) {
-const dispose = tabTypes.register(definition)
-if (typeof dispose === 'function') disposers.push(dispose)
-}
-slots.inject('sidebar.right.pane.tab', () => slots.register({ name: 'sidebar.right.pane.tab', key: REMOTE_FILES_ID }, RemoteFilesBody))
-slots.inject('sidebar.right.pane.tab', () => slots.register({ name: 'sidebar.right.pane.tab', key: REMOTE_FILE_ID }, RemoteFilePreviewBody))
-slots.inject('sidebar.right.pane.tab.title', () => slots.register({ name: 'sidebar.right.pane.tab.title', key: REMOTE_FILES_ID }, RemoteFilesTitle))
-slots.inject('sidebar.right.pane.tab.title', () => slots.register({ name: 'sidebar.right.pane.tab.title', key: REMOTE_FILE_ID }, RemoteFileTitle))
-remoteFilesTabReady = true
+const stopFilesTabs = registerFilesTabs(ctx)
 if (typeof ctx.effect === 'function') {
-ctx.effect(() => () => {
-remoteFilesTabReady = false
-for (const dispose of disposers) {
-try { dispose() } catch {}
+ctx.effect(() => stopFilesTabs, 'dsh-ssh-remote.files-tabs-retry')
 }
-}, 'dsh-ssh-remote.files-tabs')
-}
-} catch (error) {
-console.warn('[dsh-ssh-remote] remote files tab registration failed', error)
-}
-}
-if (typeof ctx.effect === 'function') {
-ctx.effect(() => () => {
-filesTabsDisposed = true
-if (filesTabTimer !== null) {
-clearTimeout(filesTabTimer)
-filesTabTimer = null
-}
-}, 'dsh-ssh-remote.files-tabs-retry')
-}
-registerFilesTabs()
 const chainedDisposers = [disposePanelOpener]
 const track = (dispose) => {
 if (typeof dispose === 'function') chainedDisposers.push(dispose)

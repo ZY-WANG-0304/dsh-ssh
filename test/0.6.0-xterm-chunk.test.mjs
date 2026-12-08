@@ -44,9 +44,17 @@ const CHUNK = read('lib/client.xterm.js')
 // function that receives what the factory would have in scope: `require` (the
 // module system's require, with `.async`), `name` (the loader module id), and the
 // two vendored bindings (present only in the eager `packages/client` twin).
-function vendorScope({ requireAsync, boot, document, eager } = {}) {
+function vendorScope({ requireAsync, boot, document, eager, timers } = {}) {
   const body = VENDOR.split('\n').slice(1).join('\n')
-  const context = vm.createContext({ __DSH_BOOT__: boot, document })
+  // The plain-script fallback arms a bounded request deadline (w7b-chunk F-05).
+  // Tests inject deterministic timers so the 20 s case costs one tick, never a
+  // real wait; the `require.async` and eager paths never touch a timer.
+  const sandbox = { __DSH_BOOT__: boot, document }
+  if (timers) {
+    sandbox.setTimeout = timers.setTimeout
+    sandbox.clearTimeout = timers.clearTimeout
+  }
+  const context = vm.createContext(sandbox)
   const wrapper = `(function (require, name, __vendorXterm, __vendorFit) {\n${body}\n` +
     'return { loadTerminalVendor, terminalVendorReady, terminalVendorChunkUrl, onTerminalVendorReady, terminalVendorRetryLoad }\n})'
   const factory = new vm.Script(wrapper, { filename: '05-vendor-xterm.js' }).runInContext(context)
@@ -382,40 +390,166 @@ test('a malformed eager vendor is a promise rejection, never a synchronous throw
   }
 })
 
-test('without require.async the chunk URL is derived from the boot graph and scripted', async () => {
-  const appended = []
-  const url = vendorScope({
-    boot: { entries: [{ id: '@looooong/dsh-ssh', url: 'plugins/??@looooong/dsh-ssh/client.js&rev=abc123', rev: 'abc123' }] }
-  }).terminalVendorChunkUrl('@looooong/dsh-ssh')
-  assert.equal(url, 'plugins/@looooong/dsh-ssh/client.xterm.js?rev=abc123')
+// ── the plain-script fallback's bounded request (w7b-chunk F-05) ───────────
+//
+// A shell without require.async loads the chunk with a plain <script> tag. A tag
+// that fires NEITHER load nor error (a proxy swallowing the response) used to
+// leave its promise pending forever and the element in <head>; every Retry then
+// appended another same-URL tag. The loader owns a bounded request now: it
+// rejects at a deadline, detaches its own marked element, and Retry detaches
+// leftover nodes without pretending to cancel a request that has no abort handle.
+const SCRIPT_BOOT = {
+  entries: [{ id: '@looooong/dsh-ssh', url: 'plugins/??@looooong/dsh-ssh/client.js&rev=abc123', rev: 'abc123' }]
+}
+const SCRIPT_URL = 'plugins/@looooong/dsh-ssh/client.xterm.js?rev=abc123'
+const SCRIPT_MARK = 'data-dsh-ssh-terminal-vendor-chunk'
 
-  // A fake <script> element: the loader appends it, then the test plays the
-  // load event after parking the chunk exports global, like the real chunk does.
+/** The loader's script deadline, read from the part so the test cannot drift. */
+function scriptDeadlineMs() {
+  const match = /const TERMINAL_VENDOR_SCRIPT_TIMEOUT_MS = ([\d_]+)/u.exec(VENDOR)
+  assert.ok(match, '05-vendor-xterm.js must bound the plain-script fallback with TERMINAL_VENDOR_SCRIPT_TIMEOUT_MS')
+  const timeoutMs = Number(match[1].replace(/_/gu, ''))
+  assert.ok(timeoutMs > 0 && timeoutMs <= 60_000, `script deadline ${timeoutMs} ms is not a sane bound`)
+  return timeoutMs
+}
+
+/**
+ * A fake <head>/<script> pair. `live()` is how many loader-created elements are
+ * still in the document; `created` carries the fake elements for event playback.
+ */
+function scriptDocument() {
+  const head = []
+  const created = []
   const document = {
-    createElement: () => {
+    createElement(tag) {
+      assert.equal(tag, 'script')
       const script = {
+        attributes: {},
         eventHandlers: {},
+        removed: 0,
+        setAttribute(name, value) { this.attributes[name] = String(value) },
+        getAttribute(name) { return Object.hasOwn(this.attributes, name) ? this.attributes[name] : null },
         addEventListener(type, handler) { this.eventHandlers[type] = handler },
-        remove() {}
+        remove() {
+          this.removed += 1
+          const index = head.indexOf(this)
+          if (index >= 0) head.splice(index, 1)
+        }
       }
-      appended.push(script)
+      created.push(script)
       return script
     },
-    head: { appendChild() {} }
+    head: { appendChild(node) { head.push(node) } }
   }
-  const scope = vendorScope({
-    boot: { entries: [{ id: '@looooong/dsh-ssh', url: 'plugins/??@looooong/dsh-ssh/client.js&rev=abc123', rev: 'abc123' }] },
-    document
-  })
-  const pending = scope.loadTerminalVendor()
-  assert.equal(appended.length, 1, 'the fallback appends one script tag')
-  assert.equal(appended[0].src, 'plugins/@looooong/dsh-ssh/client.xterm.js?rev=abc123')
+  return { document, created, head, live: () => head.filter((node) => created.includes(node)).length }
+}
+
+/** Tracks settlement without leaving the rejection unhandled. */
+function trackSettlement(promise) {
+  const state = { settled: false }
+  promise.then(() => { state.settled = true }, () => { state.settled = true })
+  return state
+}
+
+test('without require.async the chunk URL is derived from the boot graph and scripted', async () => {
+  const url = vendorScope({ boot: SCRIPT_BOOT }).terminalVendorChunkUrl('@looooong/dsh-ssh')
+  assert.equal(url, SCRIPT_URL)
+
   // The real chunk parks its exports on the page global before registering; the
   // fallback path reads that after the script's load event.
+  const timers = fakeTimers()
+  const page = scriptDocument()
+  const scope = vendorScope({ boot: SCRIPT_BOOT, document: page.document, timers })
+  const pending = scope.loadTerminalVendor()
+  assert.equal(page.live(), 1, 'the fallback appends one script tag')
+  assert.equal(page.created[0].src, SCRIPT_URL)
   scope.context.__dshSshTerminalVendor = chunkExports
-  appended[0].eventHandlers.load()
+  page.created[0].eventHandlers.load()
   const engine = await pending
   assert.equal(engine.XTerm, xterm.Terminal)
+  assert.equal(page.live(), 0, 'a loaded chunk script is detached')
+  assert.equal(timers.pending(), 0, 'a settled request clears its deadline')
+})
+
+test('a chunk script that never settles times out with a readable error and leaves no element behind', async () => {
+  const timers = fakeTimers()
+  const page = scriptDocument()
+  const scope = vendorScope({ boot: SCRIPT_BOOT, document: page.document, timers })
+  const pending = scope.loadTerminalVendor()
+  const state = trackSettlement(pending)
+  const script = page.created[0]
+  assert.equal(page.live(), 1)
+  assert.equal(script.getAttribute(SCRIPT_MARK), '', 'the node is marked, so only this loader may ever detach it')
+  const deadline = scriptDeadlineMs()
+  timers.tick(deadline)
+  await assert.rejects(pending, (error) => {
+    assert.match(error.message, /terminal engine chunk/u)
+    assert.ok(error.message.includes(`timed out after ${deadline} ms`), error.message)
+    assert.ok(error.message.includes(SCRIPT_URL), error.message)
+    return true
+  })
+  await flushMicrotasks()
+  assert.equal(state.settled, true)
+  assert.equal(script.removed, 1, 'the hung node is detached exactly once')
+  assert.equal(page.live(), 0, 'no script element is left in <head>')
+  assert.equal(timers.pending(), 0, 'the deadline is not left armed')
+  assert.equal(scope.terminalVendorReady(), null, 'a timeout must not poison the cache')
+})
+
+test('a chunk script error rejects with the failing URL, detaches its node and stays retryable', async () => {
+  const timers = fakeTimers()
+  const page = scriptDocument()
+  const scope = vendorScope({ boot: SCRIPT_BOOT, document: page.document, timers })
+  const pending = scope.loadTerminalVendor()
+  const script = page.created[0]
+  script.eventHandlers.error()
+  await assert.rejects(pending, (error) => {
+    assert.ok(error.message.includes('terminal engine chunk failed to load'), error.message)
+    assert.ok(error.message.includes(SCRIPT_URL), error.message)
+    return true
+  })
+  assert.equal(script.removed, 1)
+  assert.equal(page.live(), 0)
+  assert.equal(timers.pending(), 0)
+  assert.equal(scope.terminalVendorReady(), null)
+  // The rejection cleared the single-flight slot: the next load is a fresh request.
+  const retry = scope.loadTerminalVendor()
+  assert.equal(page.live(), 1, 'the retry appends exactly one new script')
+  scope.context.__dshSshTerminalVendor = chunkExports
+  page.created[1].eventHandlers.load()
+  assert.equal((await retry).XTerm, xterm.Terminal)
+})
+
+test('Retry detaches a hung chunk script instead of stacking a second element', async () => {
+  const timers = fakeTimers()
+  const page = scriptDocument()
+  const scope = vendorScope({ boot: SCRIPT_BOOT, document: page.document, timers })
+  const first = scope.loadTerminalVendor()
+  const firstState = trackSettlement(first)
+  assert.equal(page.live(), 1)
+  // A node some other component put in <head> is not this loader's to remove.
+  const foreign = { removed: 0, remove() { this.removed += 1 } }
+  page.head.push(foreign)
+  scope.terminalVendorRetryLoad()
+  await flushMicrotasks()
+  assert.equal(page.created[0].removed, 1, 'the abandoned attempt element is detached')
+  assert.equal(foreign.removed, 0, 'only loader-created nodes are touched')
+  assert.equal(firstState.settled, false, 'Retry detaches the node, it does not cancel the request')
+  const second = scope.loadTerminalVendor()
+  assert.notEqual(second, first, 'Retry dropped the stalled single-flight slot')
+  assert.equal(page.live(), 1, 'exactly one chunk script is live after Retry (not two)')
+  // The abandoned request keeps running: landing it late still publishes the
+  // engine (first success wins), and its own deadline would settle it otherwise.
+  scope.context.__dshSshTerminalVendor = chunkExports
+  page.created[1].eventHandlers.load()
+  const engine = await second
+  assert.equal(engine.XTerm, xterm.Terminal)
+  timers.tick(scriptDeadlineMs())
+  await flushMicrotasks()
+  assert.equal(firstState.settled, true, 'the abandoned request settles at its own deadline')
+  assert.equal(page.created[0].removed, 1, 'the already-detached node is not removed twice')
+  assert.equal(timers.pending(), 0)
+  assert.equal(scope.terminalVendorReady(), engine)
 })
 
 test('a shell with neither require.async nor a boot graph fails with an actionable message', async () => {

@@ -258,6 +258,15 @@ test('F1 拆分包 Web 入口：connection 注入不可用时照常启动并留�
       logs.some((line) => line.startsWith('[ssh-remote] ')),
       '日志必须带与 legacy 一致的 [ssh-remote] 前缀'
     )
+    // W7A H-3：host-core index.js 的 connection 诊断文案自己就带 `[ssh-remote] `，
+    // logger 再补一次就会变成双前缀（`[ssh-remote] [ssh-remote] …`）。真实调用点计数。
+    const carrierLine = logs.find((line) => line.includes('connection carrier unavailable'))
+    assert.ok(carrierLine, `缺少 connection 时必须留下排障日志：${logs.join(' | ')}`)
+    assert.equal(
+      (carrierLine.match(/\[ssh-remote\]/gu) || []).length,
+      1,
+      `H-3：自带前缀的调用不能出现双前缀：${carrierLine}`
+    )
 
     // web 载体本身没有失效：回环请求照常进入处理器（jobs 不存在 → 404 而非 403）。
     const res = await callRoute(h.web.mounted[0], {
@@ -318,6 +327,14 @@ test('F8 拆分包日志通道：store 损坏与被 Host 围栏拦截的请求�
     assert.ok(
       logs.some((line) => line.includes('blocked a host-not-local request to /ssh-remote/terminal/blocked')),
       `被拦截请求必须告警（F8）：${logs.join(' | ')}`
+    )
+    // W7A H-3：route-carriers.js:320 的 blocked 文案也自带 `[ssh-remote] `。
+    const blockedLine = logs.find((line) => line.includes('blocked a host-not-local request to /ssh-remote/terminal/blocked'))
+    assert.ok(blockedLine, `被拦截请求的告警行必须可捕获：${logs.join(' | ')}`)
+    assert.equal(
+      (blockedLine.match(/\[ssh-remote\]/gu) || []).length,
+      1,
+      `H-3：blocked 行不能出现双前缀：${blockedLine}`
     )
 
     await h.unload()

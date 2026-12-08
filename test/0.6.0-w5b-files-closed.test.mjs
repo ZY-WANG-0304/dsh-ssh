@@ -16,8 +16,11 @@
 //   rejection 就是 unhandled rejection —— Node 15+ 默认把它当致命错误，一条就能把
 //   整个 DSH 进程杀掉。
 // * 修法（Wave 5B，选路由层兜底、不动 §18.4 契约）：脱敏统一收进一个 never-throws
-//   的 `redact`；core 关闭时它返回固定的无码句子，于是所有失败出口（7 个 text-only、
-//   5 字段 coded 体、picker 的 browse reason、transfer 的日志行）共用同一层保护。
+//   的 `redact`；core 关闭时它返回固定的无码句子，于是所有失败出口（7 个
+//   `/remote/*`、`/local/*` 站点、5 字段 coded 体、picker 的 browse reason、
+//   transfer 的日志行）共用同一层保护。Wave 7B（H-5）把 7 个站点也统一成
+//   `sendRedacted` 的 6 字段契约后，关闭窗口里的兜底响应同样保持 6 字段
+//   （code/hint/hintEn 为空、retryable 为 false），只是句子固定且无码。
 //
 // 本文件用一个「可 dispose 的假 core」驱动**真实**路由：dispose 后 state 与 files
 // 全部抛错、`redactError` 也抛（镜像 files-access.js/facade.js 的双层 assertOpen），
@@ -223,16 +226,17 @@ async function callLikeCarrier(routes, path, req, { timeoutMs = 500 } = {}) {
   }
 }
 
-// ── 关闭窗口：text-only 失败站点 ─────────────────────────────────────────
+// ── 关闭窗口：原先的 6 个 text-only 站点（Wave 7B 起同样是 6 字段体） ────
 
-test('W5B P2-F1: core 关闭后 text-only 失败站点回 400 固定句，handler 不 reject', async (t) => {
+test('W5B P2-F1: core 关闭后这 6 个失败站点回 400 固定句，handler 不 reject', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-w5b-closed-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   await mkdir(join(root, 'taken'))
   const missing = join(root, 'missing-folder')
 
-  // F-05 的 7 个失败站点里，这里覆盖会经 sendTextFailure 的 6 个入口
-  // （/local/pick 的 browse 分支单独在下一个用例里断言，它回 200 不是 400）。
+  // F-05 的 7 个失败站点里，这里覆盖回 400 的 6 个入口（/local/pick 的 browse
+  // 分支单独在下一个用例里断言，它回 200 不是 400）。Wave 7B（H-5）起 7 个站点
+  // 都走同一个 `sendRedacted`，所以关闭窗口里也回 6 字段体。
   const cases = [
     ['/ssh-remote/remote/list', () => getRequest(`/ssh-remote/remote/list?hostId=${FILES_HOST}&path=/home/user`)],
     ['/ssh-remote/remote/read', () => getRequest(`/ssh-remote/remote/read?hostId=${FILES_HOST}&path=/a.txt`)],
@@ -243,7 +247,7 @@ test('W5B P2-F1: core 关闭后 text-only 失败站点回 400 固定句，handle
   ]
 
   for (const [path, makeRequest] of cases) {
-    // /local/pick 的 ctx.get 抛错走外层 catch（同一个 sendTextFailure）。
+    // /local/pick 的 ctx.get 抛错走外层 catch（同一个 sendRedacted）。
     const ctx = path === '/ssh-remote/local/pick'
       ? {
           get() {
@@ -257,8 +261,14 @@ test('W5B P2-F1: core 关闭后 text-only 失败站点回 400 固定句，handle
     const { res, unhandled } = await callLikeCarrier(routes, path, makeRequest())
 
     assert.equal(res.statusCode, 400, `${path} 应回 400`)
-    // 文本形状一字不多：{ ok, error }，兜底句不带 code/hint。
-    assert.deepEqual(payload(res), { ok: false, error: CLOSED_TEXT }, `${path} 的失败体形状`)
+    // Wave 7B（H-5）：兜底句仍是固定、无码的，但失败体保持路由的正常 6 字段
+    // 契约（code/hint/hintEn 为空、retryable 为 false），客户端不必为关闭窗口
+    // 再写一套 2 字段分支。
+    assert.deepEqual(
+      payload(res),
+      { ok: false, error: CLOSED_TEXT, code: '', hint: '', hintEn: '', retryable: false },
+      `${path} 的失败体形状`
+    )
     assert.equal(bodySpells(res, root), false, `${path} 的失败体不能回显本机目录`)
     assert.deepEqual(unhandled, [], `${path} 的 handler 不能 reject（未处理 rejection 会杀进程）`)
   }
@@ -300,7 +310,8 @@ test('W5B P2-F1: core 关闭后 coded 失败站点回 400 可读体，不凭空�
   const { routes, close } = buildFiles()
   close()
 
-  // /local/list-files 的失败走 sendRedacted（5 字段 DTO），与 text-only 站点不同。
+  // /local/list-files 的失败走 sendRedacted（5 字段 DTO）；Wave 7B（H-5）起所有
+  // /remote/*、/local/* 站点与它同形，这里验证 coded 路径的关闭兜底。
   const { res, unhandled } = await callLikeCarrier(
     routes,
     '/ssh-remote/local/list-files',
@@ -320,9 +331,10 @@ test('W5B P2-F1: core 关闭后 coded 失败站点回 400 可读体，不凭空�
   assert.deepEqual(unhandled, [])
 })
 
-test('W5B P2-F1: core 关闭后 /files/* 的失败路径也不产生 rejection（replyFailure 不碰 core）', async () => {
-  // /files/* 面板路由的 catch 走 replyFailure → sendError，不调用 core.files，
-  // 所以关闭窗口里它本来就不会二次抛错；这条用例把「其它 catch 路径已检查」锁住。
+test('W5B P2-F1: core 关闭后 /files/* 的失败路径也不产生 rejection（replyFailure 走 never-throws 的 redact）', async () => {
+  // 0.6.0 Wave 7C 起 /files/* 面板路由的 catch 也走 replyFailure → sendRedacted，
+  // 和别的出口一样经 core 的 `redactError`；core 已关闭时 `redact` 的 try/catch
+  // 兜底成固定句（不二次抛错），所以关闭窗口里 handler 依然不会变成 rejection。
   const { routes, close } = buildFiles()
   close()
 
@@ -335,8 +347,12 @@ test('W5B P2-F1: core 关闭后 /files/* 的失败路径也不产生 rejection�
   assert.equal(res.statusCode, 400)
   const body = payload(res)
   assert.equal(body.ok, false)
-  assert.equal(typeof body.error, 'string')
-  assert.notEqual(body.error, '')
+  // 与其它出口同一个关闭兜底：固定句、无码、6 字段形状。
+  assert.equal(body.error, CLOSED_TEXT)
+  assert.equal(body.code, '')
+  assert.equal(body.hint, '')
+  assert.equal(body.hintEn, '')
+  assert.equal(body.retryable, false)
   assert.equal(bodySpells(res, join(tmpdir(), 'dsh-w5b-files-store')), false, '失败体不能回显本机目录')
   assert.deepEqual(unhandled, [])
 })

@@ -128,8 +128,10 @@ test('P.2-1: six list fields exist in the row markup', () => {
   for (const key of ['projects', 'service', 'version']) {
     assert.match(LIST, new RegExp(`panel\\.fields\\.${key}`, 'u'), `field ${key}`)
   }
-  assert.match(STORE, /panel\.presence\.online/u)
-  assert.match(STORE, /panel\.presence\.offline/u)
+  // W7D dead-key cleanup: the dead `online`/`offline` entries are gone; assert
+  // the presence labels the row projection actually renders.
+  assert.match(STORE, /panel\.presence\.connected/u)
+  assert.match(STORE, /panel\.presence\.disconnected/u)
   assert.match(STORE, /panel\.service\.running/u)
   assert.match(STORE, /panel\.service\.stopped/u)
   assert.match(STORE, /panel\.service\.error/u)

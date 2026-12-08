@@ -32,29 +32,42 @@
 //    are local copies of the two helpers that module owns.
 // 3. `sendRedactedError` is not imported: it must stay in `lib/routes/transfer.js`
 //    for `hosts-extra.js` and `ssh-config-routes.js`. A failure body is built
-//    from the core's 5-field `redactError` DTO (§18.4) and then gains `stage`/
-//    `action` from `lib/errors.js` by code — which is exactly what legacy
-//    `sendError` did through `enrichFailure`, so the bodies stay equivalent.
-//    The seven `/remote/*` and `/local/*` failures legacy answered with a bare
-//    text body keep that exact shape; their text is now redacted through the
-//    same core DTO before it reaches the wire (W4B F-05 / SEC-06).
+//    from the core's 5-field `redactError` DTO (§18.4) plus `ok:false`, and then
+//    gains `stage`/`action` from `lib/errors.js` by code — which is exactly what
+//    legacy `sendError` did through `enrichFailure`, so the bodies stay
+//    equivalent. 0.6.0 Wave 7B (audit H-5) removed the one exception: six of the
+//    seven `/remote/*` and `/local/*` failure sites used to answer a bare
+//    `{ok,error}` text body (the seventh, `/local/list-files`, already sent the
+//    coded one); they now all send the same 6-field contract as legacy
+//    `sendRedactedError` (`lib/routes/files.js`), so one browser-side branch
+//    sees one shape in both deployment modes. The text is still redacted
+//    through the same core DTO before it reaches the wire (W4B F-05 / SEC-06).
+//    0.6.0 Wave 7C finished the same job for the `/files/*` panel routes: their
+//    `replyFailure` used to send the raw producer error (the default branch) or
+//    a raw `error.message` (the directory branch), which let the local editor's
+//    spawn path reach a 400 body; both now go through `sendRedacted`/the core
+//    DTO too, and only E.2's deliberate code-free 404 answers stay plain text.
 // 4. The device record is resolved once per request and only its `kind` is used,
 //    for the one legacy decision that depended on it: whether
 //    `/files/download` may stream raw bytes (SSH) or must answer base64
 //    (WSL/Docker).
 //
 // One wire-level consequence of the core contract is noted at the route that
-// shows it: `/remote/mkdir` keeps its text-only failure body even though the
-// core now throws a coded `file-missing` for an illegal directory name (§18.3),
-// because the route answers the redacted text-only body and `enrichFailure`
-// cannot classify that Chinese message. An oversized WSL/Docker download keeps
-// the core's `file-too-large` wording instead of the legacy private one.
+// shows it: `/remote/mkdir` now sends the coded failure body, and the core
+// throws a coded `file-missing` for an illegal directory name (§18.3) where
+// legacy threw a bare, code-free error. The readable message is unchanged; the
+// code/hint come from the frozen core contract instead of being derived from a
+// Chinese sentence `enrichFailure` cannot classify. Every other failure on these
+// two prefixes keeps its own code (an `EACCES`/`ENOENT`/`EEXIST` errno stays
+// that errno and gets no catalog hint), so a *local* filesystem failure is never
+// dressed up as a remote-runtime one. An oversized WSL/Docker download keeps the
+// core's `file-too-large` wording instead of the legacy private one.
 
 import { mkdir, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { ERROR_CATALOG, actionForCode, stageForCode } from './vendor/errors.js'
-import { readBody, sendError, sendJson } from './vendor/http-routes.js'
+import { readBody, sendJson } from './vendor/http-routes.js'
 
 const REMOTE = '/ssh-remote/remote'
 const LOCAL = '/ssh-remote/local'
@@ -250,23 +263,6 @@ function sendPlainJson(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
-/**
- * Plain answers for the cases E.2 keeps code-free: a missing file is a 404 with
- * text only, an unknown edit session is a 404; a directory stays on the coded
- * path (`sendError`, `file-is-directory`). All other failures keep their
- * catalog code.
- */
-function replyFailure(res, error) {
-  const code = String(error?.code || '')
-  if (code === 'file-missing') return sendPlainJson(res, 404, { ok: false, error: '文件不存在或不可读' })
-  if (code === 'edit-not-found') return sendPlainJson(res, 404, { ok: false, error: '编辑会话不存在或已结束' })
-  if (code === 'file-is-directory') return sendJson(res, 400, { ok: false, error: error.message || '该路径是目录，不能当作文件打开' })
-  // `outcome` is additive: '' for ordinary failures, 'unknown' when an editor
-  // write may have landed. The client uses it to pick the right wording and to
-  // avoid a blind retry.
-  return sendError(res, 400, error, { outcome: String(error?.outcome || '') })
-}
-
 /** A non-empty list of strings; a lone string is refused (the contract is an array). */
 function stringList(value, label) {
   if (!Array.isArray(value)) throw new Error(`${label} 必须是字符串数组`)
@@ -411,10 +407,9 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
    * The core's 5-field redacted DTO (§18.4). `paths` are the strings this very
    * request named, which are exactly what an fs error would echo back.
    *
-   * W5B P2-F1: never let the redaction itself reject the handler. Every caller
-   * inherits the guard from here — the seven text-only failures
-   * (`sendTextFailure`), the coded failures (`sendRedacted`), the picker's
-   * `browse` reason and the transfer log line's masked text.
+   * W5B P2-F1: never let the redaction itself reject the handler. Every failure
+   * body on these routes (all seven `/remote/*` and `/local/*` sites included)
+   * and the picker's `browse` reason inherit the guard from here.
    */
   const redact = (error, paths = []) => {
     try {
@@ -436,8 +431,27 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
    * hintEn) and let `enrichFailure` derive `stage`/`action` from the code; the
    * core redacts the same three fields, and the two evidence fields are derived
    * here the same way.
+   *
+   * 0.6.0 Wave 7B (audit H-5): this is now the **only** failure body for the
+   * ported `/remote/*` and `/local/*` routes, not just the `/files/*` and
+   * `/transfer/*` ones. Legacy `lib/routes/files.js` sends the same 6 fields from
+   * `sendRedactedError`, so both deployment modes answer one shape; the old
+   * text-only body also let `sendJson`'s `enrichFailure` re-classify the text,
+   * which turned a local `EACCES`/`ENOENT` into the remote-runtime hint (wrong
+   * direction). An errno code is not in `ERROR_CATALOG`, so it keeps `hint:''`;
+   * only a real remote-runtime code carries that hint.
+   *
+   * W5B P2-F1: when the runtime is already disposed, `redact` degrades to its
+   * fixed code-free sentence instead of rejecting (see its comment above). This
+   * builder still sends the same 6-field shape in that window, with empty
+   * `code`/`hint`/`hintEn` and `retryable:false`.
+   *
+   * 0.6.0 Wave 7C: `extra` carries the additive fields a caller already owned
+   * before this builder existed (`replyFailure` below forwards the editor's
+   * `outcome`), so those bodies get the same redaction without a second
+   * hand-built failure shape.
    */
-  const sendRedacted = (res, status, error, paths = []) => {
+  const sendRedacted = (res, status, error, paths = [], extra = {}) => {
     const dto = redact(error, paths)
     const body = {
       ok: false,
@@ -453,25 +467,37 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
     if (stage) body.stage = stage
     const action = actionForCode(dto.code)
     if (action) body.action = action
-    return sendJson(res, status, body)
+    return sendJson(res, status, { ...body, ...extra })
   }
 
   /**
-   * F-05 (0.6.0 Wave 4B): the text-only failure body the ported `/remote/*` and
-   * `/local/*` routes have always answered — no `code`/`hint`, because the port
-   * keeps legacy's shapes and E.2's code-free 404s above stay untouched. The one
-   * difference from the pre-fix port is that the text is redacted first: an fs
-   * error echoes the absolute local path it walked, and SEC-06 (legacy
-   * `sendRedactedError`) exists to keep exactly that off the wire. `paths` are
-   * the strings this very request named, which are what the error would echo.
+   * The `/files/*` panel routes' failure body (E.2).
    *
-   * W5B P2-F1: when the runtime is already disposed, `redact` degrades to its
-   * fixed code-free sentence instead of rejecting (see its comment above); the
-   * body stays `{ok:false,error}`, so this route's shape contract holds even in
-   * the shutdown window.
+   * E.2 keeps two cases code-free: a missing file is a 404 with text only and an
+   * unknown edit session is a 404; a directory stays on the coded path. Every
+   * other failure keeps its catalog code and therefore goes through the same
+   * `sendRedacted` DTO as the rest of this package.
+   *
+   * 0.6.0 Wave 7C: the default branch used to be a bare `sendError(res, 400,
+   * error)`, which serialized the producer's raw message — `/files/open-local`
+   * could therefore answer with the local editor's spawn path (the split
+   * `editor.js` keeps that detail for diagnostics, exactly like legacy did).
+   * The directory branch echoed `error.message` for the same class of failure.
+   * Both readable halves are now masked by the core DTO, matching legacy
+   * `lib/routes/files-extra.js` after W7B (H-4). The additive `outcome` field
+   * ('' for ordinary failures, 'unknown' when an editor write may have landed)
+   * stays on the body: the client uses it to pick the wording and to avoid a
+   * blind retry.
    */
-  const sendTextFailure = (res, error, paths = []) =>
-    sendJson(res, 400, { ok: false, error: redact(error, paths).message })
+  const replyFailure = (res, error) => {
+    const code = String(error?.code || '')
+    if (code === 'file-missing') return sendPlainJson(res, 404, { ok: false, error: '文件不存在或不可读' })
+    if (code === 'edit-not-found') return sendPlainJson(res, 404, { ok: false, error: '编辑会话不存在或已结束' })
+    if (code === 'file-is-directory') {
+      return sendJson(res, 400, { ok: false, error: redact(error).message || '该路径是目录，不能当作文件打开' })
+    }
+    return sendRedacted(res, 400, error, [], { outcome: String(error?.outcome || '') })
+  }
 
   /**
    * The frozen snapshot, minus anything readable that could name this machine's
@@ -561,9 +587,11 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           })
           return sendJson(res, 200, { ok: true, ...listing })
         } catch (error) {
-          // SEC-06 (F-05): mask this machine's layout in the readable half; the
-          // response shape stays the legacy text-only one.
-          return sendTextFailure(res, error)
+          // SEC-06 (F-05): mask this machine's layout in the readable half. W7B
+          // (H-5): the body is now the same 6-field contract legacy sends, so a
+          // raw errno keeps its own code (`EACCES`) instead of being
+          // re-classified as a remote-runtime failure by `enrichFailure`.
+          return sendRedacted(res, 400, error)
         }
       }
     },
@@ -591,7 +619,7 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
             binary: read.binary
           })
         } catch (error) {
-          return sendTextFailure(res, error)
+          return sendRedacted(res, 400, error)
         }
       }
     },
@@ -606,9 +634,9 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           if (!host) throw new Error('host not found')
           // §18.3 keeps the legacy order (strip separators, then reject an empty
           // or dotted remainder) but freezes the rejection as `file-missing`,
-          // where legacy threw a codeless error. The body is unchanged anyway:
-          // this route answers the redacted text-only body, and `enrichFailure`
-          // cannot classify that Chinese message, so no code is attached.
+          // where legacy threw a codeless error. The readable message is the
+          // same in both modes; W7B (H-5) now sends the coded core DTO, so this
+          // route answers the frozen contract instead of a text-only body.
           const created = await core.files.makeDirectory({
             hostId: host.id,
             path: String(body?.path || '~'),
@@ -616,7 +644,7 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           })
           return sendJson(res, 200, { ok: true, path: created.path })
         } catch (error) {
-          return sendTextFailure(res, error)
+          return sendRedacted(res, 400, error)
         }
       }
     },
@@ -648,7 +676,7 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           }
           return sendJson(res, 200, { ok: true, kind: 'browse' })
         } catch (error) {
-          return sendTextFailure(res, error)
+          return sendRedacted(res, 400, error)
         }
       }
     },
@@ -665,9 +693,11 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           return sendJson(res, 200, { ok: true, ...listing })
         } catch (error) {
           // SEC-06 (F-05): the fs error echoes the folder it walked, so mask both
-          // the request spelling and its expanded form; the shape stays text-only.
+          // the request spelling and its expanded form. W7B (H-5): the body is
+          // the same 6-field contract legacy sends, so the errno stays the code
+          // and no remote-runtime hint is attached.
           const expanded = requested ? expandLocal(requested) : ''
-          return sendTextFailure(res, error, [requested, expanded].filter(Boolean))
+          return sendRedacted(res, 400, error, [requested, expanded].filter(Boolean))
         }
       }
     },
@@ -750,8 +780,9 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           return sendJson(res, 200, { ok: true, path: target })
         } catch (error) {
           // SEC-06 (F-05): EEXIST/EACCES messages echo the absolute folder they
-          // tried to create; keep the errno reason, mask the path.
-          return sendTextFailure(res, error, target ? [target] : [])
+          // tried to create; keep the errno reason, mask the path. W7B (H-5):
+          // same 6-field body as legacy, with the real errno as its code.
+          return sendRedacted(res, 400, error, target ? [target] : [])
         }
       }
     },
@@ -963,8 +994,12 @@ export function createFilesRoutes({ core, editor, transfer, ctx, log = () => {} 
           const result = await editor.stop(String(body?.editId || ''))
           return sendJson(res, 200, { ok: true, stopped: true, ...result })
         } catch (error) {
-          // A malformed JSON body is a request error, not an editor failure.
-          if (error instanceof SyntaxError) return sendError(res, 400, error)
+          // A malformed JSON body is a request error, not an editor failure. It
+          // still goes through the same redacted body (Wave 7C): a V8 JSON error
+          // message does not spell local layout today, but this is the one other
+          // outlet that used to bypass the core DTO, and legacy sends it through
+          // `sendRedactedError` for the same reason.
+          if (error instanceof SyntaxError) return sendRedacted(res, 400, error)
           return replyFailure(res, error)
         }
       }

@@ -62,12 +62,18 @@ export const PACKAGES = [
   {
     name: 'terminal',
     dir: 'packages/terminal',
-    entries: ['http-routes.js']
+    // `util.js` is vendored for the same reason as in host-core: the package
+    // needs the redaction helpers (`redactText`/`REDACTED_PATH`) for its Host log
+    // sink (H-2), and the root `lib/` may not be imported at runtime.
+    entries: ['http-routes.js', 'util.js']
   },
   {
     name: 'files',
     dir: 'packages/files',
-    entries: ['errors.js', 'http-routes.js']
+    // `util.js` is vendored for the same reason as in host-core: the package
+    // needs the redaction helpers (`redactText`/`REDACTED_PATH`) for its Host log
+    // sink (H-2), and the root `lib/` may not be imported at runtime.
+    entries: ['errors.js', 'http-routes.js', 'util.js']
   }
 ]
 

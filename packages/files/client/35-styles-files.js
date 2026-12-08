@@ -1,6 +1,6 @@
 // part: 35-styles-files -- file preview toolbar / edit bar / conflict box CSS (38 verbatim)
 // 文件预览工具栏、本机编辑状态栏、冲突盒与 notice 的样式。CSS 文本逐字来自
-// 聚合 lib/client/38-styles-files.js（L8-69 一个字符不改）；声明行按 S4 规格
+// 聚合 38-styles-files.js（L8-69 一个字符不改）；声明行按 S4 规格
 // 改名 FILES_EXTRA_CSS → CSS_FILES，删掉末尾 addCss(FILES_EXTRA_CSS, …) 调用。
 // ---- verbatim copy below ----
     const CSS_FILES = `

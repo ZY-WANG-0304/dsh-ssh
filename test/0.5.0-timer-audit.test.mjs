@@ -268,11 +268,11 @@ test('the reviewed one-shot/flash timers still sit on their whitelisted lines', 
   // exemption instead of silently inheriting it, and so a cleaned-up timer cannot
   // leave an unused exemption behind.
   const anchors = [
-    ['lib/client/56-import-dialog.js', 722, /^\s*setTimeout\(\(\) => \{$/u],
+    ['lib/client/56-import-dialog.js', 751, /^\s*setTimeout\(\(\) => \{$/u],
     ['lib/client/71-quick-connect.js', 808, /^\s*window\.setTimeout\(\(\) => \{$/u],
     ['lib/client/71-quick-connect.js', 924, /^\s*window\.setTimeout\(\(\) => \{$/u],
-    ['lib/client/35-ui-primitives.js', 841, /^\s*window\.setTimeout\(\(\) => setCopied\(false\), 1500\)$/u],
-    ['packages/files/client/15-atoms.js', 444, /^\s*window\.setTimeout\(\(\) => setCopied\(false\), 1500\)$/u]
+    ['lib/client/35-ui-primitives.js', 937, /^\s*window\.setTimeout\(\(\) => setCopied\(false\), 1500\)$/u],
+    ['packages/files/client/15-atoms.js', 469, /^\s*window\.setTimeout\(\(\) => setCopied\(false\), 1500\)$/u]
   ]
   for (const [file, line, pattern] of anchors) {
     const lines = readFileSync(join(repoRoot, file), 'utf8').split('\n')

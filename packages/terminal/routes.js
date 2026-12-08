@@ -23,7 +23,7 @@
 // disconnected request (`req` 'close') aborts the manager waiter and clears its
 // timer, so a crashed page cannot leave a 15 s timer behind.
 //
-// This is a faithful port of `lib/routes/terminal.js` with two deliberate
+// This is a faithful port of `lib/routes/terminal.js` with three deliberate
 // differences (see `docs/core-service-contract.md` §17.2):
 // 1. The HTTP helpers come from the neutral `lib/http-routes.js`, never from
 //    `lib/routes/support.js` (which would drag native/local/targets/SSH/route
@@ -31,6 +31,13 @@
 // 2. `terminal.list(hostId)` is async in the ported manager (it validates the
 //    device through Core), so the list handler awaits it. Everything else is
 //    1:1 with the legacy module.
+// 3. Failure bodies are masked through the injected `redact` callback (0.6.0
+//    Wave 7C, W7B H-4 residue). An ssh connection failure can name this
+//    machine's private key path, and this module is the last stop before the
+//    HTTP body reaches the page and the user's clipboard. The package entry
+//    passes its vendored `lib/util.js` `redactText` wrapper; the option defaults
+//    to the identity function so a bare route table (tests, direct splice)
+//    answers exactly as before.
 
 import { readBody, sendError, sendJson } from './vendor/http-routes.js'
 
@@ -51,6 +58,52 @@ function codedError(code, message) {
   const error = new Error(message)
   error.code = code
   return error
+}
+
+/** One useful line from any thrown value, never a stack. */
+function errorText(error) {
+  if (error instanceof Error) return error.message || String(error)
+  if (typeof error === 'string') return error
+  return String(error ?? '')
+}
+
+/**
+ * Mask one string through the injected redactor; identity when none was given
+ * (or when the redactor throws: a failure body must never become a second,
+ * different failure). The package entry always injects its vendored `redactText`
+ * wrapper, which never throws.
+ */
+function maskText(redact, value) {
+  const text = String(value ?? '')
+  if (typeof redact !== 'function') return text
+  try {
+    const masked = redact(text)
+    return typeof masked === 'string' ? masked : text
+  } catch {
+    return text
+  }
+}
+
+/**
+ * The redacted failure handed to `sendError`: the same readable fields as the
+ * split core's `core.files.redactError` DTO (§18.4) plus the producer's
+ * `stage`/`action` evidence, each masked before it can reach the body.
+ *
+ * `sendError` re-derives `code`/`hint` from the object exactly as it does for a
+ * raw error, so the wire shape and the error catalog hints do not change; only
+ * the producer's own text is masked. With the default identity redactor the
+ * resulting body is byte-identical to the pre-Wave-7C one.
+ */
+function redactedFailure(error, redact) {
+  return {
+    code: error?.code,
+    message: maskText(redact, errorText(error)),
+    hint: maskText(redact, error?.hint || ''),
+    hintEn: maskText(redact, error?.hintEn || ''),
+    retryable: error?.retryable,
+    stage: error?.stage,
+    action: error?.action
+  }
 }
 
 function methodNotAllowed(res) {
@@ -112,9 +165,10 @@ function inputDataValue(raw) {
 /**
  * @param {object} options
  * @param {object} options.terminal  TerminalManager instance (required)
+ * @param {Function} [options.redact]  text -> masked text (injected by the package entry)
  * @returns {Array<{kind: 'exact', path: string, methods: string[], handler: Function}>}
  */
-export function createTerminalRoutes({ terminal } = {}) {
+export function createTerminalRoutes({ terminal, redact = null } = {}) {
   if (!terminal || typeof terminal.open !== 'function' || typeof terminal.read !== 'function') {
     throw new Error('dsh-ssh-remote: expected a TerminalManager for the terminal routes')
   }
@@ -123,7 +177,9 @@ export function createTerminalRoutes({ terminal } = {}) {
     try {
       return await run(req, res)
     } catch (error) {
-      return sendError(res, statusForError(name, error), error)
+      // The status still reads the producer's code; only the readable text is
+      // masked. `redactedFailure` never throws, and neither does `sendError`.
+      return sendError(res, statusForError(name, error), redactedFailure(error, redact))
     }
   }
 

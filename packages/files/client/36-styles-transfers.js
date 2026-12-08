@@ -1,6 +1,6 @@
 // part: 36-styles-transfers -- transfer queue CSS (39 verbatim)
 // 传输队列行卡、进度条、meta 行的样式。CSS 文本逐字来自聚合
-// lib/client/39-styles-transfers.js（L10-100 一个字符不改）；声明行按 S4 规格
+// 39-styles-transfers.js（L10-100 一个字符不改）；声明行按 S4 规格
 // 改名 TRANSFERS_CSS → CSS_TRANSFERS，删掉末尾 addCss(TRANSFERS_CSS, …) 调用。
 // ---- verbatim copy below ----
     const CSS_TRANSFERS = `

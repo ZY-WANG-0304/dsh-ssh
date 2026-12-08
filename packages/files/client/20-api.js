@@ -1,6 +1,6 @@
 // part: 20-api -- apiPath + filesFetchJson (own 15s timeout, external abort relay)
     // ── wire helpers ───────────────────────────────────────────────────────
-    // `apiPath` is copied unchanged from lib/client/20-api.js: the Host serves
+    // `apiPath` is copied unchanged from the aggregate 20-api.js: the Host serves
     // plugin routes under `/api` when the client runs from the `dsh-app:`
     // protocol, and at the bare path in a browser tab.
     function apiPath(path) {

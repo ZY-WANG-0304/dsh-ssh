@@ -8,7 +8,7 @@
     // Colours stay on --dsw-alias-* tokens so dark/light follow the host.
     //
     // The split package owns its stylesheet: `addTerminalCss` is a local writer
-    // (never lib/client/30-styles.js's `addCss`, which belongs to the aggregate
+    // (never the aggregate 30-styles.js's `addCss`, which belongs to the aggregate
     // client). It records the text in a module-local list and, when the document
     // has a <head>, appends one <style> node; the disposer removes exactly that
     // list entry and that node.

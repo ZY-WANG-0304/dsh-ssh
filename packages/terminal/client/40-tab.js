@@ -1,6 +1,6 @@
 // part: 40-tab -- terminal tab type, addresses and titles, open entry, close handler
     // ── terminal tab (spec D.4) ─────────────────────────────────────────────
-    // Verbatim port of lib/client/61-terminal-tab.js into the split package,
+    // Verbatim port of the aggregate 61-terminal-tab.js into the split package,
     // with ONLY these documented seam differences (this package must not read
     // the aggregate client's module scope):
     //
@@ -44,6 +44,16 @@
     // apply(): 40 tries x 250 ms, like the files tab registration.
     const TERMINAL_TAB_RETRY_MS = 250
     const TERMINAL_TAB_ATTEMPTS = 40
+    // Waiting for the registry to *appear* and a *thrown* registration are two
+    // different failures. A throw usually means a transient hiccup (the registry
+    // is still warming up, or a slot service is momentarily busy), so retry it a
+    // bounded number of times with growing backoff before falling back to the
+    // old "terminal tab missing until a reload" end state. Unbounded retries are
+    // forbidden (AGENTS §11); the 2 extra attempts ride the one tracked `timer`
+    // slot that clearTimer()/uninstall() always clears. Keep this identical to
+    // the aggregate `61-terminal-tab.js` (parity gate in
+    // test/0.6.0-w7c-split-client-parity.test.mjs).
+    const TERMINAL_TAB_REGISTER_RETRIES = 2
 
     // Assigned by 90-apply; null until then, so every reader stays optional.
     let terminalRuntimeCtx = null
@@ -308,7 +318,10 @@
     /**
      * D.4 registration: tab type + body/title slots + the close handler. The
      * registry is owned by the sidebar-right plugin, so both lookups retry for
-     * ~10 s; returns an uninstall closure for 90-apply's effect chain.
+     * ~10 s; a throw from the registry additionally gets a small, bounded retry
+     * (2 x backoff, same as the aggregate 61-terminal-tab.js — keep
+     * both copies in sync). Returns an uninstall closure for 90-apply's effect
+     * chain.
      */
     function registerTerminalTabs(ctx) {
       let disposed = false
@@ -331,11 +344,30 @@
           try { dispose() } catch { /* already disposed */ }
         }
       }
-      const schedule = () => {
+      const schedule = (delayMs = TERMINAL_TAB_RETRY_MS) => {
         if (disposed || timer) return
+        timer = setTimeout(attempt, delayMs)
+      }
+      // Waiting for the registry to appear keeps its own ~10 s budget (the
+      // existing 40 x 250 ms chain).
+      const scheduleAvailabilityRetry = () => {
         attempts += 1
-        if (attempts >= TERMINAL_TAB_ATTEMPTS) return
-        timer = setTimeout(attempt, TERMINAL_TAB_RETRY_MS)
+        if (attempts < TERMINAL_TAB_ATTEMPTS) schedule()
+      }
+      // A throw is retried a small, finite number of times. registerFailures
+      // counts throws only, so it cannot extend or shorten the availability wait;
+      // the backoff grows with each failure (250 ms, then 500 ms).
+      let registerFailures = 0
+      const retryRegistration = (error) => {
+        registerFailures += 1
+        if (registerFailures > TERMINAL_TAB_REGISTER_RETRIES) {
+          // Retries exhausted; the visible end state is the same as before the
+          // fix (one warning, no terminal tab until the page reloads), but it is
+          // only reached after the bounded retries, not on the first hiccup.
+          console.warn('[dsh-ssh-remote] terminal tab registration failed', error)
+          return
+        }
+        schedule(TERMINAL_TAB_RETRY_MS * registerFailures)
       }
 
       const registerClose = () => {
@@ -363,9 +395,10 @@
           let slots = null
           try { slots = ctx.get('slots') } catch { slots = null }
           if (!tabTypes || typeof tabTypes.register !== 'function' || !slots || typeof slots.register !== 'function' || typeof slots.inject !== 'function') {
-            schedule()
+            scheduleAvailabilityRetry()
             return
           }
+          const mark = disposers.length
           try {
             const dispose = tabTypes.register({
               id: TERMINAL_TAB_ID,
@@ -391,12 +424,18 @@
             if (typeof titleDispose === 'function') disposers.push(titleDispose)
             tabTypesReady = true
           } catch (error) {
-            console.warn('[dsh-ssh-remote] terminal tab registration failed', error)
+            // Undo whatever part of the registration completed (for example the
+            // tab type registered but a slot injection threw) so the retry starts
+            // from a clean registry instead of colliding with a duplicate kind.
+            for (const dispose of disposers.splice(mark)) {
+              try { dispose() } catch { /* already gone */ }
+            }
+            retryRegistration(error)
             return
           }
         }
         if (!closeReady) registerClose()
-        if (!closeReady) schedule()
+        if (!closeReady) scheduleAvailabilityRetry()
       }
 
       attempt()

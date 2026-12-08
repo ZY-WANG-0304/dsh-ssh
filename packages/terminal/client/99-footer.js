@@ -1,5 +1,5 @@
 // part: 99-footer -- loader epilogue
-    // Same epilogue shape as lib/client/99-footer.js: the loader reads `name`,
+    // Same epilogue shape as the aggregate 99-footer.js: the loader reads `name`,
     // `inject` and `apply` off the module exports. `open`/`parseAddress`/
     // `address` are the tab opener and its address codec; `t` and
     // `writeClipboard` are the package's own locale and clipboard helpers, so a

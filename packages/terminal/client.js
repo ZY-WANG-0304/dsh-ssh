@@ -13,7 +13,7 @@ const PACKAGE_NAME = '@looooong/dsh-ssh-terminal'
 function loadDshPrimitives(load) {
 try {
 const ui = load('@deepseek-ai/dsh-client-ui-primitives')
-if (!ui || typeof ui.Button !== 'function' || typeof ui.Input !== 'function' || typeof ui.Modal !== 'function') return null
+if (!ui || ui.Button == null || ui.Input == null || ui.Modal == null) return null
 return ui
 } catch (error) {
 return null
@@ -112,7 +112,9 @@ function t(key, vars) {
 const dict = TERMINAL_DICT[LANG] || TERMINAL_DICT.en
 let text = dict[key] ?? TERMINAL_DICT.en[key] ?? key
 if (vars) {
-for (const [name, value] of Object.entries(vars)) text = text.replaceAll(`{${name}}`, String(value))
+for (const [name, value] of Object.entries(vars)) {
+text = text.replaceAll(`{${name}}`, () => String(value))
+}
 }
 return text
 }
@@ -275,6 +277,7 @@ const TERMINAL_OPEN_RETRY_MS = 120
 const TERMINAL_OPEN_ATTEMPTS = 12
 const TERMINAL_TAB_RETRY_MS = 250
 const TERMINAL_TAB_ATTEMPTS = 40
+const TERMINAL_TAB_REGISTER_RETRIES = 2
 
 let terminalRuntimeCtx = null
 const terminalTitleCache = new Map()
@@ -521,7 +524,10 @@ return true
 /**
 * D.4 registration: tab type + body/title slots + the close handler. The
 * registry is owned by the sidebar-right plugin, so both lookups retry for
-* ~10 s; returns an uninstall closure for 90-apply's effect chain.
+* ~10 s; a throw from the registry additionally gets a small, bounded retry
+* (2 x backoff, same as the aggregate 61-terminal-tab.js — keep
+* both copies in sync). Returns an uninstall closure for 90-apply's effect
+* chain.
 */
 function registerTerminalTabs(ctx) {
 let disposed = false
@@ -544,11 +550,22 @@ for (const dispose of disposers.splice(0)) {
 try { dispose() } catch { /* already disposed */ }
 }
 }
-const schedule = () => {
+const schedule = (delayMs = TERMINAL_TAB_RETRY_MS) => {
 if (disposed || timer) return
+timer = setTimeout(attempt, delayMs)
+}
+const scheduleAvailabilityRetry = () => {
 attempts += 1
-if (attempts >= TERMINAL_TAB_ATTEMPTS) return
-timer = setTimeout(attempt, TERMINAL_TAB_RETRY_MS)
+if (attempts < TERMINAL_TAB_ATTEMPTS) schedule()
+}
+let registerFailures = 0
+const retryRegistration = (error) => {
+registerFailures += 1
+if (registerFailures > TERMINAL_TAB_REGISTER_RETRIES) {
+console.warn('[dsh-ssh-remote] terminal tab registration failed', error)
+return
+}
+schedule(TERMINAL_TAB_RETRY_MS * registerFailures)
 }
 
 const registerClose = () => {
@@ -574,9 +591,10 @@ try { tabTypes = ctx.get('sidebarRightTabs') } catch { tabTypes = null }
 let slots = null
 try { slots = ctx.get('slots') } catch { slots = null }
 if (!tabTypes || typeof tabTypes.register !== 'function' || !slots || typeof slots.register !== 'function' || typeof slots.inject !== 'function') {
-schedule()
+scheduleAvailabilityRetry()
 return
 }
+const mark = disposers.length
 try {
 const dispose = tabTypes.register({
 id: TERMINAL_TAB_ID,
@@ -600,12 +618,15 @@ key: TERMINAL_TAB_ID
 if (typeof titleDispose === 'function') disposers.push(titleDispose)
 tabTypesReady = true
 } catch (error) {
-console.warn('[dsh-ssh-remote] terminal tab registration failed', error)
+for (const dispose of disposers.splice(mark)) {
+try { dispose() } catch { /* already gone */ }
+}
+retryRegistration(error)
 return
 }
 }
 if (!closeReady) registerClose()
-if (!closeReady) schedule()
+if (!closeReady) scheduleAvailabilityRetry()
 }
 
 attempt()
@@ -902,10 +923,21 @@ return false
 }
 }
 
+/**
+* Does this poller belong to a foreground tab? Deliberately ignores
+* `terminalPollState.paused`: terminalApplyPageVisibility snapshots it while
+* pausing, and the pause itself must not change the answer (w7a F-02 — asking
+* terminalPollerForeground() after setting `paused` always returned false and
+* turned the D.5 resume catch-up into dead code).
+*/
+function terminalPollerWantsForeground(poller) {
+if (!poller || !poller.active) return false
+return [...poller.subscribers].some((subscriber) => subscriber.visible)
+}
+
 function terminalPollerForeground(poller) {
 if (!poller || terminalPollState.paused) return false
-if (!poller.active) return false
-return [...poller.subscribers].some((subscriber) => subscriber.visible)
+return terminalPollerWantsForeground(poller)
 }
 
 function terminalPollerStatus(poller) {
@@ -992,7 +1024,7 @@ terminalPollState.paused = Boolean(hidden)
 if (hidden) {
 for (const poller of terminalPollers.values()) {
 if (!poller.active) continue
-poller.pausedForeground = terminalPollerForeground(poller)
+poller.pausedForeground = terminalPollerWantsForeground(poller)
 terminalCancelTimer(poller)
 poller.waiting = false
 if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
@@ -1081,6 +1113,7 @@ poller.subscribers.delete(delegate)
 poller.active = poller.subscribers.size > 0
 if (poller.active) return
 if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
+if (poller.slot) terminalReleaseSlot(poller)
 terminalCancelTimer(poller)
 poller.waiting = false
 terminalPollers.delete(poller.sessionId)

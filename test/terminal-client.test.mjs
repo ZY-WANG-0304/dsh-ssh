@@ -309,12 +309,20 @@ test('the poller subscriber set is iterated as a Set, never with an Array-only m
   // `terminalCreatePoller` stores `subscribers: new Set()`. Calling `.some()` on
   // that Set threw `TypeError: poller.subscribers.some is not a function` on the
   // very first attach, so no terminal ever got a long poll. Pin both halves: the
-  // container stays a Set and the foreground check spreads it first.
+  // container stays a Set and the foreground check spreads it first. w7b moved the
+  // spread into the pause-independent predicate (terminalPollerWantsForeground),
+  // so it survives in exactly one place.
   assert.match(VIEW, /subscribers: new Set\(\)/u)
   assert.equal(VIEW.includes('subscribers.some('), false, 'Set.prototype.some does not exist: spread the Set before .some()')
+  const wants = extractFunction(VIEW, 'terminalPollerWantsForeground')
+  assert.match(wants, /\[\.\.\.poller\.subscribers\]\.some\(/u)
+  // The page pause gate stays in terminalPollerForeground, not in the predicate.
   const foreground = extractFunction(VIEW, 'terminalPollerForeground')
-  assert.match(foreground, /\[\.\.\.poller\.subscribers\]\.some\(/u)
+  assert.match(foreground, /terminalPollState\.paused/u)
+  assert.match(foreground, /terminalPollerWantsForeground\(poller\)/u)
   // The built bundle is the thing that ships, so it must carry the same shape.
+  // (The bundle is rebuilt by root; until then it still carries the pre-w7b
+  // inlined spread, which satisfies this whole-file check as well.)
   const bundle = readFileSync(join(here, '..', 'lib', 'client.js'), 'utf8')
   assert.equal(bundle.includes('subscribers.some('), false, 'the built bundle must carry the spread, not the bare Set call')
   assert.match(bundle, /\[\.\.\.poller\.subscribers\]\.some\(/u)
@@ -343,10 +351,19 @@ test('a 404 restore shows the closed bar and reopens only on the action', () => 
   assert.match(reopen, /void createSession\(\)/u)
 })
 
-test('page visibility pauses the loop and the resume path catches up', () => {
+test('page visibility pauses the loop and the resume path catches up from a snapshot', () => {
   assert.match(VIEW, /document\.addEventListener\('visibilitychange', terminalPollState\.onVisibility\)/u)
-  assert.match(VIEW, /poller\.pausedForeground = terminalPollerForeground\(poller\)/u)
+  // w7b F-02: the remembered foreground state must be computed with a predicate
+  // that ignores the page pause. Asking terminalPollerForeground() after setting
+  // `paused` always returned false, so the resume branch below was dead code.
+  // The behaviour is pinned per scheduler copy in
+  // test/0.6.0-w7a-terminal-visibility.test.mjs; this static half keeps the shape.
+  const wants = extractFunction(VIEW, 'terminalPollerWantsForeground')
+  assert.match(wants, /subscriber\.visible/u)
+  assert.equal(wants.includes('terminalPollState.paused'), false, 'the page pause must not change the remembered foreground state')
+  assert.match(VIEW, /poller\.pausedForeground = terminalPollerWantsForeground\(poller\)/u)
   assert.match(VIEW, /if \(poller\.pausedForeground\) poller\.reconcilePending = true/u)
+  assert.match(VIEW, /if \(poller\.reconcilePending\) \{\n {8}poller\.reconcilePending = false\n {8}void terminalReconcile\(poller\)/u)
   assert.match(VIEW, /try \{ poller\.inFlight\.abort\(\) \} catch/u)
 })
 
@@ -367,6 +384,10 @@ test('unmount clears timers, observers and the terminal, and leaves the session 
   assert.match(detach, /poller\.subscribers\.delete\(delegate\)/u)
   assert.match(detach, /terminalPollers\.delete\(poller\.sessionId\)/u)
   assert.match(detach, /terminalMaybeUninstallPolling\(\)/u)
+  // w7b F-04: detach releases the global polling slot like the forget path does;
+  // terminalReleaseSlot() clears `slot`, so the aborted read's late release is a
+  // no-op instead of decrementing a remounted poller's slot.
+  assert.match(detach, /if \(poller\.slot\) terminalReleaseSlot\(poller\)/u)
 })
 
 test('the tab body reads the sidebar tab record for address and visibility', () => {

@@ -7,8 +7,8 @@
 //     because 45-device-ops rewrites「目标连不上」into「跳板「名」的问题」from
 //     exactly those three fields (and rethrows them from the route dialog). The
 //     copy is optional and whitelisted: no `cause`, no `stack`, no arbitrary Host
-//     field, and a plain failure still has the old `code/reason/hint/retryable`
-//     shape;
+//     field, and a plain failure keeps the old `code/reason/hint/retryable`
+//     shape plus the spec T `stage`/`action` evidence added in W7C-02;
 //   * the HostPicker meta line names ssh-agent devices honestly instead of
 //     calling every non-key device「密码」;
 //   * the new/edit-device dialog offers the third auth choice that 67's
@@ -147,6 +147,12 @@ test('api() 的失败形状没变：code / reason / hint / retryable 照旧', ()
   assert.match(API, /if \(typeof isEnglishUi === 'function'\) return isEnglishUi\(\)/u)
   assert.doesNotMatch(API_FN, /document\.documentElement\.lang/u, 'the failure shape must not branch on the host page')
   assert.match(API_FN, /failure\.retryable = data\?\.retryable/u)
+  // 0.6.0 W7C-02: spec T evidence (`stage`/`action`) is copied too. The Host
+  // sends both on every catalogued failure and the panel error rows render
+  //「阶段 + 下一步」, so leaving them off the failure made that whole surface
+  // dead code. They are bounded plain strings (specTField), nothing else.
+  assert.match(API_FN, /failure\.stage = specTField\(data\?\.stage\)/u)
+  assert.match(API_FN, /failure\.action = specTField\(data\?\.action\)/u)
   // The whitelist is complete: nothing else is copied onto the failure.
   // `rawMessage` is the one addition (0.6.0 W5): the message may be rewritten
   // into English for an English UI, so the sentence the Host actually sent is
@@ -154,7 +160,7 @@ test('api() 的失败形状没变：code / reason / hint / retryable 照旧', ()
   const assigned = [...API_FN.matchAll(/failure\.([A-Za-z_$][\w$]*)\s*=/gu)].map((match) => match[1])
   assert.deepEqual(
     [...new Set(assigned)].sort(),
-    ['causeCode', 'code', 'hint', 'hop', 'hopDevice', 'rawMessage', 'reason', 'retryable'],
+    ['action', 'causeCode', 'code', 'hint', 'hop', 'hopDevice', 'rawMessage', 'reason', 'retryable', 'stage'],
     'api() copies only the documented failure fields'
   )
 })

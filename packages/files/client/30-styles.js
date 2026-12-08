@@ -1,7 +1,7 @@
 // part: 30-styles -- files stylesheet writer + installFilesStyles() (S4 real CSS)
     // ── files stylesheet ───────────────────────────────────────────────────
     // The split package owns its stylesheet: `addFilesCss` is a local writer
-    // (never lib/client/30-styles.js's `addCss`, which belongs to the aggregate
+    // (never the aggregate 30-styles.js's `addCss`, which belongs to the aggregate
     // client). It creates one <style data-dsh-ssh-css="dsh-ssh-files"> node,
     // removes a stale node for the same id before appending (a bundle re-apply on
     // reload must not stack a second copy), records the text in a module-local

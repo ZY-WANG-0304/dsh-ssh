@@ -102,6 +102,34 @@ function fakeSecrets({ initial = new Map(), reads = null, backend = 'windows' } 
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/**
+ * Wait until `writes.length >= expected`, polling with a bounded timeout instead of
+ * betting on a fixed sleep.
+ *
+ * ST-03 used `await sleep(60)` to wait for the saveSoon(10) chain:
+ * `setTimeout -> save() -> reconcileExternalWrite() -> snapshot -> onWrite -> write`.
+ * A full-suite run (190 test files in parallel) measured this test at 1544ms and the
+ * counter sometimes still read 1 when the fixed window expired — a timing flake, not
+ * a debounce regression. Polling keeps the exact same assertion (a burst coalesces
+ * into one write) without fixing the window length; the timeout is bounded and only
+ * fires when the write genuinely never arrives, with the observed count in the message.
+ */
+async function waitForWriteCount(writes, expected, label, timeoutMs = 5000) {
+  const startedAt = Date.now()
+  while (writes.length < expected) {
+    const elapsed = Date.now() - startedAt
+    if (elapsed >= timeoutMs) {
+      assert.fail(
+        `${label}: no write observed within ${timeoutMs}ms (writes.length=${writes.length}, waited ${elapsed}ms). ` +
+          'The debounce chain (timer -> save -> reconcile -> write) must commit to disk in bounded time; ' +
+          'if this fires under a full-suite run, the write chain simply takes longer than the old fixed 60ms window.'
+      )
+    }
+    await sleep(10)
+  }
+  return Date.now() - startedAt
+}
+
 // ---------------------------------------------------------------------------
 // ST-01: 凭据读取不阻塞启动，按需读取一次，失败可重试
 // ---------------------------------------------------------------------------
@@ -280,14 +308,18 @@ test('a batch and a debounce window each cost one state write (ST-03)', async (t
   store.saveSoon(10)
   store.saveSoon(10)
   store.saveSoon(10)
-  await sleep(60)
-  assert.equal(writes.length, 2, 'a burst coalesces into one debounced write')
+  // Poll for the debounced write instead of a fixed sleep(60): under load the
+  // write chain can legitimately outlast 60ms (see waitForWriteCount). A pending
+  // debounce would be flushed below, so a bug that writes twice cannot hide.
+  const burstWaitMs = await waitForWriteCount(writes, 2, 'a burst of saveSoon(10) calls must coalesce into one debounced write')
+  await store.flushSave()
+  assert.equal(writes.length, 2, `a burst coalesces into one debounced write (settled after ${burstWaitMs}ms)`)
 
   // An explicit save flushes a pending debounce instead of writing twice.
   store.saveSoon(10)
   await store.save()
-  await sleep(60)
-  assert.equal(writes.length, 3)
+  await store.flushSave()
+  assert.equal(writes.length, 3, 'an explicit save flushes the pending debounce instead of writing twice')
   await store.dispose()
 })
 

@@ -1,6 +1,6 @@
 // part: 84-remote-files -- remote files tab + preview + local editor bridge (84 verbatim, minus one duplicate let)
 // 远程文件 tab / 文件预览工具栏 / 本机编辑器桥接。逐字来自聚合
-// lib/client/84-remote-files.js，**唯一改动**：删掉源文件 L13 的
+// 84-remote-files.js，**唯一改动**：删掉源文件 L13 的
 // `let remoteFilesTabReady = false` —— 这个模块级变量已由 00-header.js 声明，
 // 同一 factory 里重复 `let` 会整包 SyntaxError（S4 规格 §0 的唯一撞名）。
 // 其余每一行（含顶部 Object.assign(DICT.zh/en, ...) 全部 key）原样保留。

@@ -17,7 +17,7 @@
     //     GET snapshot before long polling again
     //
     // ── split-package seam (M2) ────────────────────────────────────────────
-    // Verbatim port of lib/client/63-terminal-view.js into this package, with
+    // Verbatim port of the aggregate 63-terminal-view.js into this package, with
     // ONLY these documented differences (every part concatenates into ONE
     // factory closure, so nothing may be declared twice):
     //
@@ -368,12 +368,23 @@
     }
 
     // ── poll scheduler ──────────────────────────────────────────────────────
-    function terminalPollerForeground(poller) {
-      if (!poller || terminalPollState.paused) return false
-      if (!poller.active) return false
+    /**
+     * Does this poller belong to a foreground tab? Deliberately ignores
+     * `terminalPollState.paused`: terminalApplyPageVisibility snapshots it while
+     * pausing, and the pause itself must not change the answer (w7a F-02 — asking
+     * terminalPollerForeground() after setting `paused` always returned false and
+     * turned the D.5 resume catch-up into dead code).
+     */
+    function terminalPollerWantsForeground(poller) {
+      if (!poller || !poller.active) return false
       // `subscribers` is a Set (see terminalCreatePoller), so spread it before
       // the Array check. `Set.prototype.some` does not exist.
       return [...poller.subscribers].some((subscriber) => subscriber.visible)
+    }
+
+    function terminalPollerForeground(poller) {
+      if (!poller || terminalPollState.paused) return false
+      return terminalPollerWantsForeground(poller)
     }
 
     function terminalPollerStatus(poller) {
@@ -462,7 +473,11 @@
       if (hidden) {
         for (const poller of terminalPollers.values()) {
           if (!poller.active) continue
-          poller.pausedForeground = terminalPollerForeground(poller)
+          // w7a F-02: snapshot the foreground state with the pause-independent
+          // predicate. Asking terminalPollerForeground() here would always see
+          // `paused = true` and remember false, so the resume branch below could
+          // never reconcile.
+          poller.pausedForeground = terminalPollerWantsForeground(poller)
           terminalCancelTimer(poller)
           poller.waiting = false
           if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
@@ -557,6 +572,12 @@
       poller.active = poller.subscribers.size > 0
       if (poller.active) return
       if (poller.inFlight) { try { poller.inFlight.abort() } catch { /* already aborted */ } }
+      // w7a F-04: release this poller's global slot here, like the forget path
+      // does. The aborted read's own release lands later and is a no-op because
+      // terminalReleaseSlot() clears `slot`; waiting for it would let
+      // terminalMaybeUninstallPolling() zero the ledger first, after which the
+      // late release would decrement a slot a remounted poller now owns.
+      if (poller.slot) terminalReleaseSlot(poller)
       terminalCancelTimer(poller)
       poller.waiting = false
       // The last view of a session dropped the poller: a remount re-fetches a

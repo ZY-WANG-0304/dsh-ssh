@@ -12,13 +12,21 @@
 //      `codedError(..., ${errorText(error)})`、`log(..., ${errorText(error)})`、
 //      `error: errorText(error)` 这类赋值——要求 `error` 经过 `redactText` /
 //      `failureMessage` / `sendRedactedError` 处理，或本身是静态字面量/请求回显；
-//   3. 本轮写作用域之外的模块（metrics / route-routes / known-hosts / forwards /
-//      terminal / files-extra）里已知的原始透传点进 `EXEMPT`：每条豁免都写明
-//      原因和能匹配到的代码片段，**而且是双向 ratchet**——修掉一处泄漏却没删对应
-//      豁免条目同样会红，避免豁免表越积越松。
+//   3. Wave 4B left 25 known raw sites in this table as reviewed exemptions.
+//      **0.6.0 W7B (H-4) closed all of them** through the existing masking
+//      channels (`sendRedactedError`, the support.js `redactError` DTO,
+//      `redactText`), and their dynamic failure behaviour is pinned by
+//      `test/0.6.0-w7a-exempt-sinks.test.mjs`. The table is empty now and the
+//      budget is pinned at zero: a new raw sink is red immediately, and an
+//      exemption may only come back through a reviewed decision that also
+//      raises the budget. The table mechanics (exact statement + occurrence
+//      count, both-direction ratchet) are still exercised by the ratchet test
+//      below on a synthetic fixture, so they cannot rot while the live table is
+//      empty.
 //
 // 于是「新增路由默认被测」：新模块会被自动拉进扫描（不在豁免表里就必须干净），
-// 既有模块新增的失败分支也自动纳入；只有明确登记过的旧残留可以存在。
+// 既有模块新增的失败分支也自动纳入。豁免表在 W7B 之后为空，新增残留只能通过一次
+// 评审过的豁免决定重新进表（并同步抬高下面的 budget pin）。
 //
 // 0.6.0 Wave 4B F-08（门禁检测盲区）：审计用本文件自己的检测函数做探针，实测
 // 三种写法会漏检，而它们都是路由里最常见的正确/错误形状：
@@ -315,125 +323,18 @@ function scanModule(relative, source) {
 /**
  * Known raw sites outside this wave's write scope.
  *
- * Each entry pins ONE exact statement (whitespace-normalized, whole-line) and
- * the exact number of times that statement may appear in the file. The old
- * exemption matched `finding.text.includes(match)` with only a lower bound, so a
- * NEW unredacted sink that happened to contain an exempt substring stayed green
- * (w5a-testmut M179: a second `return sendError(res, 400, error)` in
- * `lib/routes/metrics.js` passed). Now the statement text and the occurrence
- * count are the identity: a new matching line makes the count wrong, and a
- * differently-worded wrapper is simply not exempt. Fixing a site without
- * deleting/updating its entry is still red (the ratchet must not rot).
+ * Wave 4B pinned the last 25 raw outlets here after an audit called them
+ * "known acceptable". Wave 7B (H-4) fixed every one of them: the table below is
+ * now empty, and the exemption budget below is pinned at zero. Re-adding an
+ * entry means re-introducing a reviewed exemption, which also has to raise the
+ * budget — never a make-it-green edit.
+ *
+ * The historical entry shape is kept for the synthetic ratchet test: ONE exact
+ * statement (whitespace-normalized, whole-line) plus the exact number of times
+ * it may appear. A new unredacted sink with the same text trips the count, and a
+ * differently-worded wrapper is simply not exempt.
  */
-const EXEMPT = {
-  'lib/routes/files-extra.js': [
-    {
-      text: "if (code === 'file-is-directory') return sendJson(res, 400, { ok: false, error: error.message || '该路径是目录，不能当作文件打开' })",
-      count: 1,
-      reason: 'file-is-directory 文案由 lib/editor.js 生成（本轮范围外）；该错误码不代表 fs 路径'
-    },
-    {
-      text: 'return sendError(res, 400, error, { outcome: String(error?.outcome || \'\') })',
-      count: 1,
-      reason: 'sendError 的 describeError 透传；files-extra 不在本轮范围'
-    },
-    {
-      text: 'if (error instanceof SyntaxError) return sendError(res, 400, error)',
-      count: 1,
-      reason: 'SyntaxError 分支；同上'
-    }
-  ],
-  'lib/routes/metrics.js': [
-    {
-      text: 'return sendError(res, 400, error)',
-      count: 1,
-      reason: '采样失败透传；metrics 不在本轮范围'
-    }
-  ],
-  'lib/routes/route-routes.js': [
-    {
-      text: 'throw codedError(\'config-write-failed\', `线路配置写入失败：${errorText(error)}`)',
-      count: 1,
-      reason: '线路配置写入失败会把 fs 报错（含 state 路径）带进文案；route-routes 不在本轮范围'
-    },
-    {
-      text: 'return sendError(res, statusForError(error), error)',
-      count: 1,
-      reason: '线路操作失败透传；同上'
-    }
-  ],
-  'lib/routes/known-hosts.js': [
-    {
-      text: 'log?.(\'warn\', `[ssh] known-hosts read failed: ${errorText(error)}`)',
-      count: 1,
-      reason: 'known-hosts 日志为控制台通道；不在本轮范围'
-    },
-    {
-      text: 'return sendError(res, 400, error)',
-      count: 6,
-      reason: 'known-hosts 路由失败透传（六个 handler 各一处）；同上'
-    },
-    {
-      text: 'log?.(\'warn\', `[ssh] known-hosts pending read failed: ${errorText(error)}`)',
-      count: 1,
-      reason: '同上'
-    },
-    {
-      text: 'log?.(\'warn\', `[ssh] forget host key failed for ${displayHostKey(hostKey)}: ${errorText(error)}`)',
-      count: 1,
-      reason: '同上'
-    },
-    {
-      text: 'log?.(\'warn\', `[ssh] closeHost failed after forgetting ${displayHostKey(hostKey)}: ${errorText(error)}`)',
-      count: 1,
-      reason: '同上'
-    },
-    {
-      text: 'log?.(\'warn\', `[ssh] confirm host key failed for ${displayHostKey(hostKey)}: ${errorText(error)}`)',
-      count: 1,
-      reason: '同上'
-    },
-    {
-      text: 'log?.(\'warn\', `[ssh] closeHost failed after confirming ${displayHostKey(hostKey)}: ${errorText(error)}`)',
-      count: 1,
-      reason: '同上'
-    }
-  ],
-  'lib/routes/forwards.js': [
-    {
-      text: 'log(\'warn\', `[forward] 列出转发规则失败: ${errorText(error)}`)',
-      count: 1,
-      reason: 'forwards 日志为控制台通道；不在本轮范围'
-    },
-    {
-      text: 'return sendError(res, 400, error)',
-      count: 1,
-      reason: '转发规则失败透传；同上'
-    },
-    {
-      text: 'result = { remote: [], local: [], scannedAt: nowIso(), error: errorText(error) }',
-      count: 1,
-      reason: '转发端口扫描的降级行；同上'
-    },
-    {
-      text: 'return sendError(res, 400, error, {',
-      count: 2,
-      reason: '转发操作失败透传（两个 handler）；同上'
-    },
-    {
-      text: 'log(\'warn\', `[forward] 重新确认 ${host?.name || host?.id || \'设备\'} 的转发失败: ${errorText(error)}`)',
-      count: 1,
-      reason: 'forwards 重新确认日志；同上'
-    }
-  ],
-  'lib/routes/terminal.js': [
-    {
-      text: 'return sendError(res, statusForError(name, error), error)',
-      count: 1,
-      reason: '终端失败透传；terminal 不在本轮范围'
-    }
-  ]
-}
+const EXEMPT = {}
 
 /**
  * The reviewed exemption budget (audit w5b / w5a-testmut M179): the number of raw
@@ -441,11 +342,10 @@ const EXEMPT = {
  * bare `return sendError(res, 400, error)` shape. Both are upper bounds as well
  * as lower bounds: a new leak that matches an exempt statement trips the exact
  * per-entry `count`, and a new bare outlet trips this count even if somebody
- * widened the table to match it. Raising either is a reviewed security decision,
- * never a make-it-green edit.
+ * widened the table to match it. W7B fixed the last 25 sites, so both are 0.
  */
-const PINNED_EXEMPTED_SITES = 25
-const PINNED_BARE_SEND_ERROR_EXITS = 8
+const PINNED_EXEMPTED_SITES = 0
+const PINNED_BARE_SEND_ERROR_EXITS = 0
 /** The most dangerous shape: a 400 failure that serializes the raw producer error. */
 const BARE_SEND_ERROR_EXIT = /^return sendError\(res, 400, error\)$/u
 
@@ -567,45 +467,50 @@ test('SEC-09 static gate: the exemption ratchet cannot be widened by a new sink 
   assert.deepEqual(baseline.unexempted, [])
   assert.deepEqual(baseline.countProblems, [])
 
-  // Exactly the M179 mutation shape: the same exempt statement appears twice in
-  // metrics.js. The exact per-entry count must catch it.
-  const metricsLine = findings.find(
-    (finding) => finding.file === 'lib/routes/metrics.js' && normalizeStatement(finding.text) === 'return sendError(res, 400, error)'
-  )
-  assert.ok(metricsLine, 'the exempt metrics site must still be present')
-  const duplicated = [...findings, { ...metricsLine, line: 999 }]
-  const duplicateAudit = auditFindings(duplicated)
+  // The live table is empty since W7B (H-4 fixed all 25 sites), so the M179
+  // guard is proven on the same audit path with a synthetic pair: exactly the
+  // statement the old metrics exemption used to pin.
+  const entry = { text: 'return sendError(res, 400, error)', count: 1, reason: 'synthetic fixture' }
+  const table = { 'lib/routes/planted.js': [entry] }
+  const sink = { file: 'lib/routes/planted.js', line: 1, text: entry.text }
+  const accepted = auditFindings([sink], table)
+  assert.equal(accepted.unexempted.length, 0, 'the fixture entry matches its own statement')
+  assert.deepEqual(accepted.countProblems, [])
+
+  // Exactly the M179 mutation shape: the same exempt statement appears twice.
+  // The exact per-entry count must catch it.
+  const duplicated = [sink, { ...sink, line: 999 }]
+  const duplicateAudit = auditFindings(duplicated, table)
   assert.equal(duplicateAudit.unexempted.length, 0, 'a copied exempt line is matched by the table…')
   assert.equal(duplicateAudit.countProblems.length, 1, '…but its occurrence count must exceed the pin')
   assert.match(duplicateAudit.countProblems[0], /pins exactly 1 matching line\(s\), found 2/u)
 
   // The substring escape hatch is gone: wrapping the exempt statement inside a
   // new function (the exact M179 mutation) is a different statement, so it is
-  // simply not exempt.
-  const wrapped = [
-    ...findings,
+  // simply not exempt — and it is not counted as the old site either.
+  const wrapped = auditFindings([
+    sink,
     {
-      file: 'lib/routes/metrics.js',
+      file: 'lib/routes/planted.js',
       line: 998,
       text: 'function __probeUnredactedSink(res, error) { return sendError(res, 400, error) }'
     }
-  ]
-  const wrappedAudit = auditFindings(wrapped)
-  assert.equal(wrappedAudit.unexempted.length, 1)
-  assert.match(wrappedAudit.unexempted[0].text, /__probeUnredactedSink/u)
-  assert.deepEqual(wrappedAudit.countProblems, [], 'the new sink is unexempted rather than being counted as the old one')
+  ], table)
+  assert.equal(wrapped.unexempted.length, 1)
+  assert.match(wrapped.unexempted[0].text, /__probeUnredactedSink/u)
+  assert.deepEqual(wrapped.countProblems, [], 'the new sink is unexempted rather than being counted as the old one')
 
-  // Widening the table to match the duplicate still trips the bare-outlet budget.
-  const widened = {
-    ...EXEMPT,
-    'lib/routes/metrics.js': EXEMPT['lib/routes/metrics.js'].map((entry) => (
-      normalizeStatement(entry.text) === 'return sendError(res, 400, error)' ? { ...entry, count: 2 } : entry
-    ))
-  }
+  // Widening the table to match the duplicate still trips the bare-outlet budget:
+  // the reviewed budget is zero now, so re-exempting a bare outlet is visible.
+  const widened = { 'lib/routes/planted.js': [{ ...entry, count: 2 }] }
   const widenedAudit = auditFindings(duplicated, widened)
   assert.deepEqual(widenedAudit.countProblems, [], 'fixture: a widened entry accounts for both sites')
   const widenedBare = widenedAudit.exempted.filter((finding) => BARE_SEND_ERROR_EXIT.test(normalizeStatement(finding.text)))
-  assert.equal(widenedBare.length, PINNED_BARE_SEND_ERROR_EXITS + 1, 'the bare-outlet cap must make the widened table fail')
+  assert.equal(
+    widenedBare.length > PINNED_BARE_SEND_ERROR_EXITS,
+    true,
+    'the bare-outlet cap must make the widened table fail'
+  )
 })
 
 test('SEC-09 static gate: the detector is not vacuous (plants are caught)', () => {
@@ -707,7 +612,21 @@ test('SEC-09 static gate: the detector is not vacuous (plants are caught)', () =
 
 test('SEC-09 static gate: the modules this wave edited are fully clean', () => {
   const { imports } = routeRegistry()
-  const edited = new Set(['./routes/files.js', './routes/hosts.js', './routes/workspaces.js'])
+  // Wave 4B added the first three; W7B (H-4) closed every raw outlet in the six
+  // modules that used to live in EXEMPT. The main gate above already covers all
+  // 14 modules with an empty table; pinning the edited set is the cheap
+  // regression that names the modules a future edit is most likely to touch.
+  const edited = new Set([
+    './routes/files.js',
+    './routes/hosts.js',
+    './routes/workspaces.js',
+    './routes/files-extra.js',
+    './routes/forwards.js',
+    './routes/known-hosts.js',
+    './routes/metrics.js',
+    './routes/route-routes.js',
+    './routes/terminal.js'
+  ])
   for (const entry of imports) {
     if (!edited.has(entry.module)) continue
     const relative = entry.module.replace(/^\.\//u, 'lib/')

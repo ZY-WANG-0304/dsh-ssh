@@ -14,10 +14,12 @@
 //     the same body legacy `sendError` produced through `enrichFailure`. E.2's
 //     `file-missing` / `edit-not-found` are the deliberate code-free 404s
 //     written by `sendPlainJson`;
-//   * `/remote/*` and `/local/*` failures stay text-only: `{ok:false,error}`,
-//     exactly the shape legacy answered. F-05 only redacts that text through the
-//     same core DTO — it adds no `code`/`hint` field, so the port keeps both
-//     legacy shapes side by side;
+//   * `/remote/*` and `/local/*` failures use that same coded body (0.6.0 Wave 7B,
+//     audit H-5): `{ok,error,code,hint,hintEn,retryable}` plus optional
+//     `stage`/`action`, exactly like legacy `sendRedactedError`. The old
+//     text-only `{ok,error}` shape is gone; a real errno (`EACCES`, `ENOENT`,
+//     `EEXIST`, …) is the code and gets no catalog hint, so a local filesystem
+//     failure is never dressed up as a remote-runtime one;
 //   * `/ssh-remote/jobs` is not ported: §18.10 decision 1 gives it to the core.
 //
 // The fake core implements the frozen §18 surface and delegates `redactError` to
@@ -500,12 +502,23 @@ test('remote/list defaults the path to ~ and answers an unknown device with the 
 
   const missing = await call('/ssh-remote/remote/list', getRequest('/ssh-remote/remote/list?hostId=nope'))
   assert.equal(missing.statusCode, 400)
-  // Legacy wording, verbatim: this route never used a coded 404.
-  assert.deepEqual(payload(missing), { ok: false, error: 'host not found' })
+  // The wording is legacy's plain 400 (never a coded 404), but the body carries
+  // the full error contract: legacy `describeError` finds no pattern for this
+  // sentence, so the extra fields are present but empty. Wave 7B (H-5) aligned
+  // this body with the monolith's six fields.
+  assert.deepEqual(payload(missing), {
+    ok: false,
+    error: 'host not found',
+    code: '',
+    hint: '',
+    hintEn: '',
+    retryable: false
+  })
 
   const blank = await call('/ssh-remote/remote/list', getRequest('/ssh-remote/remote/list'))
   assert.equal(blank.statusCode, 400)
   assert.equal(payload(blank).error, 'host not found')
+  assert.deepEqual(Object.keys(payload(blank)).sort(), ['code', 'error', 'hint', 'hintEn', 'ok', 'retryable'])
   // A blank id must be refused by the route, not by the core's own guard.
   assert.equal(core.calls.listDirectory.length, 1)
 })
@@ -537,10 +550,17 @@ test('remote/read reports a missing device as a plain 400', async () => {
   const { call } = build()
   const res = await call('/ssh-remote/remote/read', getRequest('/ssh-remote/remote/read?hostId=nope&path=/a.txt'))
   assert.equal(res.statusCode, 400)
-  assert.deepEqual(payload(res), { ok: false, error: 'host not found' })
+  assert.deepEqual(payload(res), {
+    ok: false,
+    error: 'host not found',
+    code: '',
+    hint: '',
+    hintEn: '',
+    retryable: false
+  })
 })
 
-test('remote/mkdir creates through the core and reports an illegal name as text', async () => {
+test('remote/mkdir creates through the core and reports an illegal name with the coded body', async () => {
   const { call, core } = build()
   const ok = await call('/ssh-remote/remote/mkdir', postRequest('/ssh-remote/remote/mkdir', {
     hostId: HOST_ID,
@@ -551,8 +571,9 @@ test('remote/mkdir creates through the core and reports an illegal name as text'
   assert.deepEqual(core.calls.makeDirectory, [{ hostId: HOST_ID, path: '/home/user', name: 'new dir' }])
   assert.deepEqual(payload(ok), { ok: true, path: '/home/user/new dir' })
 
-  // §18.3 freezes the rejection as `file-missing`; the body is still the legacy
-  // text-only one because the route answers `errorText(error)`.
+  // §18.3 freezes the rejection as `file-missing`. Wave 7B (H-5) sends the same
+  // coded contract as every other failure; the core's code (rather than a
+  // re-classification of the Chinese sentence) supplies `code`/`hint`/`stage`.
   const bad = await call('/ssh-remote/remote/mkdir', postRequest('/ssh-remote/remote/mkdir', {
     hostId: HOST_ID,
     path: '/home/user',
@@ -561,6 +582,9 @@ test('remote/mkdir creates through the core and reports an illegal name as text'
   assert.equal(bad.statusCode, 400)
   assert.equal(payload(bad).ok, false)
   assert.equal(payload(bad).error, '目录名不合法')
+  assert.equal(payload(bad).code, 'file-missing')
+  assert.equal(payload(bad).stage, 'file/missing')
+  assert.equal(typeof payload(bad).hint, 'string')
 })
 
 // ── /ssh-remote/local/* ──────────────────────────────────────────────────

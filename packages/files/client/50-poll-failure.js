@@ -1,5 +1,5 @@
 // part: 50-poll-failure -- pollFailure chain lifted from the aggregate 90-apply
-// 后台轮询失败的上报链路：从聚合 lib/client/90-apply.js 逐字搬出来的三块
+// 后台轮询失败的上报链路：从聚合 90-apply.js 逐字搬出来的三块
 // （L11-50 pollFailure 本体与常量；L60 UNHANDLED_TEXT_LIMIT；L71-145
 // unhandledFallbackJson / unhandledReasonText / redactClientText / describeUnhandled）。
 //

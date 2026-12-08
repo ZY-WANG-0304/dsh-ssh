@@ -14,14 +14,49 @@ const desktop = Boolean(process.versions.electron)
 const inject = [desktop ? 'connection' : 'webServer']
 
 /**
+ * Build the anchored "this text already carries our prefix" matcher.
+ *
+ * W7A H-3: this sink and legacy `createPluginLog` both add `[ssh-remote] `, while
+ * 52 call sites (legacy and split) also wrote it into the message, producing
+ * `[ssh-remote] [ssh-remote] …`. Both sinks canonicalise an already-prefixed
+ * message instead of deleting the literals; the parity contract is pinned by
+ * `test/0.6.0-w7a-log-prefix.test.mjs`. Leading indentation, case
+ * (`[SSH-Remote]`) and repeated prefixes collapse to one; the token must be
+ * followed by whitespace or the end of the line so a bracketless custom prefix
+ * (`LOG`) does not match `LOGIN failed`. Returns `null` for an empty prefix.
+ *
+ * This package must stay self-contained (it cannot import the legacy Host), so
+ * the helper is deliberately duplicated in `lib/index.js`.
+ */
+function leadingPrefixMatcher(prefix) {
+  if (!prefix) return null
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  return new RegExp(`^[ \\t]*${escaped}(?:\\s+|$)`, 'iu')
+}
+
+/** Strip every leading copy of the sink prefix (the sink re-adds exactly one). */
+function stripLeadingPrefixes(text, matcher) {
+  if (!matcher) return text
+  let body = text
+  for (;;) {
+    const match = matcher.exec(body)
+    if (!match) return body
+    body = body.slice(match[0].length)
+  }
+}
+
+/**
  * Split-mode console sink: the same shape as the legacy `createPluginLog`
- * (one `[ssh-remote]`-prefixed line per level, redacted before printing)
- * without dragging the legacy Host in. W5B F8: before this the split packages
- * passed no `log` at all, so a blocked request or a corrupt `state.json` was
- * silent in a split-only profile. A logger must never take the runtime down:
+ * (one `[ssh-remote]`-prefixed line per level, redacted before printing) without
+ * dragging the legacy Host in. W5B F8: before this the split packages passed no
+ * `log` at all, so a blocked request or a corrupt `state.json` was silent in a
+ * split-only profile. W7A H-3: an already-prefixed message keeps exactly one
+ * prefix (same rule as legacy). A logger must never take the runtime down:
  * redaction and the console write are both best-effort.
  */
-function createCoreLog({ context = () => null, out = console, prefix = '[ssh-remote]' } = {}) {
+export function createCoreLog({ context = () => null, out = console, prefix = '[ssh-remote]' } = {}) {
+  const prefixText = String(prefix)
+  const matcher = leadingPrefixMatcher(prefixText)
   return (level, message) => {
     const raw = String(message ?? '')
     let text = raw
@@ -30,7 +65,7 @@ function createCoreLog({ context = () => null, out = console, prefix = '[ssh-rem
     } catch {
       text = raw
     }
-    const line = `${prefix} ${text}`
+    const line = `${prefixText} ${stripLeadingPrefixes(text, matcher)}`
     try {
       if (level === 'error' && typeof out.error === 'function') out.error(line)
       else if (level === 'warn' && typeof out.warn === 'function') out.warn(line)

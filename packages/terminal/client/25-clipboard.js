@@ -1,6 +1,6 @@
 // part: 25-clipboard -- clipboard write with the DOM fallback
     // ── clipboard ───────────────────────────────────────────────────────────
-    // Copied verbatim from lib/client/87-hover-patch.js (hoverWriteClipboard*)
+    // Copied verbatim from the aggregate 87-hover-patch.js (hoverWriteClipboard*)
     // and renamed: the split package must not depend on the hover package, so it
     // owns its own writer. Same contract: an empty value resolves `false` without
     // touching the DOM, the async clipboard API is preferred, and the

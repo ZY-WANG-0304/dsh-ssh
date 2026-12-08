@@ -1,6 +1,6 @@
 // part: 25-formatters -- byte/relative formatters + visibility hook + error text (verbatim from 35)
 //
-// 逐字来自 lib/client/35-ui-primitives.js：
+// 逐字来自聚合分片 35-ui-primitives.js：
 //   fmtBytes             35-ui-primitives.js:L1091-1099
 //   fmtRelative          35-ui-primitives.js:L1114-1132
 //   useVisibility        35-ui-primitives.js:L1169-1177

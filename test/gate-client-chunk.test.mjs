@@ -399,3 +399,110 @@ test('verify.mjs enforces chunk freshness and both caps before the package gates
   assert.match(VERIFY_SOURCE, /Root-approved/u, 'the cap comment must record the root-approved budget change')
   assert.match(VERIFY_SOURCE, /never a "make verify green" edit/u, 'the cap comment must say caps cannot be raised to pass')
 })
+
+// ── 5. chunk identity: every spelling must agree (w7a F-08) ────────────────
+//
+// The same identity is spelled in four places that are only connected at build
+// and load time:
+//   1. `package.json` `name` -- the module id of the whole client package;
+//   2. `lib/client/00-header.js`: the loader module `id` plus the `name` constant
+//      the loader uses as the chunk owner id (require.async specifier context and
+//      the boot-graph URL derivation both key off it);
+//   3. `scripts/build-client.mjs` `renderVendorChunk`: it registers the generated
+//      chunk under `manifest.name` with `chunk: group.fileName` (the marker);
+//   4. `lib/client/05-vendor-xterm.js`: `./client.xterm.js`,
+//      `client.xterm.js`, the `@vendor-chunk` marker itself, and the page global
+//      the generated chunk parks its exports on for the plain-script fallback.
+// Renaming any one of them still builds and leaves most of the suite green, and
+// only fails at runtime when the first terminal opens (the chunk "loads but never
+// registers", or the fallback URL 404s). This gate binds them; the reverse
+// fixture at the bottom proves a one-value drift is red.
+const HEADER = readFileSync(join(ROOT, 'lib', 'client', '00-header.js'), 'utf8')
+const LOADER = readFileSync(join(ROOT, 'lib', 'client', '05-vendor-xterm.js'), 'utf8')
+const BUILD_SOURCE = readFileSync(join(ROOT, 'scripts', 'build-client.mjs'), 'utf8')
+const MANIFEST = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+const GENERATED_CHUNK = readFileSync(CHUNK, 'utf8')
+
+function capture(source, pattern, what) {
+  const match = pattern.exec(source)
+  assert.ok(match, `could not read ${what}`)
+  return match[1]
+}
+
+/** The chunk identity values as spelled in each of the four places (live tree). */
+function liveChunkIdentity() {
+  const registration =
+    /window\.__ModuleLoader__\.load\(\{\s*id:\s*("(?:[^"\\]|\\.)*"),\s*chunk:\s*("(?:[^"\\]|\\.)*")/u.exec(GENERATED_CHUNK)
+  assert.ok(registration, 'lib/client.xterm.js must carry the __ModuleLoader__.load({ id, chunk }) registration')
+  const parked = /globalThis\[("(?:[^"\\]|\\.)*")\] = exported/u.exec(GENERATED_CHUNK)
+  assert.ok(parked, 'lib/client.xterm.js must park its exports on a global for the plain-script fallback')
+  return {
+    manifestName: MANIFEST.name,
+    headerId: capture(HEADER, /__ModuleLoader__\.load\(\{\s*\n\s*id: '([^']+)'/u, 'the 00-header module id'),
+    headerName: capture(HEADER, /const name = '([^']+)'/u, 'the 00-header `name` constant'),
+    chunkSpecifier: capture(LOADER, /const TERMINAL_VENDOR_CHUNK = '([^']+)'/u, '05 TERMINAL_VENDOR_CHUNK'),
+    chunkFileName: capture(LOADER, /const TERMINAL_VENDOR_CHUNK_FILE = '([^']+)'/u, '05 TERMINAL_VENDOR_CHUNK_FILE'),
+    markerFileName: capture(LOADER, /^\s*\/\/ @vendor-chunk: (\S+)\s*$/mu, 'the 05 @vendor-chunk marker'),
+    vendorGlobal: capture(LOADER, /const TERMINAL_VENDOR_GLOBAL = '([^']+)'/u, '05 TERMINAL_VENDOR_GLOBAL'),
+    buildGlobal: capture(BUILD_SOURCE, /const TERMINAL_VENDOR_GLOBAL = '([^']+)'/u, 'the build script vendor global'),
+    builtChunkId: JSON.parse(registration[1]),
+    builtChunkChunk: JSON.parse(registration[2]),
+    builtChunkGlobal: JSON.parse(parked[1])
+  }
+}
+
+/**
+ * One readable problem per drifted identity pairing. Takes the values as input so
+ * the reverse fixture can mutate one at a time in memory -- the live tree is never
+ * touched by the red proof.
+ */
+function chunkIdentityProblems(identity) {
+  const problems = []
+  const expect = (actual, expected, message) => {
+    if (actual !== expected) {
+      problems.push(`${message}: found ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`)
+    }
+  }
+  expect(identity.headerId, identity.manifestName, '00-header module id must equal package.json name')
+  expect(identity.headerName, identity.headerId, '00-header `name` constant must equal the module id (chunk owner id)')
+  expect(identity.chunkSpecifier, `./${identity.chunkFileName}`, '05 TERMINAL_VENDOR_CHUNK must be "./" plus TERMINAL_VENDOR_CHUNK_FILE')
+  expect(identity.markerFileName, identity.chunkFileName, 'the @vendor-chunk marker must name TERMINAL_VENDOR_CHUNK_FILE')
+  expect(identity.builtChunkChunk, identity.chunkFileName, 'the generated chunk must register the file name 05 loads')
+  expect(identity.builtChunkId, identity.manifestName, 'the generated chunk must register under the module id')
+  expect(identity.builtChunkGlobal, identity.vendorGlobal, 'the generated chunk must park its exports on the global 05 reads')
+  expect(identity.buildGlobal, identity.vendorGlobal, 'scripts/build-client.mjs must emit the global 05 reads')
+  return problems
+}
+
+test('the chunk identity is bound across manifest, header, loader and generated chunk (w7a F-08)', () => {
+  assert.deepEqual(chunkIdentityProblems(liveChunkIdentity()), [])
+  // Pin the build wiring that connects place 1 to place 3: the registered id is
+  // derived from the manifest and the chunk name from the marker, not literals
+  // that merely happen to match today.
+  assert.match(BUILD_SOURCE, /renderVendorChunk\(group, manifest\.name\)/u)
+  assert.match(BUILD_SOURCE, /id: \$\{JSON\.stringify\(ownerId\)\}/u)
+  assert.match(BUILD_SOURCE, /chunk: \$\{JSON\.stringify\(group\.fileName\)\}/u)
+})
+
+test('renaming any one chunk identity value turns the gate red (in-memory reverse fixture)', () => {
+  const identity = liveChunkIdentity()
+  const mutations = [
+    ['package.json name', { manifestName: '@looooong/dsh-ssh-renamed' }],
+    ['00-header module id', { headerId: '@looooong/dsh-ssh-renamed' }],
+    ['00-header name constant', { headerName: '@looooong/dsh-ssh-renamed' }],
+    ['05 require.async specifier', { chunkSpecifier: './client.vendor.js' }],
+    ['05 chunk file constant', { chunkFileName: 'client.vendor.js' }],
+    ['05 @vendor-chunk marker', { markerFileName: 'client.vendor.js' }],
+    ['05 fallback global', { vendorGlobal: '__dshSshTerminalVendorOld' }],
+    ['build script fallback global', { buildGlobal: '__dshSshTerminalVendorOld' }],
+    ['generated chunk module id', { builtChunkId: '@looooong/dsh-ssh-renamed' }],
+    ['generated chunk file name', { builtChunkChunk: 'client.vendor.js' }],
+    ['generated chunk fallback global', { builtChunkGlobal: '__dshSshTerminalVendorOld' }]
+  ]
+  for (const [what, patch] of mutations) {
+    const problems = chunkIdentityProblems({ ...identity, ...patch })
+    assert.ok(problems.length > 0, `renaming the ${what} must turn the identity gate red`)
+  }
+  // The unmutated fixture is green: the reverse proof is not vacuous.
+  assert.deepEqual(chunkIdentityProblems(identity), [])
+})

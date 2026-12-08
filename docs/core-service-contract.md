@@ -627,6 +627,7 @@ service.files = {
 - 结果：冻结的公开错误 DTO，字段与 legacy `sendRedactedError`（`lib/routes/transfer.js` 第 87 行）实际透出的五个字段一致，本机路径按 `paths` 掩码；`stage`/`action` 不在其中，路由继续用现有 `sendError` 包装。
 - 性质与授权：只读，不变更远端状态，与目标类型无关。
 - 归属（决策 6）：脱敏留在 core。legacy 的 `redactText`/`redactValue`（`lib/util.js`）用 Store 的 root/anchors/workspaces 做掩码，files 包没有 Store。**不**新建 `service.errors` 面：目前只有 files 路由需要它，为一个消费者发明整个 surface 违反最小化；§3 的 `errors.normalize` 仍是独立的未来提案。
+- **0.6.0 Wave 7B（审计 H-5）冻结：files 的 `/remote/*`、`/local/*` 失败体与 legacy 同形。** 七个失败出口（remote 的 list/read/mkdir、local 的 pick/list/list-files/mkdir）一律用上面的 5 字段 DTO 再加 `ok:false`，字段集合与 legacy 单体 `sendRedactedError` 的响应一致；带 `stage`/`action` 证据的 code 由路由按 `lib/errors.js` 追加。旧的 `{ok:false,error}` 两字段纯文本形状废弃：`sendJson` 的 `enrichFailure` 会按文案重新分类，本机 fs 的 `EACCES` 会因此被误套成 `runtime-permission` 的远端 hint。本机 errno（`EACCES`/`ENOENT`/`EEXIST`…）不是错误目录里的码，响应保留 errno 为 `code` 且不带 catalog hint；只有远端运行时类的 code（如 `runtime-permission`）才带远端 hint。core 关闭窗口的兜底句仍固定、无码，但形状同样是上面的 6 字段（`code`/`hint`/`hintEn` 为空、`retryable:false`）。`makeDirectory` 的非法名字错误按 §18.3 冻结为 `file-missing`，因此 `/remote/mkdir` 在该场景带 `file-missing` 与 `file/missing` stage；legacy 该场景抛的是无 code 裸错误，这是 core 契约冻结后的既定差异，不是回归。
 
 ### 18.5 方法总表
 

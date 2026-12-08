@@ -345,6 +345,9 @@ function listHarness(options = {}) {
   const context = {
     h,
     ...UI_STUBS,
+    // W7b: 51 now extends the shared dictionary (the sort trigger's accessible
+    // name carries the current value), exactly like every part in the bundle.
+    DICT: { zh: {}, en: {} },
     t: (key, params) => (params ? `${key}|${JSON.stringify(params)}` : key),
     targetLabelFor: (host) => targetLabelFor(host),
     fmtRelative: () => '刚刚',

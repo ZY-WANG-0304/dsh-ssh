@@ -18,6 +18,7 @@
 import { EditorManager } from './editor.js'
 import { TransferManager } from './transfer.js'
 import { createFilesRoutes } from './routes.js'
+import { redactText } from './vendor/util.js'
 
 const CORE_SERVICE = '@looooong/dsh-ssh-core'
 const PACKAGE_NAME = '@looooong/dsh-ssh-files'
@@ -25,26 +26,74 @@ const CORE_CONTRACT_VERSION = 1
 // Frozen route-owner id: the core registry allocates the five files prefixes to it.
 const ROUTE_OWNER = PACKAGE_NAME
 
+// ---------------------------------------------------------------------------
+// 0.6.0 Wave 7A H-2：拆分包唯一的日志出口也必须脱敏。
+//
+// 单体插件的日志只有一个出口 `lib/index.js` 的 createPluginLog：每条消息先过
+// `redactText`（store 就绪前是本机 home + 盘符/UNC 路径 + 密钥形状，之后就绪的
+// store 再带上 store root/anchor/workspace 本机路径）再打给控制台。这个拆分包是
+// 独立入口、拿不到 legacy 的 store，之前的 createLog 把 manager 拼好的原文直接
+// 交给宿主 logger：一次本机侧失败（上传源不存在、本机编辑器拉不起、私钥文件
+// 不存在）就会把 `C:\Users\<用户名>\...` 原样写进 DSH 控制台日志（审计 H-2）。
+//
+// 现在两个入口共用同一份 `redactText`（vendor 的 `lib/util.js` 生成副本，不是
+// 第三份脱敏实现）；没有 store 上下文时默认清单仍覆盖本机 home、盘符/UNC 绝对
+// 路径与密钥片段 —— 这正是 root 对 H-2 的决定。脱敏永不抛：一行诊断不能把请求
+// 带崩（与 legacy createPluginLog 同一约定）。
+// ---------------------------------------------------------------------------
+
+/**
+ * Mask one diagnostic line before it reaches the Host logger. Never throws.
+ * @param {unknown} message
+ * @returns {string}
+ */
+function redactLogLine(message) {
+  const raw = String(message ?? '')
+  if (!raw) return raw
+  try {
+    return redactText(raw)
+  } catch {
+    return raw
+  }
+}
+
+/** Mask the string values of a diagnostic payload (`error` is raw error text). */
+function redactDetails(details) {
+  const out = {}
+  for (const [key, value] of Object.entries(details)) {
+    out[key] = typeof value === 'string' ? redactLogLine(value) : value
+  }
+  return out
+}
+
 function report(ctx, message, details = {}) {
   const logger = ctx?.logger || ctx?.log
-  const payload = { package: PACKAGE_NAME, ...details }
+  const payload = { package: PACKAGE_NAME, ...redactDetails(details) }
+  const text = redactLogLine(message)
   try {
-    if (typeof logger?.warn === 'function') logger.warn(message, payload)
-    else if (typeof logger === 'function') logger('warn', message, payload)
+    if (typeof logger?.warn === 'function') logger.warn(text, payload)
+    else if (typeof logger === 'function') logger('warn', text, payload)
   } catch {
     // Diagnostics must never prevent the optional package from loading.
   }
 }
 
 /** Adapt the Host logger to the managers' `(level, message)` call shape. */
-function createLog(ctx) {
+export function createLog(ctx) {
   const logger = ctx?.logger || ctx?.log
   return (level, message) => {
     const payload = { package: PACKAGE_NAME }
+    const text = redactLogLine(message)
     try {
-      if (typeof logger === 'function') logger(level, message, payload)
-      else if (typeof logger?.[level] === 'function') logger[level](message, payload)
-      else if (typeof logger?.log === 'function') logger.log(message, payload)
+      // Host logger shapes differ. A real DSH Host publishes cordis'
+      // LoggerService: a *callable* service whose per-level methods do the
+      // printing (`ctx.logger.warn(...)`); calling the service itself only
+      // creates a named logger and drops the message. So the per-level method
+      // comes first, and the legacy `(level, message)` function shape stays as
+      // the fallback for integrations that pass one.
+      if (typeof logger?.[level] === 'function') logger[level](text, payload)
+      else if (typeof logger === 'function') logger(level, text, payload)
+      else if (typeof logger?.log === 'function') logger.log(text, payload)
     } catch {
       // Diagnostics must never change runtime behaviour.
     }

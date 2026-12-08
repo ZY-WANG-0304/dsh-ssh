@@ -739,10 +739,18 @@ test('轮询调度器：前台长轮询、后台短轮询、forget 与最后一�
   assert.match(reads()[0].path, /\?id=sess-a&cursor=0&waitMs=15000$/u, 'a foreground tab uses the long poll')
 
   // The page-visibility listener really drives the scheduler: hiding aborts the
-  // in-flight long poll and starts nothing, showing restarts the poll.
-  // (The Host catch-up-snapshot branch on resume is not pinned here: while
-  // `paused` is set `terminalPollerForeground()` reports false, so
-  // `pausedForeground` cannot be true today — reported as a finding instead.)
+  // in-flight long poll and starts nothing, showing reconciles from a snapshot
+  // first and then restarts the long poll from the snapshot cursor.
+  //
+  // w7b F-02 (fixed in BOTH scheduler copies: root lib/client/63-terminal-view.js
+  // and the split packages/terminal/client/60-view.js): the pause flag is now
+  // computed with a pause-independent predicate, so a foreground poller paused
+  // mid-long-poll sets `pausedForeground` and the resume path GETs a snapshot
+  // before polling again. This test loads the COMMITTED split bundle; root
+  // rebuilds that product centrally after this task, so until that rebuild lands
+  // the vm below still runs the old scheduler and the resume assertions are red.
+  // They pass unchanged after `node packages/terminal/scripts/build-client.mjs`
+  // -- do not relax them and do not edit the product by hand.
   visibility.fire(true)
   await flush()
   assert.equal(reads()[0].aborted, true, 'hiding the page aborts the in-flight long poll')
@@ -750,15 +758,21 @@ test('轮询调度器：前台长轮询、后台短轮询、forget 与最后一�
   assert.equal(clock.pending, 0, 'a paused scheduler leaves no timer behind')
 
   visibility.fire(false)
-  assert.equal(reads().length, 2, 'showing the page restarts the poll')
+  const snapshots = () => requests.filter((entry) => String(entry.path).startsWith('/ssh-remote/terminal/snapshot'))
+  assert.equal(snapshots().length, 1, 'showing the page catches up with a snapshot first')
+  assert.equal(reads().length, 1, 'no long poll may interleave with the catch-up snapshot')
+  snapshots()[0].settle({ cursor: 5, snapshot: '', state: 'live' })
+  await flush()
+  assert.equal(reads().length, 2, 'showing the page restarts the poll after the catch-up')
+  assert.match(reads()[1].path, /cursor=5&waitMs=15000$/u, 'the next long poll starts from the snapshot cursor')
 
   // (a) At most one read per session: the second only starts once the first
   // settles, and it resumes from the cursor the packet carried.
-  reads()[1].settle({ cursor: 5, data: ['hi'], state: 'live' })
+  reads()[1].settle({ cursor: 6, data: ['hi'], state: 'live' })
   await flush()
   assert.deepEqual(seen, ['hi'], 'the bytes reach the subscriber')
   assert.equal(reads().length, 3, 'one read per session: no overlap, no duplicate')
-  assert.match(reads()[2].path, /cursor=5&waitMs=15000$/u, 'the next poll resumes from the packet cursor')
+  assert.match(reads()[2].path, /cursor=6&waitMs=15000$/u, 'the next poll resumes from the packet cursor')
 
   // (b) A hidden but mounted tab does not hold a long poll: it short-polls after
   // the gap, outside the global slot budget.
@@ -829,6 +843,12 @@ test('terminalWriteClipboard 非空时走 navigator.clipboard 并解析 true', a
 // ── 5. the build script is the only writer of the bundle ──────────────────
 
 test('构建脚本能重建出与提交一致的 bundle（确定性，且不写仓库）', async () => {
+  // NOTE (w7b): the two scheduler copies were fixed in this task (root
+  // lib/client/63-terminal-view.js and packages/terminal/client/60-view.js), but
+  // the committed `packages/terminal/client.js` product is rebuilt centrally by
+  // root, not here. Until that rebuild lands, build() into the temp dir yields
+  // the fixed bundle, which differs from the committed one, so this freshness
+  // test is expected red; do not weaken the comparison or hand-edit the product.
   const script = join(PACKAGE_DIR, 'scripts', 'build-client.mjs')
   const source = readFileSync(script, 'utf8')
   // The script reuses the root build's transforms instead of copying them.

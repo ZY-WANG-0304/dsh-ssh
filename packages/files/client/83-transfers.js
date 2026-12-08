@@ -1,6 +1,6 @@
 // part: 83-transfers -- transfer queue panel (83 verbatim)
 // 传输队列界面（本机/远端双向 + 上传表单）。逐字来自聚合
-// lib/client/83-transfers.js；依赖 15 的原子、25 的 fmtBytes/fmtRelative/
+// 83-transfers.js；依赖 15 的原子、25 的 fmtBytes/fmtRelative/
 // useVisibility、20 的 api、80 的 LocalBrowser（本机目标选择）、50 的 pollFailure。
 // 自带 DICT.zh/en 扩展（Object.assign，随文件一起搬来）。
 // ---- verbatim copy below ----

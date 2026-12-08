@@ -6,10 +6,11 @@
 // message into English when — and only when — the plugin UI language is English,
 // and keeps the original sentence on the failure as `rawMessage`.
 //
-// 0.6.0 W2 (i18n-02/i18n-03): the language decision is `12-i18n-lang.js`
-// `isEnglishUi()`, i.e. the same `LANG` the rest of the client's copy uses —
-// never the host page's `documentElement.lang` (branching on that made one
-// screen mix Chinese and English). The table now covers EVERY code in
+// 0.6.0 W2 (i18n-02/i18n-03) and W7c U-06: the language decision is
+// `12-i18n-lang.js` `isEnglishUi()`, i.e. the same language the rest of the
+// client's copy uses — never a direct host-page branch in the consumer. Since
+// W7c U-06 that language is: explicit plugin choice → DSH host UI language
+// (`<html lang>`) → navigator.language. The table now covers EVERY code in
 // `ERROR_CATALOG`; a code outside the catalog still gets one generic sentence.
 //
 // The contracts, all behavioural (both real parts run in a vm with a stubbed
@@ -21,7 +22,9 @@
 //     original survives as `rawMessage`;
 //   * a message that is already English is never rewritten, in either language,
 //     so a producer's own wording cannot be silently dropped;
-//   * the host page's `documentElement.lang` does not decide anything.
+//   * an explicit plugin language choice beats the DSH host UI language, and a
+//     missing/malformed host tag falls back to navigator.language (a consumer
+//     must not read `documentElement.lang` on its own).
 //
 // This is presentation only: the response body is read, never changed. The wire
 // shape stays pinned by `test/0.5.0-error-contract.test.mjs`, which this file
@@ -45,10 +48,12 @@ const LANG_BODY = LANG_PART.slice(LANG_PART.indexOf('\n') + 1)
 
 /**
  * Run the real parts and expose the helpers under test. `navigatorLanguage` is
- * the browser tag `readLang()` sees, `savedLang` an explicit earlier choice in
- * localStorage, `documentLang` the *host page* tag (which must not matter).
+ * the browser tag `readLang()` sees last, `savedLang` an explicit earlier plugin
+ * choice in localStorage, `documentLang` the DSH host UI tag in `<html lang>`
+ * (W7c U-06: the default language source when the user never pinned one); all
+ * three can be overridden per case.
  */
-function harness({ navigatorLanguage = 'zh-CN', savedLang = '', documentLang = 'zh-CN', payload = {}, status = 500 } = {}) {
+function harness({ navigatorLanguage = 'zh-CN', savedLang = '', documentLang = '', payload = {}, status = 500 } = {}) {
   const response = {
     ok: status >= 200 && status < 300,
     status,
@@ -253,24 +258,13 @@ test('CJK 检测覆盖常用与扩展区，纯英文/数字/emoji 不命中', ()
   }
 })
 
-// ── language source: plugin LANG, not the host page tag (i18n-02) ─────────
+// ── language source: 12's isEnglishUi(), host-following since W7c U-06 ─────
 
-test('插件语言是唯一来源：页面 lang=en 但插件是中文时仍显示中文', async () => {
+test('没设插件覆盖时跟随 DSH 宿主语言：宿主 en 就按英文改写（navigator 是中文也不管）', async () => {
+  const { FAILURE_EN } = harness({ documentLang: 'en-US', navigatorLanguage: 'zh-CN' })
   const failure = await failureOf({
     documentLang: 'en-US',
     navigatorLanguage: 'zh-CN',
-    payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
-    status: 400
-  })
-  assert.equal(failure.message, ZH_MESSAGE, 'documentElement.lang must not decide the copy')
-  assert.equal('rawMessage' in failure, false)
-})
-
-test('插件语言是唯一来源：页面 lang=zh 但插件是英文时也改写', async () => {
-  const { FAILURE_EN } = harness()
-  const failure = await failureOf({
-    documentLang: 'zh-CN',
-    navigatorLanguage: 'en-US',
     payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
     status: 400
   })
@@ -278,9 +272,33 @@ test('插件语言是唯一来源：页面 lang=zh 但插件是英文时也改�
   assert.equal(failure.rawMessage, ZH_MESSAGE)
 })
 
-test('没选过语言时看 navigator.language：非中文（ja-JP）落到英文界面，因此改写', async () => {
+test('没设插件覆盖时跟随 DSH 宿主语言：宿主 zh 就保留中文原句（navigator 是英文也不管）', async () => {
+  const failure = await failureOf({
+    documentLang: 'zh-CN',
+    navigatorLanguage: 'en-US',
+    payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
+    status: 400
+  })
+  assert.equal(failure.message, ZH_MESSAGE, 'the host UI language decides, not navigator.language')
+  assert.equal('rawMessage' in failure, false)
+})
+
+test('插件设置覆盖优先于宿主语言：宿主 en、用户固定 zh 时不改写', async () => {
+  const failure = await failureOf({
+    documentLang: 'en-US',
+    navigatorLanguage: 'en-US',
+    savedLang: 'zh',
+    payload: { ok: false, error: ZH_MESSAGE, code: 'ssh-agent-unavailable' },
+    status: 400
+  })
+  assert.equal(failure.message, ZH_MESSAGE, 'an explicit plugin choice wins over the host language')
+  assert.equal('rawMessage' in failure, false)
+})
+
+test('宿主没有可读语言标签时看 navigator.language：非中文（ja-JP）落到英文界面，因此改写', async () => {
   // `normalizeLang()` maps anything not starting with "zh" to en, so a Japanese
-  // browser is an English plugin UI (the supported set is zh/en only).
+  // browser is an English plugin UI (the supported set is zh/en only). The
+  // host harness here has no `<html lang>` (W7c U-06 reads it when present).
   const { currentLang, isEnglishUi, FAILURE_EN } = harness({ navigatorLanguage: 'ja-JP' })
   assert.equal(currentLang(), 'en')
   assert.equal(isEnglishUi(), true)

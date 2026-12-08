@@ -4,8 +4,8 @@
     // client's DICT. The language choice is still the user's existing one, so
     // this part reads the SAME localStorage key and applies the same
     // `navigator.language` fallback as the aggregate client (12-i18n-lang).
-    // The `terminal.*` keys and their text are byte-identical to
-    // lib/client/61-terminal-tab.js lines 12-48.
+    // The `terminal.*` keys and their text are byte-identical to the
+    // aggregate 61-terminal-tab.js lines 12-48.
     const LANG_KEY = 'dsh-ssh-remote.lang'
 
     const TERMINAL_DICT = {
@@ -65,7 +65,17 @@
       const dict = TERMINAL_DICT[LANG] || TERMINAL_DICT.en
       let text = dict[key] ?? TERMINAL_DICT.en[key] ?? key
       if (vars) {
-        for (const [name, value] of Object.entries(vars)) text = text.replaceAll(`{${name}}`, String(value))
+        for (const [name, value] of Object.entries(vars)) {
+          // Substitute through a function, not a replacement string: in a
+          // replacement string `$&`, `$'`, `` $` `` and `$$` are patterns that
+          // echo parts of the match, so a user value containing them (a path,
+          // a host name) would print mangled text. A function's return value is
+          // inserted literally. Missing names keep their `{name}` placeholder:
+          // the loop only visits the names `vars` has. Keep this identical to
+          // the aggregate `12-i18n-lang.js` t() (parity gate in
+          // test/0.6.0-w7c-split-client-parity.test.mjs).
+          text = text.replaceAll(`{${name}}`, () => String(value))
+        }
       }
       return text
     }

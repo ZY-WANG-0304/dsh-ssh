@@ -78,7 +78,7 @@
     // 不是 bug，也不在本包修复范围内。
 
     // 80-local-folder-browser 用到 62 以外、定义在聚合 10/11-i18n 里的 8 个 z.* key，
-    // 逐字取自 lib/client/10-i18n-zh.js / 11-i18n-en.js（不是重写）。
+    // 逐字取自聚合 10-i18n-zh.js / 11-i18n-en.js（不是重写）。
     Object.assign(DICT.zh, {
       'z.browserGo': '跳转',
       'z.browserShowHidden': '显示隐藏目录',

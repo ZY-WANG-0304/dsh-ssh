@@ -2,7 +2,7 @@
     // ── apply ──────────────────────────────────────────────────────────────
     // The files package's own code (not a verbatim port). S4 replaced the S3
     // placeholder with the real wiring, mirroring the aggregate files block in
-    // lib/client/90-apply.js L532-602 and the split terminal package's apply:
+    // aggregate 90-apply.js and the split terminal package's apply:
     //
     //   1. installFilesStyles()  -- mount CSS_ATOMS + CSS_FILES + CSS_TRANSFERS;
     //   2. registerFilesTabs()   -- two real tab types, four slot injections and
@@ -15,11 +15,23 @@
     //
     // Retry: the sidebar-right registry may arrive after `apply`, so the lookup
     // retries every 250 ms up to 40 times (~10 s, the same budget as the split
-    // terminal package). The chain dies with the disposer: `filesTabsDisposed`
-    // stops scheduling and the teardown clears the pending timer, so an unloaded
-    // plugin never leaves a timer behind (AGENTS §11).
+    // terminal package). A *thrown* registration is a different, transient
+    // failure: it is retried a bounded number of times (2 extra attempts, 250 ->
+    // 500 ms backoff) after rolling the partial attempt back, and only then gives
+    // up with one warning (the F-07 shape, matching the aggregate 90-apply). The
+    // chain dies with the disposer: `filesTabsDisposed` stops scheduling and the
+    // teardown clears the pending timer, so an unloaded plugin never leaves a
+    // timer behind (AGENTS §11).
     const FILES_TAB_RETRY_MS = 250
     const FILES_TAB_ATTEMPTS = 40
+    // Waiting for the registry to appear and a *thrown* registration are two
+    // different failures. A throw usually means a transient hiccup (the registry
+    // is still warming up, or a slot service is momentarily busy), so retry it a
+    // bounded number of times with growing backoff before falling back to the old
+    // "files tab missing until a reload" end state. Unbounded retries are
+    // forbidden (AGENTS §11); the 2 extra attempts ride the one tracked
+    // `filesTabTimer` slot that clearTimer()/uninstall() always clears.
+    const FILES_TAB_REGISTER_RETRIES = 2
 
     let filesTabsDisposed = false
     let filesTabTimer = 0
@@ -37,6 +49,7 @@
       tabAttempts = 0
       remoteFilesTabReady = false
       const disposers = []
+      let registerFailures = 0
 
       const clearTimer = () => {
         if (!filesTabTimer) return
@@ -51,11 +64,30 @@
         }
         remoteFilesTabReady = false
       }
-      const schedule = () => {
+      // `schedule` is the one tracked timer slot. `delayMs` lets the throw retry
+      // reuse it with its own backoff (250 ms, then 500 ms).
+      const schedule = (delayMs = FILES_TAB_RETRY_MS) => {
         if (filesTabsDisposed || filesTabTimer) return
+        filesTabTimer = setTimeout(attempt, delayMs)
+      }
+      // Waiting for the registry to appear keeps its own 40 x 250 ms (~10 s)
+      // budget; a throw must not consume it.
+      const scheduleAvailabilityRetry = () => {
         tabAttempts += 1
-        if (tabAttempts >= FILES_TAB_ATTEMPTS) return
-        filesTabTimer = setTimeout(attempt, FILES_TAB_RETRY_MS)
+        if (tabAttempts < FILES_TAB_ATTEMPTS) schedule()
+      }
+      // A throw is retried a small, finite number of times. registerFailures
+      // counts throws only, so it cannot extend or shorten the availability wait.
+      const retryRegistration = (error) => {
+        registerFailures += 1
+        if (registerFailures > FILES_TAB_REGISTER_RETRIES) {
+          // Retries exhausted; the visible end state is the same as before the
+          // fix (one warning, no files tab until the page reloads), but it is
+          // only reached after the bounded retries, not on the first hiccup.
+          console.warn('[dsh-ssh-files] files tab registration failed', error)
+          return
+        }
+        schedule(FILES_TAB_RETRY_MS * registerFailures)
       }
 
       const attempt = () => {
@@ -68,13 +100,17 @@
         // Both registries are required before anything is registered: a partial
         // attempt would otherwise register the tab types a second time on retry.
         if (!tabTypes || typeof tabTypes.register !== 'function') {
-          schedule()
+          scheduleAvailabilityRetry()
           return
         }
         if (!slots || typeof slots.register !== 'function' || typeof slots.inject !== 'function') {
-          schedule()
+          scheduleAvailabilityRetry()
           return
         }
+        // Snapshot the disposer list before registering: both tab types register
+        // before the slots, so a throw after the first registration must undo
+        // that partial attempt before the retry starts from a clean registry.
+        const mark = disposers.length
         try {
           for (const definition of [
             {
@@ -116,7 +152,13 @@
           ensureFilesCloseHandler()
           remoteFilesTabReady = true
         } catch (error) {
-          console.warn('[dsh-ssh-files] files tab registration failed', error)
+          // Undo whatever part of the registration completed (for example the tab
+          // types registered but a slot injection threw) so the retry starts from
+          // a clean registry instead of colliding with a duplicate kind.
+          for (const dispose of disposers.splice(mark)) {
+            try { dispose() } catch { /* already gone */ }
+          }
+          retryRegistration(error)
         }
       }
 

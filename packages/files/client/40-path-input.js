@@ -1,6 +1,6 @@
 // part: 40-path-input -- path input classification shared by both directory pickers
 // 路径输入分类：判定路径框里的一次输入是「跳转」还是「过滤」。
-// 逐字来自聚合 lib/client/39-path-input.js（整文件，纯逻辑、零本地依赖）；
+// 逐字来自聚合 39-path-input.js（整文件，纯逻辑、零本地依赖）；
 // 80-local-browser 与 83/84 的目录选择器共用这一份规则。
 // ---- verbatim copy below ----
     // ── Path input classification (shared by both directory pickers) ────────

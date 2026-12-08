@@ -741,7 +741,7 @@ test('F-05 /local/pick：browse 失败原因与外层失败体都不回显本机
   assert.match(browseBody.reason, /EACCES/u)
   assert.match(browseBody.reason, /\[local path\]/u)
 
-  // 2) picker 查询本身抛错 -> 400 文本失败体（同一条 sendTextFailure）。
+  // 2) picker 查询本身抛错 -> 400 的 6 字段失败体（与其它站点同一条 sendRedacted）。
   const outer = buildFiles({
     ctx: {
       get() {
@@ -774,9 +774,19 @@ test('F-05 /remote/{list,read,mkdir}：失败体也走脱敏（与 legacy sendRe
   }
 })
 
-test('F-05 形状不变：codeless 的 host not found 失败体仍是纯文本（port 测试钉住的形状）', async () => {
+test('F-05 形状对齐：codeless 的 host not found 也回 6 字段契约（W7B H-5 与单体一致）', async () => {
   const { call } = buildFiles()
   const res = await call('/ssh-remote/remote/list', getRequest('/ssh-remote/remote/list?hostId=nope'))
   assert.equal(res.statusCode, 400)
-  assert.deepEqual(payload(res), { ok: false, error: 'host not found' })
+  // Wave 7B（H-5）：这条 codeless 失败不再是 2 字段纯文本，而是和单体
+  // `sendRedactedError` 一样的 6 字段契约。文案没有可分类的码，所以 code/hint
+  // 字段存在但为空；测试钉住字段集合，避免悄悄退回旧形状。
+  assert.deepEqual(payload(res), {
+    ok: false,
+    error: 'host not found',
+    code: '',
+    hint: '',
+    hintEn: '',
+    retryable: false
+  })
 })

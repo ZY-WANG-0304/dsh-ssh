@@ -1,5 +1,5 @@
 // part: 99-footer -- loader epilogue
-    // Same epilogue shape as lib/client/99-footer.js and the split terminal
+    // Same epilogue shape as the aggregate 99-footer.js and the split terminal
     // package: the loader reads `name`, `inject` and `apply` off the module
     // exports. `t` is exported so a browser-free test can reuse the package's own
     // dictionary without a second locale implementation.

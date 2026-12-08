@@ -600,20 +600,42 @@ test('C6 真 apply() 全流程后真 ~/.dsh 快照零改动（仅 state.json 抖
     await health.json()
     await host.connectionFetch(HEALTH_PATH)
     await host.close()
-    // 真 DSH 实例（跑着这个 GUI 的进程）每 ~5s 重写 ~/.dsh/ssh-remote/state.json：那是共享
-    // 环境抖动，不是沙箱泄漏。严格比对优先进；只有差异**全部**是 state.json 时才排除该文件
-    // 重新严格比对其余全部文件与路径集合，且结果必须带 jitter:true + ignored（不许静默）。
-    const check = verifyRealStateUnchanged(realStateBefore, { jittery: ['state.json'] })
+    // 真 DSH 实例（跑着这个 GUI 的进程）每 ~5s 原子写 ~/.dsh/ssh-remote/state.json：那是共享
+    // 环境抖动，不是沙箱泄漏。写盘先落 `state.json.<pid>.<ts>.tmp` 再 rename；系统 I/O 被压满时
+    // （全量套件并发、Windows 扫描/索引短锁 rename）这个临时文件会从「几乎瞬时」变成可见上百
+    // 毫秒，逐项快照恰好撞进窗口就会看到 jittery 名单覆盖不到的 `+`/`- state.json.<pid>.<ts>.tmp`。
+    // 所以除 jittery 之外再显式声明 atomicWrites：只豁免**已列文件**的严格 `<pid>.<ts>.tmp` 形状。
+    // 严格比对仍优先，只有差异**全部**属于 state.json 家族时才排除重比；其余文件/路径变化仍红
+    // （反证见 C6b/C6c）。
+    const check = verifyRealStateUnchanged(realStateBefore, {
+      jittery: ['state.json'],
+      atomicWrites: ['state.json']
+    })
     assert.equal(check.ok, true, `真 ~/.dsh 被改动: ${check.diffs.join(', ')}`)
     assert.equal(check.target, realStateBefore.target)
     if (check.jitter) {
-      assert.deepEqual(check.ignored, ['state.json'], '抖动例外生效时必须显式报出 ignored:["state.json"]')
+      assert.deepEqual(
+        check.ignored,
+        ['state.json', 'state.json.<pid>.<ts>.tmp'],
+        '抖动例外生效时必须显式报出 ignored（含原子写临时文件形状）'
+      )
       assert.ok(
         check.diffs.every((diff) => /state\.json/u.test(diff)),
-        `抖动例外只允许覆盖 state.json，实际被忽略的条目: ${check.diffs.join(', ')}`
+        `抖动例外只允许覆盖 state.json 家族，实际被忽略的条目: ${check.diffs.join(', ')}`
       )
+      // 每条被豁免的差异必须是两种已知形状之一：state.json 的 stat 抖动，或严格数字形状的
+      // 原子写临时文件；别的形状即使名字里带 state.json 也不许混进来。
+      const STAT_JITTER = /^~ state\.json \((?:mtime|size \d+ → \d+)\)$/u
+      const ATOMIC_TEMP = /^[-+~] state\.json\.\d+\.\d+\.tmp(?: \((?:mtime|size \d+ → \d+)\))?$/u
+      for (const diff of check.diffs) {
+        assert.ok(STAT_JITTER.test(diff) || ATOMIC_TEMP.test(diff), `被豁免的差异不在已知抖动形状内: ${diff}`)
+      }
+      for (const path of check.atomicTemps) {
+        assert.match(path, /^state\.json\.\d+\.\d+\.tmp$/u, `atomicTemps 必须报实际被豁免的路径: ${path}`)
+      }
     } else {
       assert.deepEqual(check.ignored, [], '严格通过时不允许有任何排除项')
+      assert.deepEqual(check.atomicTemps, [], '严格通过时不允许覆盖任何原子写临时文件')
     }
   })
 })
@@ -671,6 +693,76 @@ test('C6b 反证：jittery 例外不会掩盖真实改动（沙箱内写入仍 o
     )
     // 抖动参数不是「放行开关」：不带 jittery 的严格口径同样红。
     assert.equal(verifyRealStateUnchanged(synthetic).ok, false, '严格口径必须同样判红')
+  } finally {
+    sandbox.dispose()
+  }
+})
+
+test('C6c 原子写临时文件例外只在显式 atomicWrites + 严格 pid.ts.tmp 形状下生效（反证）', (t) => {
+  const sandbox = createSandbox()
+  try {
+    const before = snapshotRealState(sandbox.realHome)
+    if (before.missing || before.error) {
+      t.skip(`真 ~/.dsh/ssh-remote 不可读（missing=${before.missing} error=${before.error}），合成快照反证无从下手`)
+      return
+    }
+    const baseEntries = (before.entries ?? []).map((entry) => ({ ...entry }))
+    const syntheticWith = (extra) => ({
+      ...before,
+      entries: [...baseEntries.map((entry) => ({ ...entry })), { dir: false, size: 0, mtimeMs: 1, ...extra }]
+    })
+    const FAKE_TEMP = 'state.json.17128.1700000000000.tmp'
+    const SNEAKY_TEMP = 'state.json.17128.evil.tmp'
+    const OTHER_FILE_TEMP = 'bridge.json.17128.1700000000000.tmp'
+    const NOT_REAL = 'w7c-synthetic-proof-not-a-real-file.json'
+
+    // 1) 默认口径（只给 jittery，不给 atomicWrites）：合法形状的原子写临时文件不在豁免内 → 必红。
+    const strict = verifyRealStateUnchanged(syntheticWith({ path: FAKE_TEMP }), { jittery: ['state.json'] })
+    assert.equal(strict.ok, false, `未声明 atomicWrites 时原子写临时文件必须判红: ${strict.diffs.join(', ')}`)
+    assert.ok(strict.diffs.some((diff) => diff.includes(FAKE_TEMP)), `原始差异不许被吞: ${strict.diffs.join(', ')}`)
+    assert.equal(strict.jitter, false, '名单外差异存在时不许标成抖动例外')
+
+    // 2) 显式 atomicWrites：同一合成 before → 绿，且 ignored/atomicTemps 显式可见。
+    const excused = verifyRealStateUnchanged(syntheticWith({ path: FAKE_TEMP }), {
+      jittery: ['state.json'],
+      atomicWrites: ['state.json']
+    })
+    assert.equal(excused.ok, true, `显式 atomicWrites 应豁免合法形状的临时文件: ${excused.diffs.join(', ')}`)
+    assert.equal(excused.jitter, true, '豁免生效时必须标成抖动例外')
+    assert.deepEqual(excused.ignored, ['state.json', 'state.json.<pid>.<ts>.tmp'])
+    assert.deepEqual(excused.atomicTemps, [FAKE_TEMP], 'atomicTemps 必须报出实际被豁免的临时文件路径')
+    assert.ok(
+      excused.diffs.some((diff) => diff.includes(FAKE_TEMP)),
+      `被豁免的原始 diff 仍要可见（不许静默）: ${excused.diffs.join(', ')}`
+    )
+
+    // 3) 形状不严格 / 文件不在名单 → 仍红（例外不是前缀白名单）。
+    const sneaky = verifyRealStateUnchanged(syntheticWith({ path: SNEAKY_TEMP }), {
+      jittery: ['state.json'],
+      atomicWrites: ['state.json']
+    })
+    assert.equal(sneaky.ok, false, '非 <pid>.<ts> 数字形状的 tmp 文件名必须判红，不许被前缀放过')
+    assert.ok(sneaky.diffs.some((diff) => diff.includes(SNEAKY_TEMP)), `sneaky 差异必须保留: ${sneaky.diffs.join(', ')}`)
+    assert.equal(sneaky.jitter, false)
+
+    const otherFile = verifyRealStateUnchanged(syntheticWith({ path: OTHER_FILE_TEMP }), {
+      jittery: ['state.json'],
+      atomicWrites: ['state.json']
+    })
+    assert.equal(otherFile.ok, false, 'atomicWrites 只豁免显式列出的文件，其它文件的临时文件必须判红')
+    assert.ok(
+      otherFile.diffs.some((diff) => diff.includes(OTHER_FILE_TEMP)),
+      `其它文件的差异必须保留: ${otherFile.diffs.join(', ')}`
+    )
+
+    // 4) 同时出现合法原子写临时文件与真正的名单外新增文件：整体仍必须红，且原始差异一条不吞。
+    const mixedBefore = syntheticWith({ path: FAKE_TEMP })
+    mixedBefore.entries.push({ path: NOT_REAL, dir: false, size: 0, mtimeMs: 1 })
+    const mixed = verifyRealStateUnchanged(mixedBefore, { jittery: ['state.json'], atomicWrites: ['state.json'] })
+    assert.equal(mixed.ok, false, '有名单外持久文件时，合法原子写临时文件不能把整条比对变成绿灯')
+    assert.equal(mixed.jitter, false, '存在名单外差异时不许标成抖动例外')
+    assert.ok(mixed.diffs.some((diff) => diff.includes(NOT_REAL)), `名单外持久文件必须保留: ${mixed.diffs.join(', ')}`)
+    assert.ok(mixed.diffs.some((diff) => diff.includes(FAKE_TEMP)), `被判红时全部原始差异都要保留: ${mixed.diffs.join(', ')}`)
   } finally {
     sandbox.dispose()
   }

@@ -5,6 +5,7 @@
 // the in-memory host record keeps them so the UI and SSH transport read a
 // single shape, while save() strips them from the file.
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { chmod, copyFile, mkdir, open, readFile, readdir, rename, stat, unlink } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -27,6 +28,14 @@ const RENAME_RETRY_DELAYS = [20, 50, 100]
 // health) into one whole-file write. 400 ms keeps the loss window tiny while
 // catching the startup storm of per-device/per-workspace patches.
 const SAVE_SOON_MS = 400
+
+// W7C/F1: which store's mutation critical section the current async execution
+// belongs to. Every store serialises its own writes; the token is propagated by
+// AsyncLocalStorage so a write method called from inside runExclusive() runs
+// inline instead of queueing behind itself (which would deadlock). A timer that
+// fires after its mutation finished keeps a stale token: `active` is false by
+// then, so its save() still takes a normal queue slot.
+const mutationContext = new AsyncLocalStorage()
 
 const sleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms)
@@ -386,6 +395,40 @@ function mergeSettingsBag(memorySettings, diskSettings, baseline = {}) {
 }
 
 /**
+ * Copy a JSON-shaped record for an H-1 rollback snapshot.
+ *
+ * The write methods (`upsertHost`, `removeHost`, `patchHost`, …) commit the
+ * in-memory state before `save()` resolves. When that write fails the caller
+ * gets a failure response, so memory must be put back exactly as it was — this
+ * copy is what the catch block restores. Object identity is deliberately not
+ * kept here: records are plain JSON data, and a fresh copy cannot be mutated
+ * through a reference someone else still holds.
+ */
+function cloneRecord(value) {
+  if (Array.isArray(value)) return value.map((item) => cloneRecord(item))
+  if (value && typeof value === 'object') {
+    const copy = {}
+    for (const [key, item] of Object.entries(value)) copy[key] = cloneRecord(item)
+    return copy
+  }
+  return value
+}
+
+/**
+ * Restore one record in place from its snapshot. The object identity is kept on
+ * purpose (routes, the id index and the UI cache hold references to it), and
+ * keys that did not exist before are removed, so a failed edit cannot leave a
+ * new field behind.
+ */
+function restoreRecord(target, snapshot) {
+  for (const key of Object.keys(target)) {
+    if (!Object.hasOwn(snapshot, key)) delete target[key]
+  }
+  for (const [key, value] of Object.entries(snapshot)) target[key] = cloneRecord(value)
+  return target
+}
+
+/**
  * Write one JSON file atomically.
  *
  * temp file -> fsync -> rename with a short retry loop -> chmod. The rename is
@@ -544,6 +587,12 @@ export class RemoteStore {
     // Writes are serialised through one chain; the debounce coalesces bursts
     // into one whole-file save (ST-03).
     this.writeChain = Promise.resolve()
+    // W7C/F1: one queue for every mutating write. `writeChain` above only
+    // serialises the file writes; this queue turns "snapshot -> change memory ->
+    // save() -> (restore on failure)" into one critical section, so a failed
+    // rollback can no longer overwrite a concurrent write that already
+    // committed. See runExclusive().
+    this.mutationQueue = Promise.resolve()
     this.writeJson = typeof writeJson === 'function' ? writeJson : writeJsonAtomic
     this.onWrite = typeof onWrite === 'function' ? onWrite : null
     this.saveDelayMs = Number.isFinite(Number(saveDelayMs)) ? Math.max(0, Number(saveDelayMs)) : SAVE_SOON_MS
@@ -551,6 +600,9 @@ export class RemoteStore {
     this.savePending = false
     this.batchDepth = 0
     this.batchDirty = false
+    // W7C/F8: the open batch transaction (snapshots + queue barrier + deferred
+    // side effects). See beginBatch()/endBatch().
+    this.batchTxn = null
     // O(1) id lookups (ST-12). Rebuilt on load and kept in sync by the upsert /
     // remove methods; host()/workspace() fall back to a linear scan (and repair
     // the index) if a caller edits the arrays directly.
@@ -1007,7 +1059,82 @@ export class RemoteStore {
     return backup
   }
 
+  /**
+   * W7C/F1: run one in-memory mutation inside this store's serialised critical
+   * section.
+   *
+   * Why: the H-1 rollback restores a snapshot taken before the change. When two
+   * writes overlap, the earlier failure could roll the later, already committed
+   * change back — the user sees a 200 answer whose data silently disappears.
+   * Every mutating write method (and the route-level direct edits in
+   * `lib/routes/hosts.js`) therefore runs here, so "snapshot -> change memory ->
+   * save() -> rollback" cannot interleave: the next queued write starts only
+   * after the previous one committed or rolled back.
+   *
+   * - A failed mutation rejects its caller but never blocks the queue.
+   * - A nested call made from inside the same critical section runs inline: a
+   *   route helper or a future `runExclusive(() => store.patchHost(...))` must
+   *   not wait for itself (that would deadlock). The AsyncLocalStorage context
+   *   makes this re-entrancy explicit.
+   * - Reads never enter this queue.
+   *
+   * The callback must perform its memory change and its `save()` call inside the
+   * same critical section; `save()` detects this context and writes immediately
+   * instead of taking a second queue slot.
+   */
+  runExclusive(fn) {
+    const current = mutationContext.getStore()
+    if (current && current.store === this && current.active) {
+      // W7C/F8: the first writes of a batch have to wait until the mutations
+      // that were already queued when the batch opened finish — the batch's
+      // first snapshot must not be taken over a half-applied state. After the
+      // batch holds the queue `ready` is resolved and batch writes run inline.
+      if (current.batch) return current.batch.ready.then(() => fn())
+      return Promise.resolve().then(fn)
+    }
+    const run = this.mutationQueue.then(() => {
+      const token = { store: this, active: true }
+      return mutationContext.run(token, async () => {
+        try {
+          return await fn()
+        } finally {
+          token.active = false
+        }
+      })
+    })
+    // The queue tail never rejects: one failed write must not block the rest.
+    this.mutationQueue = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  /** True when the current execution already holds this store's write queue. */
+  inMutation() {
+    const current = mutationContext.getStore()
+    return Boolean(current && current.store === this && current.active)
+  }
+
   async save() {
+    this.assertWritable()
+    // Inside beginBatch()/endBatch() the write is deferred to the batch end.
+    if (this.batchDepth > 0) {
+      this.batchDirty = true
+      return undefined
+    }
+    this.cancelScheduledSave()
+    // W7C/F1: inside a mutation the caller already holds the queue, so write
+    // inline; outside, take a queue slot first. Without that slot a debounced or
+    // explicit save could slip between another mutation's snapshot and its
+    // commit/rollback and write that refused change to disk before it is
+    // rolled back (making "save failed" and "disk content" disagree).
+    if (this.inMutation()) return this.writeStateNow()
+    return this.runExclusive(() => this.writeStateNow())
+  }
+
+  /**
+   * Reject a write this store may not perform (unreadable or newer state.json).
+   * Shared by `save()` and the batch flush so both keep the same error contract.
+   */
+  assertWritable() {
     if (this.loadError) {
       throw new Error(`state.json 不可用，已拒绝覆盖: ${this.loadError?.message || this.loadError}`)
     }
@@ -1017,12 +1144,26 @@ export class RemoteStore {
         { code: 'store-version-ahead', retryable: false }
       )
     }
-    // Inside beginBatch()/endBatch() the write is deferred to the batch end.
-    if (this.batchDepth > 0) {
-      this.batchDirty = true
-      return undefined
-    }
+  }
+
+  /**
+   * W7C/F8: the one whole-file write `endBatch()` performs while it owns the
+   * mutation queue barrier. Cannot go through `save()`: a save issued outside a
+   * mutation context would take a new queue slot, and that slot can only run
+   * after this batch releases the barrier — waiting for itself would deadlock.
+   */
+  async flushBatchWrite() {
+    this.assertWritable()
     this.cancelScheduledSave()
+    return this.writeStateNow()
+  }
+
+  /**
+   * The actual whole-file write behind `save()` and `flushBatchWrite()`. Must
+   * only be called while the caller holds the mutation queue (directly or
+   * through runExclusive/batch barrier) and therefore sees a stable memory state.
+   */
+  async writeStateNow() {
     const write = this.writeJson
     this.writeChain = this.writeChain
       .catch(() => {})
@@ -1091,17 +1232,195 @@ export class RemoteStore {
     return await this.writeChain
   }
 
-  /** Coalesce every save inside a batch into one write; nested batches are safe. */
+  /**
+   * Coalesce every save inside a batch into one write; nested batches are safe.
+   *
+   * W7C/F8: a batch is a real transaction now. It changes several records and
+   * writes only at the end, so it must not share the window with other writes
+   * (their commit could land in memory/disk between batch steps, and a failure
+   * rollback of either side could erase the other). The first `beginBatch()`
+   * therefore puts a hold on the mutation queue: every write that was queued
+   * before it drains first, and every write issued while the batch is open waits
+   * until `endBatch()` commits or rolls back. Batch writes themselves bypass the
+   * hold through the AsyncLocalStorage token below (`runExclusive()` waits for
+   * `txn.ready` and then runs inline).
+   *
+   * `beginBatch()` from inside a store mutation already owns the queue, so it
+   * skips the hold (waiting for a queue it owns would deadlock). Overlapping
+   * batches opened by different async chains join the open transaction: they
+   * commit or roll back together, matching the old shared `batchDepth` shape.
+   */
   beginBatch() {
+    const current = mutationContext.getStore()
+    const open = this.batchDepth > 0 ? this.batchTxn : null
+    const inContext = Boolean(current && current.store === this && current.active && current.batch === open)
+    if (open && inContext) {
+      // Nested batch inside the same critical section: one level deeper.
+      this.batchDepth += 1
+      return
+    }
+    if (open) {
+      // A second batch started from another async chain while one is open: join
+      // it instead of queuing behind a barrier only that transaction releases.
+      // Both callers then share one flush/rollback (documented: overlapping
+      // batches commit or fail together). Inside a mutation there is no barrier
+      // to bypass — the mutation already owns the queue — so no token is added.
+      if (!this.inMutation()) {
+        const token = { store: this, active: true, batch: open }
+        open.tokens.push(token)
+        mutationContext.enterWith(token)
+      }
+      this.batchDepth += 1
+      return
+    }
+    const txn = {
+      // kind:id -> { kind, id, snapshot } for every record the batch changes
+      records: new Map(),
+      // Whole-list snapshot, only taken when the batch removes a record
+      state: null,
+      // Side effects that may only run after the batch write really commits
+      afterCommit: [],
+      // AsyncLocalStorage tokens of every context that joined this batch
+      tokens: [],
+      // True when this transaction put the hold on the mutation queue
+      barrier: false,
+      // Resolves once the batch owns the mutation queue
+      ready: Promise.resolve(),
+      release: null
+    }
+    this.batchTxn = txn
+    // A batch opened from inside a store mutation already owns the queue: holding
+    // it again would wait for itself, and the token below would be left on the
+    // surrounding mutation's context after endBatch(), so a later save() would
+    // queue behind a slot that is waiting for itself. In that shape the mutation
+    // itself provides the serialisation.
+    if (!this.inMutation()) {
+      txn.barrier = true
+      let markReady
+      txn.ready = new Promise((resolve) => { markReady = resolve })
+      const hold = this.mutationQueue.then(() => new Promise((resolve) => {
+        txn.release = resolve
+        markReady()
+      }))
+      this.mutationQueue = hold.then(() => undefined, () => undefined)
+      const token = { store: this, active: true, batch: txn }
+      txn.tokens.push(token)
+      mutationContext.enterWith(token)
+    }
     this.batchDepth += 1
   }
 
+  /**
+   * Close one batch level; the outermost close writes once and, if that write is
+   * refused, restores every record the batch changed before rethrowing.
+   *
+   * The restore runs while the batch still owns the mutation queue, so the
+   * writes that were waiting behind the batch start from the rolled-back state
+   * (never from a state the user was told failed).
+   */
   async endBatch() {
     if (this.batchDepth > 0) this.batchDepth -= 1
     if (this.batchDepth > 0) return undefined
-    if (!this.batchDirty) return undefined
+    const txn = this.batchTxn
+    const dirty = this.batchDirty
+    this.batchTxn = null
     this.batchDirty = false
-    return await this.save()
+    if (!txn) return undefined
+    let failure = null
+    const flush = () => this.flushBatchWrite()
+    try {
+      // With a barrier the flush must run inline: a queue slot could only start
+      // after this batch releases the hold it is waiting for. A batch opened
+      // inside a mutation has no hold, so its flush takes the queue slot like any
+      // other write (it runs inline when the caller still owns that mutation).
+      if (dirty) await (txn.barrier ? flush() : this.runExclusive(flush))
+    } catch (error) {
+      failure = error
+      try {
+        this.restoreBatch(txn)
+      } catch (restoreError) {
+        // Never mask the write failure: the caller must still answer 400.
+        this.log('warn', `批处理回滚失败（${restoreError?.code || 'unknown'}）`)
+      }
+    } finally {
+      for (const token of txn.tokens) token.active = false
+      if (typeof txn.release === 'function') txn.release()
+    }
+    if (failure) throw failure
+    // The batch write committed: now the deferred cleanups may run.
+    for (const task of txn.afterCommit) {
+      try {
+        await task()
+      } catch (error) {
+        this.log('warn', `批处理提交后的清理失败（${error?.code || 'unknown'}）`)
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * W7C/F8: remember what one record looked like before a batch changed it, so
+   * a refused `endBatch()` can put memory back exactly as it was. The first
+   * snapshot of a record wins: later batch steps build on the earlier change and
+   * the rollback target is always the pre-batch state. `record === null` means
+   * "did not exist before the batch" (the rollback removes it again).
+   */
+  captureBatchRecord(kind, id, record) {
+    const txn = this.batchTxn
+    if (!txn || this.batchDepth <= 0) return
+    const key = `${kind}:${String(id ?? '')}`
+    if (txn.records.has(key)) return
+    txn.records.set(key, { kind, id: String(id ?? ''), snapshot: record ? cloneRecord(record) : null })
+  }
+
+  /**
+   * W7C/F8: `removeHost`/`removeWorkspace` replace whole lists and indexes, so a
+   * single record snapshot cannot undo them. Capture those references instead; a
+   * refused `endBatch()` restores the lists first and then reapplies the
+   * per-record snapshots taken earlier in the same batch.
+   */
+  captureBatchState() {
+    const txn = this.batchTxn
+    if (!txn || this.batchDepth <= 0 || txn.state) return
+    txn.state = {
+      hosts: this.state.hosts,
+      workspaces: this.state.workspaces,
+      settings: cloneRecord(this.state.settings),
+      secretReads: new Map(this.secretReads)
+    }
+  }
+
+  /** Undo every in-memory change a failed batch made (see captureBatchRecord). */
+  restoreBatch(txn) {
+    if (txn.state) {
+      this.state.hosts = txn.state.hosts
+      this.state.workspaces = txn.state.workspaces
+      this.state.settings = txn.state.settings
+      this.secretReads = txn.state.secretReads
+    }
+    for (const entry of txn.records.values()) {
+      const list = entry.kind === 'host' ? this.state.hosts : this.state.workspaces
+      const target = list.find((row) => String(row?.id) === entry.id) || null
+      if (entry.snapshot === null) {
+        if (entry.kind === 'host') this.state.hosts = this.state.hosts.filter((row) => String(row?.id) !== entry.id)
+        else this.state.workspaces = this.state.workspaces.filter((row) => String(row?.id) !== entry.id)
+      } else if (target) {
+        restoreRecord(target, entry.snapshot)
+      }
+    }
+    this.rebuildIndexes()
+  }
+
+  /**
+   * W7C/F8: defer a side effect that must describe a committed write (credential
+   * removal, a "removed" log line) until `endBatch()` really writes. Returns true
+   * when it was deferred; the caller runs it immediately outside a batch.
+   */
+  deferBatchCommit(task) {
+    const txn = this.batchTxn
+    if (!txn || this.batchDepth <= 0 || typeof task !== 'function') return false
+    txn.afterCommit.push(task)
+    return true
   }
 
   /** Flush and release timers (plugin dispose hook; see w1 report wiring note). */
@@ -1372,143 +1691,220 @@ export class RemoteStore {
   }
 
   async upsertHost(input) {
-    const now = nowIso()
-    const id = input.id || randomId('host')
-    const existing = this.host(id)
-    const kind = input.kind === 'wsl' || input.kind === 'docker' ? input.kind : 'ssh'
-    // `agent` keeps no credential of its own: the ssh-agent already holds the
-    // key. It must survive normalize instead of collapsing to `password`.
-    const authKind = input.auth?.kind === 'key' || input.auth?.kind === 'agent' ? input.auth.kind : 'password'
-    // A blank password/passphrase in the form means "keep the saved one": with
-    // on-demand hydration the record may already hold the value read from the
-    // OS store, and dropping it here would force another (slow) store read.
-    const inputPassword = String(input.auth?.password ?? '')
-    const inputPassphrase = String(input.auth?.passphrase ?? '')
-    const existingPassword = String(existing?.auth?.password ?? '')
-    const existingPassphrase = String(existing?.auth?.passphrase ?? '')
-    const record = {
-      id,
-      kind,
-      name: String(input.name || input.host || input.distro || input.container || id).trim(),
-      host: String(input.host || '').trim(),
-      port: Number(input.port) || 22,
-      username: String(input.username || 'root').trim(),
-      auth: authKind === 'agent'
-        ? { kind: 'agent' }
-        : {
-            kind: authKind,
-            password: authKind === 'key' ? '' : (inputPassword || existingPassword),
-            privateKeyPath: authKind === 'key' ? String(input.auth?.privateKeyPath ?? '') : '',
-            passphrase: authKind === 'key' ? (inputPassphrase || existingPassphrase) : ''
-          },
-      hostKeyMode: ['accept-new', 'verify', 'off'].includes(input.hostKeyMode) ? input.hostKeyMode : 'accept-new',
-      assetInstallMode: ['local-download-upload', 'remote-download'].includes(input.assetInstallMode)
-        ? input.assetInstallMode
-        : (existing?.assetInstallMode || 'local-download-upload'),
-      defaultPath: String(input.defaultPath || '~').trim() || '~',
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-      // Device metadata is discovered from the host, not edited in the form.
-      // Keep it across edits and save cycles.
-      deviceId: String(input.deviceId ?? existing?.deviceId ?? ''),
-      hostname: String(input.hostname ?? existing?.hostname ?? ''),
-      osUser: String(input.osUser ?? existing?.osUser ?? ''),
-      runtimeVersion: String(input.runtimeVersion ?? existing?.runtimeVersion ?? ''),
-      infoCheckedAt: String(input.infoCheckedAt ?? existing?.infoCheckedAt ?? ''),
-      serviceState: input.serviceState || existing?.serviceState || 'running',
-      serviceLogs: Array.isArray(input.serviceLogs)
-        ? input.serviceLogs.slice(-60)
-        : (Array.isArray(existing?.serviceLogs) ? existing.serviceLogs : []),
-      stoppedAt: String(input.stoppedAt ?? existing?.stoppedAt ?? ''),
-      disconnectedAt: String(input.disconnectedAt ?? existing?.disconnectedAt ?? ''),
-      lastOnlineAt: String(input.lastOnlineAt ?? existing?.lastOnlineAt ?? '')
-    }
-    if (kind === 'wsl') {
-      record.distro = String(input.distro || '').trim()
-      record.user = String(input.user || '').trim()
-      record.host = record.distro || 'WSL'
-      record.username = record.user
-    } else if (kind === 'docker') {
-      record.container = String(input.container || '').trim()
-      record.image = String(input.image || existing?.image || '').trim()
-      record.host = record.container
-      record.username = String(input.user || '').trim()
-    }
-    if (kind === 'ssh' && !record.host) throw new Error('host is required')
-    if (kind === 'docker' && !record.container) throw new Error('容器名或 ID 不能为空')
-    // Routes survive device edits (0.4.x forms only know host/port/username).
-    // A brand-new device starts with the same implicit single line migration
-    // gives older records, so every device always has at least one route.
-    const previousRoutes = Array.isArray(existing?.routes) && existing.routes.length > 0
-      ? existing.routes
-      : null
-    if (previousRoutes) {
-      // Editing the device address used to be enough to move the connection.
-      // Keep that true: routes that pointed at the old address follow it.
-      const oldHost = String(existing.host || '')
-      const oldPort = Number(existing.port) || 22
-      const oldUser = String(existing.username || '')
-      const newPort = Number(record.port) || 22
-      for (const route of previousRoutes) {
-        if (String(route.host || '') !== oldHost) continue
-        if ((Number(route.port) || 22) !== oldPort) continue
-        if (String(route.username || '') !== oldUser) continue
-        route.host = record.host
-        route.port = newPort
-        route.username = record.username
+    return this.runExclusive(async () => {
+      const now = nowIso()
+      const id = input.id || randomId('host')
+      const existing = this.host(id)
+      // H-1: an edit mutates the record (and, in place, its routes) before save().
+      // A refused write means the request failed, so every field of the old
+      // record is snapshotted here and restored below.
+      const previousRecord = existing ? cloneRecord(existing) : null
+      const hadSecretRead = this.secretReads.has(String(id))
+      const previousSecretRead = this.secretReads.get(String(id))
+      const kind = input.kind === 'wsl' || input.kind === 'docker' ? input.kind : 'ssh'
+      // `agent` keeps no credential of its own: the ssh-agent already holds the
+      // key. It must survive normalize instead of collapsing to `password`.
+      const authKind = input.auth?.kind === 'key' || input.auth?.kind === 'agent' ? input.auth.kind : 'password'
+      // A blank password/passphrase in the form means "keep the saved one": with
+      // on-demand hydration the record may already hold the value read from the
+      // OS store, and dropping it here would force another (slow) store read.
+      const inputPassword = String(input.auth?.password ?? '')
+      const inputPassphrase = String(input.auth?.passphrase ?? '')
+      const existingPassword = String(existing?.auth?.password ?? '')
+      const existingPassphrase = String(existing?.auth?.passphrase ?? '')
+      const record = {
+        id,
+        kind,
+        name: String(input.name || input.host || input.distro || input.container || id).trim(),
+        host: String(input.host || '').trim(),
+        port: Number(input.port) || 22,
+        username: String(input.username || 'root').trim(),
+        auth: authKind === 'agent'
+          ? { kind: 'agent' }
+          : {
+              kind: authKind,
+              password: authKind === 'key' ? '' : (inputPassword || existingPassword),
+              privateKeyPath: authKind === 'key' ? String(input.auth?.privateKeyPath ?? '') : '',
+              passphrase: authKind === 'key' ? (inputPassphrase || existingPassphrase) : ''
+            },
+        hostKeyMode: ['accept-new', 'verify', 'off'].includes(input.hostKeyMode) ? input.hostKeyMode : 'accept-new',
+        assetInstallMode: ['local-download-upload', 'remote-download'].includes(input.assetInstallMode)
+          ? input.assetInstallMode
+          : (existing?.assetInstallMode || 'local-download-upload'),
+        defaultPath: String(input.defaultPath || '~').trim() || '~',
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+        // Device metadata is discovered from the host, not edited in the form.
+        // Keep it across edits and save cycles.
+        deviceId: String(input.deviceId ?? existing?.deviceId ?? ''),
+        hostname: String(input.hostname ?? existing?.hostname ?? ''),
+        osUser: String(input.osUser ?? existing?.osUser ?? ''),
+        runtimeVersion: String(input.runtimeVersion ?? existing?.runtimeVersion ?? ''),
+        infoCheckedAt: String(input.infoCheckedAt ?? existing?.infoCheckedAt ?? ''),
+        serviceState: input.serviceState || existing?.serviceState || 'running',
+        serviceLogs: Array.isArray(input.serviceLogs)
+          ? input.serviceLogs.slice(-60)
+          : (Array.isArray(existing?.serviceLogs) ? existing.serviceLogs : []),
+        stoppedAt: String(input.stoppedAt ?? existing?.stoppedAt ?? ''),
+        disconnectedAt: String(input.disconnectedAt ?? existing?.disconnectedAt ?? ''),
+        lastOnlineAt: String(input.lastOnlineAt ?? existing?.lastOnlineAt ?? '')
       }
-      record.routes = previousRoutes
-      const activeId = String(existing.activeRouteId || '')
-      record.activeRouteId = previousRoutes.some((route) => String(route.id) === activeId)
-        ? activeId
-        : previousRoutes[0].id
-    } else {
-      const route = defaultRoute(record)
-      record.routes = [route]
-      record.activeRouteId = route.id
-    }
-    record.forwards = Array.isArray(existing?.forwards) ? existing.forwards : []
-    await this.persistSecrets(record, existing)
-    if (existing) {
-      Object.assign(existing, record)
-      this.hostIndex.set(String(existing.id), existing)
-    } else {
-      this.state.hosts.push(record)
-      this.hostIndex.set(String(record.id), record)
-    }
-    await this.save()
-    return record
+      if (kind === 'wsl') {
+        record.distro = String(input.distro || '').trim()
+        record.user = String(input.user || '').trim()
+        record.host = record.distro || 'WSL'
+        record.username = record.user
+      } else if (kind === 'docker') {
+        record.container = String(input.container || '').trim()
+        record.image = String(input.image || existing?.image || '').trim()
+        record.host = record.container
+        record.username = String(input.user || '').trim()
+      }
+      if (kind === 'ssh' && !record.host) throw new Error('host is required')
+      if (kind === 'docker' && !record.container) throw new Error('容器名或 ID 不能为空')
+      // The credential store is written before the record is touched: if it
+      // throws, memory still holds the old record (no rollback needed here).
+      await this.persistSecrets(record, existing)
+      // Routes survive device edits (0.4.x forms only know host/port/username).
+      // A brand-new device starts with the same implicit single line migration
+      // gives older records, so every device always has at least one route.
+      const previousRoutes = Array.isArray(existing?.routes) && existing.routes.length > 0
+        ? existing.routes
+        : null
+      // W7C/F8: when this upsert is part of a batch, remember the record before
+      // the edit so a refused endBatch() can restore it (null = it is new).
+      this.captureBatchRecord('host', id, existing)
+      try {
+        if (previousRoutes) {
+          // Editing the device address used to be enough to move the connection.
+          // Keep that true: routes that pointed at the old address follow it.
+          const oldHost = String(existing.host || '')
+          const oldPort = Number(existing.port) || 22
+          const oldUser = String(existing.username || '')
+          const newPort = Number(record.port) || 22
+          for (const route of previousRoutes) {
+            if (String(route.host || '') !== oldHost) continue
+            if ((Number(route.port) || 22) !== oldPort) continue
+            if (String(route.username || '') !== oldUser) continue
+            route.host = record.host
+            route.port = newPort
+            route.username = record.username
+          }
+          record.routes = previousRoutes
+          const activeId = String(existing.activeRouteId || '')
+          record.activeRouteId = previousRoutes.some((route) => String(route.id) === activeId)
+            ? activeId
+            : previousRoutes[0].id
+        } else {
+          const route = defaultRoute(record)
+          record.routes = [route]
+          record.activeRouteId = route.id
+        }
+        record.forwards = Array.isArray(existing?.forwards) ? existing.forwards : []
+        if (existing) {
+          Object.assign(existing, record)
+          this.hostIndex.set(String(existing.id), existing)
+        } else {
+          this.state.hosts.push(record)
+          this.hostIndex.set(String(record.id), record)
+        }
+        await this.save()
+      } catch (error) {
+        if (existing) {
+          restoreRecord(existing, previousRecord)
+          this.hostIndex.set(String(existing.id), existing)
+        } else {
+          this.state.hosts = this.state.hosts.filter((row) => row !== record)
+          this.hostIndex.delete(String(id))
+        }
+        // persistSecrets may have dropped the "credential already read" cache;
+        // after the rollback the old in-memory record is authoritative again.
+        if (hadSecretRead) this.secretReads.set(String(id), previousSecretRead)
+        else this.secretReads.delete(String(id))
+        throw error
+      }
+      return record
+    })
   }
 
   async removeHost(id, { cascade = false } = {}) {
-    const used = this.state.workspaces.filter((row) => row.hostId === id)
-    if (used.length > 0 && !cascade) {
-      throw new Error(`host still owns ${used.length} remote workspace(s); delete them first`)
-    }
-    const removedHost = this.host(id)
-    if (cascade) {
-      // 移除设备: drop this computer's connections, credentials and
-      // project records. Remote services and project data are untouched.
-      for (const row of this.state.workspaces) {
-        if (row.hostId === id) this.workspaceIndex.delete(String(row.id))
+    return this.runExclusive(async () => {
+      const used = this.state.workspaces.filter((row) => row.hostId === id)
+      if (used.length > 0 && !cascade) {
+        throw new Error(`host still owns ${used.length} remote workspace(s); delete them first`)
       }
-      this.state.workspaces = this.state.workspaces.filter((row) => row.hostId !== id)
-    }
-    this.state.hosts = this.state.hosts.filter((row) => row.id !== id)
-    this.hostIndex.delete(String(id))
-    this.secretReads.delete(String(id))
-    // 0.6.0 B-02: other devices' lines may name this one as their jump host.
-    // A dangling `via` would fail only at connect time, so clear it here —
-    // dropping the field is exactly "direct again" and the user is told why.
-    const cleared = this.clearJumpReferences(id)
-    if (cleared.length > 0) {
-      const routes = cleared.map((row) => `${row.hostName || row.hostId} 的线路 ${row.routeId}`).join('、')
-      this.log('info', `已清除 ${cleared.length} 条指向已删除设备的跳板设置：${routes}`)
-    }
-    if (removedHost?.auth?.secretBackend) await this.secretStore?.remove(id)
-    if (this.state.settings?.defaultHostId === id) this.state.settings.defaultHostId = ''
-    await this.save()
-    return used
+      const removedHost = this.host(id)
+      // H-1: the removal edits both record lists, both id indexes, the deleted
+      // device's credential cache, other devices' `route.via` and the default
+      // setting. Snapshot all of it so a refused write leaves no trace.
+      const previousHosts = this.state.hosts
+      const previousWorkspaces = this.state.workspaces
+      const previousHostIndex = new Map(this.hostIndex)
+      const previousWorkspaceIndex = new Map(this.workspaceIndex)
+      const previousDefaultHostId = this.state.settings?.defaultHostId
+      const hadSecretRead = this.secretReads.has(String(id))
+      const previousSecretRead = this.secretReads.get(String(id))
+      const jumpReferences = []
+      for (const host of this.state.hosts) {
+        if (!Array.isArray(host?.routes)) continue
+        for (const route of host.routes) {
+          if (route && Object.hasOwn(route, 'via')) jumpReferences.push([route, cloneRecord(route.via)])
+        }
+      }
+      let cleared = []
+      // W7C/F8: a batch defers the write, so the arrays/indexes this removal
+      // replaces need a whole-state snapshot for the batch rollback.
+      this.captureBatchState()
+      try {
+        if (cascade) {
+          // 移除设备: drop this computer's connections, credentials and
+          // project records. Remote services and project data are untouched.
+          for (const row of this.state.workspaces) {
+            if (row.hostId === id) this.workspaceIndex.delete(String(row.id))
+          }
+          this.state.workspaces = this.state.workspaces.filter((row) => row.hostId !== id)
+        }
+        this.state.hosts = this.state.hosts.filter((row) => row.id !== id)
+        this.hostIndex.delete(String(id))
+        this.secretReads.delete(String(id))
+        // 0.6.0 B-02: other devices' lines may name this one as their jump host.
+        // A dangling `via` would fail only at connect time, so clear it here —
+        // dropping the field is exactly "direct again" and the user is told why.
+        cleared = this.clearJumpReferences(id)
+        if (this.state.settings?.defaultHostId === id) this.state.settings.defaultHostId = ''
+        await this.save()
+      } catch (error) {
+        this.state.hosts = previousHosts
+        this.state.workspaces = previousWorkspaces
+        this.hostIndex = previousHostIndex
+        this.workspaceIndex = previousWorkspaceIndex
+        if (this.state.settings) this.state.settings.defaultHostId = previousDefaultHostId
+        for (const [route, via] of jumpReferences) route.via = cloneRecord(via)
+        if (hadSecretRead) this.secretReads.set(String(id), previousSecretRead)
+        else this.secretReads.delete(String(id))
+        throw error
+      }
+      // Only after the write committed: the credential-store removal and the
+      // user-facing log line must describe a removal that really happened (H-1).
+      // Inside a batch the write is only deferred, so both wait for endBatch()
+      // to commit; otherwise a refused batch would delete the credential of a
+      // device it just restored.
+      const commitSideEffects = async () => {
+        if (removedHost?.auth?.secretBackend) {
+          try {
+            await this.secretStore?.remove(id)
+          } catch (error) {
+            this.log('warn', `删除系统凭据失败（${error?.code || 'unknown'}）`)
+          }
+        }
+        if (cleared.length > 0) {
+          const routes = cleared.map((row) => `${row.hostName || row.hostId} 的线路 ${row.routeId}`).join('、')
+          this.log('info', `已清除 ${cleared.length} 条指向已删除设备的跳板设置：${routes}`)
+        }
+      }
+      if (!this.deferBatchCommit(commitSideEffects)) await commitSideEffects()
+      return used
+    })
   }
 
   /**
@@ -1538,11 +1934,23 @@ export class RemoteStore {
   }
 
   async patchHost(id, patch) {
-    const host = this.host(id)
-    if (!host) return null
-    Object.assign(host, patch, { updatedAt: nowIso() })
-    await this.save()
-    return host
+    return this.runExclusive(async () => {
+      const host = this.host(id)
+      if (!host) return null
+      // W7C/F8: a batch defers the write, so its rollback needs the pre-batch
+      // record (also for patches that only mark the batch dirty).
+      this.captureBatchRecord('host', id, host)
+      // H-1: a 400 for a refused write must not keep the patch in memory.
+      const previous = cloneRecord(host)
+      Object.assign(host, patch, { updatedAt: nowIso() })
+      try {
+        await this.save()
+      } catch (error) {
+        restoreRecord(host, previous)
+        throw error
+      }
+      return host
+    })
   }
 
   /** Ring of real device-level events shown by 查看最近日志 (newest last). */
@@ -1554,33 +1962,52 @@ export class RemoteStore {
   }
 
   async upsertWorkspace(input) {
-    const now = nowIso()
-    const id = input.id || randomId('ws')
-    const existing = this.workspace(id)
-    const record = {
-      ...(existing || {}),
-      ...input,
-      id,
-      name: String(input.name || existing?.name || '').trim(),
-      createdAt: existing?.createdAt || now,
-      updatedAt: now
-    }
-    // Spec S.1/S.2: a new record carries its display identity, and the default
-    // title is `<设备> · <目录名>` instead of the old derived `remote-<safeId>`.
-    // An upsert that passes a name keeps it (user titles are never rewritten).
-    const display = workspaceDisplayFields(this.host(record.hostId), record)
-    record.deviceName = display.deviceName
-    record.displayName = display.displayName
-    if (!record.name) record.name = display.displayName
-    if (existing) {
-      Object.assign(existing, record)
-      this.workspaceIndex.set(String(existing.id), existing)
-    } else {
-      this.state.workspaces.push(record)
-      this.workspaceIndex.set(String(record.id), record)
-    }
-    await this.save()
-    return record
+    return this.runExclusive(async () => {
+      const now = nowIso()
+      const id = input.id || randomId('ws')
+      const existing = this.workspace(id)
+      // H-1: same snapshot rule as upsertHost -- a refused write restores the
+      // record (or removes the new one) before the error reaches the route.
+      const previous = existing ? cloneRecord(existing) : null
+      const record = {
+        ...(existing || {}),
+        ...input,
+        id,
+        name: String(input.name || existing?.name || '').trim(),
+        createdAt: existing?.createdAt || now,
+        updatedAt: now
+      }
+      // Spec S.1/S.2: a new record carries its display identity, and the default
+      // title is `<设备> · <目录名>` instead of the old derived `remote-<safeId>`.
+      // An upsert that passes a name keeps it (user titles are never rewritten).
+      const display = workspaceDisplayFields(this.host(record.hostId), record)
+      record.deviceName = display.deviceName
+      record.displayName = display.displayName
+      if (!record.name) record.name = display.displayName
+      // W7C/F8: a batch defers the write; remember the pre-batch record so its
+      // refused flush can restore it (null = the record is new).
+      this.captureBatchRecord('workspace', id, existing)
+      try {
+        if (existing) {
+          Object.assign(existing, record)
+          this.workspaceIndex.set(String(existing.id), existing)
+        } else {
+          this.state.workspaces.push(record)
+          this.workspaceIndex.set(String(record.id), record)
+        }
+        await this.save()
+      } catch (error) {
+        if (existing) {
+          restoreRecord(existing, previous)
+          this.workspaceIndex.set(String(existing.id), existing)
+        } else {
+          this.state.workspaces = this.state.workspaces.filter((row) => row !== record)
+          this.workspaceIndex.delete(String(id))
+        }
+        throw error
+      }
+      return record
+    })
   }
 
   /**
@@ -1589,16 +2016,45 @@ export class RemoteStore {
    * reconcile pass does not write the whole file once per workspace.
    */
   async patchWorkspace(id, patch, { save = true } = {}) {
-    const record = this.workspace(id)
-    if (!record) return null
-    Object.assign(record, patch, { updatedAt: nowIso() })
-    if (save) await this.save()
-    return record
+    return this.runExclusive(async () => {
+      const record = this.workspace(id)
+      if (!record) return null
+      // W7C/F8: a batch defers the write; remember the pre-batch record for its
+      // rollback (also for `save: false`, whose only commit is the batch flush).
+      this.captureBatchRecord('workspace', id, record)
+      // H-1: deferring the write (`save: false`) has no failure to roll back; an
+      // immediate save that fails must leave the record exactly as it was.
+      const previous = save ? cloneRecord(record) : null
+      Object.assign(record, patch, { updatedAt: nowIso() })
+      if (save) {
+        try {
+          await this.save()
+        } catch (error) {
+          restoreRecord(record, previous)
+          throw error
+        }
+      }
+      return record
+    })
   }
 
   async removeWorkspace(id) {
-    this.state.workspaces = this.state.workspaces.filter((row) => row.id !== id)
-    this.workspaceIndex.delete(String(id))
-    await this.save()
+    return this.runExclusive(async () => {
+      // H-1: keep the list and the id index so a refused write can restore both.
+      const previousWorkspaces = this.state.workspaces
+      const previousIndex = new Map(this.workspaceIndex)
+      // W7C/F8: an array-shaped change also needs the whole-state snapshot for a
+      // batch rollback (the per-record snapshots cannot restore the list).
+      this.captureBatchState()
+      this.state.workspaces = this.state.workspaces.filter((row) => row.id !== id)
+      this.workspaceIndex.delete(String(id))
+      try {
+        await this.save()
+      } catch (error) {
+        this.state.workspaces = previousWorkspaces
+        this.workspaceIndex = previousIndex
+        throw error
+      }
+    })
   }
 }

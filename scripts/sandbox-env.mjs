@@ -26,8 +26,11 @@
 //   const restore = installEnv(sandbox)      // 之后一律用 sandbox.assertIsolated()
 //   const before = snapshotRealState(sandbox.realHome)
 //   ... 跑插件 / 假宿主 / loopback 环路 ...
-//   const check = verifyRealStateUnchanged(before, { jittery: ['state.json'] })
-//   // ok:true 时若 jitter:true，报告里必须带上 ignored —— 抖动例外不许静默
+//   const check = verifyRealStateUnchanged(before, {
+//     jittery: ['state.json'],        // 已知会被活实例重写的文件（stat 抖动）
+//     atomicWrites: ['state.json']    // 同上文件的原子写临时文件 state.json.<pid>.<ts>.tmp
+//   })
+//   // ok:true 时若 jitter:true，报告里必须带上 ignored/atomicTemps —— 抖动例外不许静默
 //   if (!check.ok) throw new Error(`真环境被改动: ${check.diffs.join(', ')}`)
 //   restore()                                // 或 sandbox.dispose() 代劳
 //   sandbox.dispose()                        // 删临时根；幂等
@@ -386,6 +389,36 @@ function isIgnored(path, ignore) {
   return false
 }
 
+/** 快照里的相对路径统一用 `/`；把调用方给的路径规整成同一形态。 */
+function normalizeRelPath(value) {
+  return value.split('\\').join('/').split(sep).join('/')
+}
+
+/** 路径列表选项（可见日志用）：非字符串、空串都丢掉，其余规整成 POSIX 相对路径。 */
+function normalizePaths(value) {
+  if (value === undefined || value === null) return []
+  const list = Array.isArray(value) ? value : [value]
+  return list.filter((item) => typeof item === 'string' && item.trim() !== '').map(normalizeRelPath)
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+/**
+ * 原子写临时文件的**精确形状**：`<name>.<pid>.<ts>.tmp`，`<name>` 只接受调用方显式
+ * 列进 `atomicWrites` 的相对路径。pid/时间戳必须是数字：`state.json.evil.tmp` 这类
+ * 名字匹配不上，仍按持久文件判红。
+ */
+function atomicTempMatchers(names) {
+  return names.map((name) => new RegExp(`^${escapeRegExp(name)}\\.\\d+\\.\\d+\\.tmp$`, 'u'))
+}
+
+function isAtomicTemp(path, matchers) {
+  for (const matcher of matchers) if (matcher.test(path)) return true
+  return false
+}
+
 /**
  * 从一条 diff 里取出它涉及的**相对路径**（`+ path` / `- path` / `~ path (…)`）。
  * 取不出路径的（`!` 快照读取失败、整个目录消失/被创建那类整体性 diff）→ `null`，
@@ -400,11 +433,13 @@ function diffPath(diff) {
 }
 
 /**
- * 取一次新快照并**严格**比对（只应用 `ignore` 的永久排除）。
+ * 取一次新快照并**严格**比对。`skip(path)` 是「本次比对里不看的相对路径」判据
+ * （永久 `ignore`、抖动名单、原子写临时文件形状都通过它传入；是否允许进入抖动
+ * 流程由调用方那层决定，这里绝不偷偷放宽）。
  * 返回 `{ diffs, target }`；`diffs` 为空 = 通过。语义与旧版 `verifyRealStateUnchanged`
  * 完全一致，抖动策略在调用方那层，绝不在这里偷偷放宽。
  */
-function compareRealState(before, ignore) {
+function compareRealState(before, skip) {
   const now = snapshotRealState(before.realHome)
   const diffs = []
 
@@ -416,7 +451,7 @@ function compareRealState(before, ignore) {
   }
   if (before.missing) {
     for (const entry of now.entries ?? []) {
-      if (!isIgnored(entry.path, ignore)) diffs.push(`+ ${entry.path}`)
+      if (!skip(entry.path)) diffs.push(`+ ${entry.path}`)
     }
     // 原来整个目录不存在、现在出现了：这本身就是改动，哪怕里面的路径都被 ignore 掉了。
     // 不能因为 diffs 恰好为空就报 ok —— 那会悄悄吞掉「沙箱测试顺手建了真目录」这种事故。
@@ -425,7 +460,7 @@ function compareRealState(before, ignore) {
   }
   if (now.missing) {
     for (const entry of before.entries ?? []) {
-      if (!isIgnored(entry.path, ignore)) diffs.push(`- ${entry.path}`)
+      if (!skip(entry.path)) diffs.push(`- ${entry.path}`)
     }
     if (diffs.length === 0 && !before.error) diffs.push('- 整个 .dsh/ssh-remote 目录消失了')
     return { diffs, target: now.target }
@@ -434,7 +469,7 @@ function compareRealState(before, ignore) {
   const beforeMap = new Map((before.entries ?? []).map((entry) => [entry.path, entry]))
   const nowMap = new Map((now.entries ?? []).map((entry) => [entry.path, entry]))
   for (const [path, entry] of nowMap) {
-    if (isIgnored(path, ignore)) continue
+    if (skip(path)) continue
     const old = beforeMap.get(path)
     if (!old) {
       diffs.push(`+ ${path}`)
@@ -449,7 +484,7 @@ function compareRealState(before, ignore) {
     if (entry.mtimeMs !== old.mtimeMs) diffs.push(`~ ${path} (mtime)`)
   }
   for (const path of beforeMap.keys()) {
-    if (isIgnored(path, ignore)) continue
+    if (skip(path)) continue
     if (!nowMap.has(path)) diffs.push(`- ${path}`)
   }
 
@@ -462,31 +497,41 @@ function compareRealState(before, ignore) {
  *
  * ## 严格优先 + 已知抖动的**显式例外**（不是通用白名单）
  *
- * 1. 先按最严口径比对：任何新增/消失/大小/mtime 差异都是 diff。
+ * 1. 先按最严口径比对：任何新增/消失/大小/mtime 差异都是 diff（只应用 `ignore` 的永久排除）。
  * 2. `ok:true` 就立刻返回（`jitter:false`；`ignored` 只含调用方显式给的 `ignore`）。
- * 3. 严格失败且给了 `jittery` 时，把 diff **逐条**归属到路径：只要还有**任何一条**落在
- *    名单外的 diff（新增、消失、其它文件变化、快照读取失败、整体性 diff），立即
- *    `ok:false`，并且 `diffs` 保留**全部**原始差异 —— 不许只报一部分。
- * 4. 只有当**全部** diff 都落在 `jittery` 名单内时，才重新取一次快照，并在排除这些
- *    文件的前提下**重新严格比对**（路径集合与其余每个文件的 size/mtime 都要对）。
- *    这次通过才 `ok:true`，且结果里**必定**带 `jitter:true` + `ignored`（实际生效的
- *    排除名单）+ 被忽略的原始 diff（`diffs`）与首次差异（`firstAttemptDiffs`）。
- *    第二次仍不过 → `ok:false`（`diffs` 是排除后的真实剩余差异，`jitter:true` 仍可见）。
+ * 3. 严格失败且给了 `jittery`/`atomicWrites` 时，把 diff **逐条**归属到路径：只要还有
+ *    **任何一条**落在名单外的 diff（新增、消失、其它文件变化、快照读取失败、整体性 diff），
+ *    立即 `ok:false`，并且 `diffs` 保留**全部**原始差异 —— 不许只报一部分。
+ * 4. 只有当**全部** diff 都落在名单内时，才重新取一次快照，并在排除这些文件的前提下
+ *    **重新严格比对**（路径集合与其余每个文件的 size/mtime 都要对）。这次通过才
+ *    `ok:true`，且结果里**必定**带 `jitter:true` + `ignored`（实际生效的排除名单）+
+ *    `atomicTemps`（按原子写临时文件形状被排除的实际路径）+ 被忽略的原始 diff（`diffs`）
+ *    与首次差异（`firstAttemptDiffs`）。第二次仍不过 → `ok:false`（`diffs` 是排除后的
+ *    真实剩余差异，`jitter:true` 仍可见）。
  *
  * 为什么要有 3/4：这台开发机上有一个**活的 DSH 实例**每约 5 秒重写真
  * `~/.dsh/ssh-remote/state.json`（内容是连接健康计数），它和沙箱动作无关，物理上没
- * 办法让本进程看不见这次重写。但「共享环境抖动」是**唯一**允许的例外，而且每次生效都
- * 必须在结果里显式出现 —— 调用方**必须**把 `jitter`/`ignored` 打进报告，不许吞掉。
+ * 办法让本进程看不见这次重写。写盘是「`state.json.<pid>.<ts>.tmp` → rename」的原子写，
+ * 系统 I/O 负载高时（全量套件并发、Windows 扫描/索引短暂锁住 rename）临时文件会从
+ * 「几乎瞬时」变成可见上百毫秒；逐项快照恰好撞进这个窗口就会看到名单外的 `+`/`-` 临时
+ * 文件。这就是 `atomicWrites` 存在的唯一理由：它只豁免**显式列出文件**的
+ * `<file>.<数字 pid>.<数字时间戳>.tmp` 形状，`state.json.evil.tmp` 这种非该形状的名字
+ * 仍按持久文件判红。但「共享环境抖动」是**唯一**允许的例外，而且每次生效都必须在结果里
+ * 显式出现 —— 调用方**必须**把 `jitter`/`ignored`/`atomicTemps` 打进报告，不许吞掉。
  * 名单外的任何变化都是真失败（沙箱泄漏的第一现场），立即红。
  *
  * @param {object} before `snapshotRealState()` 的返回值
- * @param {{ ignore?: string|string[], jittery?: string|string[] }} [options]
+ * @param {{ ignore?: string|string[], jittery?: string|string[], atomicWrites?: string|string[] }} [options]
  *   `ignore`：**永久**排除的**相对路径**（前缀匹配），沿用旧语义（与本测试无关的环境性
  *   写入），不参与下面的抖动流程。
  *   `jittery`：**已知会抖**的**相对路径**（前缀匹配）。不会一上来就忽略：只有「差异
  *   全部落在名单内」才排除重比。名字刻意不叫 `ignore`，避免和「永久忽略」混淆。
+ *   `atomicWrites`：**已知由活实例原子写**的**相对路径**列表；只额外豁免这些文件的
+ *   `<file>.<pid>.<ts>.tmp` 临时兄弟文件（pid 与时间戳都必须是数字）。与 `jittery`
+ *   一样只在「全部差异都属于已知抖动」时生效，不参与永久 ignore。
  * @returns {{ ok: boolean, diffs: string[], realHome: string, target: string,
- *   ignored: string[], jitter: boolean, firstAttemptDiffs?: string[], jitterDiffs?: string[] }}
+ *   ignored: string[], jitter: boolean, atomicTemps: string[],
+ *   firstAttemptDiffs?: string[], jitterDiffs?: string[], atomicTempDiffs?: string[] }}
  *   diffs 前缀：`+` 新增、`-` 消失、`~` 变化（大小或 mtime）、`!` 快照读取失败。
  *   `jitter:true` 且 `ok:true` 时 `diffs` 是**被忽略的原始条目**（供诊断，不是失败原因）；
  *   `jitter:false` 且 `ok:false` 时 `diffs` 就是失败原因。
@@ -497,9 +542,14 @@ export function verifyRealStateUnchanged(before, options = {}) {
   }
   const ignore = normalizeIgnore(options.ignore)
   const jittery = normalizeIgnore(options.jittery)
+  const atomicWrites = normalizePaths(options.atomicWrites)
+  const atomicMatchers = atomicTempMatchers(atomicWrites)
+  const atomicTokens = atomicWrites.map((name) => `${name}.<pid>.<ts>.tmp`)
+  const skipPermanent = (path) => isIgnored(path, ignore)
+  const skipKnownJitter = (path) => isIgnored(path, jittery) || isAtomicTemp(path, atomicMatchers)
 
-  // 1) 严格优先：一律先按最严口径比。过了就是过了，连 jittery 都不看。
-  const first = compareRealState(before, ignore)
+  // 1) 严格优先：一律先按最严口径比（永久 ignore 除外）。过了就是过了，连 jittery 都不看。
+  const first = compareRealState(before, skipPermanent)
   if (first.diffs.length === 0) {
     return {
       ok: true,
@@ -507,7 +557,8 @@ export function verifyRealStateUnchanged(before, options = {}) {
       realHome: before.realHome,
       target: first.target,
       ignored: ignore,
-      jitter: false
+      jitter: false,
+      atomicTemps: []
     }
   }
   const failed = {
@@ -516,31 +567,36 @@ export function verifyRealStateUnchanged(before, options = {}) {
     realHome: before.realHome,
     target: first.target,
     ignored: ignore,
-    jitter: false
+    jitter: false,
+    atomicTemps: []
   }
-  if (jittery.length === 0) return failed
+  if (jittery.length === 0 && atomicWrites.length === 0) return failed
 
   // 3) 逐条归属。名单外只要有一条，就保留**全部**原始 diff 失败。
   const jitterDiffs = []
+  const atomicTempDiffs = []
   const otherDiffs = []
   for (const diff of first.diffs) {
     const path = diffPath(diff)
     if (path !== null && isIgnored(path, jittery)) jitterDiffs.push(diff)
+    else if (path !== null && isAtomicTemp(path, atomicMatchers)) atomicTempDiffs.push(diff)
     else otherDiffs.push(diff)
   }
-  if (otherDiffs.length > 0) return { ...failed, jitterDiffs }
+  const atomicTemps = atomicTempDiffs.map(diffPath).filter((path) => path !== null)
+  if (otherDiffs.length > 0) return { ...failed, jitterDiffs, atomicTempDiffs, atomicTemps }
 
   // 4) 差异全部落在名单内：排除它们，重新取快照，其余全部严格重比。
-  const effective = [...new Set([...ignore, ...jittery])]
-  const second = compareRealState(before, effective)
+  const effective = [...new Set([...ignore, ...jittery, ...atomicTokens])]
+  const second = compareRealState(before, (path) => skipPermanent(path) || skipKnownJitter(path))
   if (second.diffs.length === 0) {
     return {
       ok: true,
-      diffs: jitterDiffs,
+      diffs: [...jitterDiffs, ...atomicTempDiffs],
       realHome: before.realHome,
       target: second.target,
       ignored: effective,
       jitter: true,
+      atomicTemps,
       firstAttemptDiffs: first.diffs
     }
   }
@@ -551,6 +607,7 @@ export function verifyRealStateUnchanged(before, options = {}) {
     target: second.target,
     ignored: effective,
     jitter: true,
+    atomicTemps,
     firstAttemptDiffs: first.diffs
   }
 }

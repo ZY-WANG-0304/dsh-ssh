@@ -503,7 +503,9 @@ function transfersModule(options = {}) {
 
 test('i18n-02: 12 的 isEnglishUi 是语言来源，84/83 用它且带拆分包文档语言退路', () => {
   assert.match(LANG_PART, /function isEnglishUi\(\) \{/u)
-  assert.match(LANG_PART, /return LANG === 'en'/u)
+  // W7c U-06: the answer is resolved at call time (explicit choice → DSH host
+  // UI language → navigator.language), not read from a load-time constant.
+  assert.match(LANG_PART, /return currentLang\(\) === 'en'/u)
   for (const source of [TRANSFERS, FILES]) {
     assert.match(source, /typeof isEnglishUi === 'function'/u)
   }

@@ -1,6 +1,6 @@
 // part: 80-local-browser -- local folder browser fallback (80 verbatim)
 // 本机目录选择器（Host 没有系统目录选择器时的兜底）。逐字来自聚合
-// lib/client/80-local-folder-browser.js；依赖 45 的 browserPathIntent /
+// 80-local-folder-browser.js；依赖 45 的 browserPathIntent /
 // pathPlatformOf / useBackendPlatform、20 的 api、25 的 errorMessage、15 的 Icon。
 // ---- verbatim copy below ----
     // ── Local folder browser (fallback when the Host has no OS chooser) ─────

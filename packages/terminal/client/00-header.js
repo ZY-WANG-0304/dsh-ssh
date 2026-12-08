@@ -25,10 +25,15 @@ window.__ModuleLoader__.load({
     // Same tolerant loader the aggregate client uses (35-ui-primitives): never
     // destructure at module top level and never import component CSS. A missing
     // primitives module must cost atoms only, not the whole terminal package.
+    //
+    // "Available" means the three atoms exist and can be rendered, NOT that they
+    // are plain functions: DSH 0.2.2-rc.5 exports Button/Input as forwardRef
+    // objects, and React.createElement renders those. Requiring
+    // typeof === 'function' wrongly forced the fallback controls.
     function loadDshPrimitives(load) {
       try {
         const ui = load('@deepseek-ai/dsh-client-ui-primitives')
-        if (!ui || typeof ui.Button !== 'function' || typeof ui.Input !== 'function' || typeof ui.Modal !== 'function') return null
+        if (!ui || ui.Button == null || ui.Input == null || ui.Modal == null) return null
         return ui
       } catch (error) {
         return null

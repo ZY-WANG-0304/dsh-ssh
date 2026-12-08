@@ -1,7 +1,7 @@
 // part: 15-atoms -- files UI atoms lifted verbatim from the aggregate 35/62 parts
 //
-// 这些组件是从聚合客户端的 lib/client/35-ui-primitives.js（35）与
-// lib/client/62-remote-browser.js（62）逐字抠出来的，不是重写：每块文本与源文件
+// 这些组件是从聚合客户端的 35-ui-primitives.js（35）与
+// 62-remote-browser.js（62）逐字抠出来的，不是重写：每块文本与源文件
 // 完全相同，构建时由 stripCodeIndent 统一去缩进。改任何一行都要回聚合源同步，
 // test/files-client-static.test.mjs 会逐块做 includes 校验，手改直接变红。
 //
@@ -93,7 +93,7 @@
         name: props.name,
         value: props.value
       }
-      if (DshUI && typeof DshUI.Button === 'function') {
+      if (DshUI && DshUI.Button != null) {
         return h(DshUI.Button, {
           ...common,
           ...passthrough,
@@ -121,7 +121,7 @@
         'aria-controls': props['aria-controls'],
         'aria-haspopup': props['aria-haspopup']
       }
-      if (DshUI && typeof DshUI.Button === 'function') {
+      if (DshUI && DshUI.Button != null) {
         return h(DshUI.Button, {
           type: 'button',
           variant: props.kind === 'danger' ? 'primary' : 'toolbar',
@@ -199,7 +199,7 @@
         onFocus: props.onFocus,
         onKeyUp: props.onKeyUp
       }
-      if (DshUI && typeof DshUI.Input === 'function') {
+      if (DshUI && DshUI.Input != null) {
         return h(DshUI.Input, {
           ...passthrough,
           type: props.type || 'text',
@@ -268,24 +268,49 @@
     function ModalFallback(props) {
       const cardRef = useRef(null)
       const restoreRef = useRef(null)
-      // UI-A11Y-12 (fallback lane only): move focus into the card, keep Tab
-      // inside it, and hand focus back to the opener when the dialog closes.
-      useEffect(() => {
-        if (props.open === false) return undefined
+      const wasOpenRef = useRef(false)
+      const open = props.open !== false
+      // The opener has to be sampled during render, not in the effect: React runs
+      // a child's `autoFocus` in the commit phase, so by the time passive effects
+      // fire the focused element is already inside the dialog. An effect recorded
+      // that field as "previous focus" and afterwards handed focus back to a node
+      // that unmounts with the card, which is why the browser dropped it to
+      // <body> (w7a U-03 B). Render still sees the trigger button.
+      if (open && !wasOpenRef.current) {
         restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+      }
+      wasOpenRef.current = open
+      // UI-A11Y-12 + U-03 (fallback lane only): move focus to the dialog's
+      // intended first stop, keep Tab inside it, and hand focus back to the
+      // opener when the dialog closes. Priority: explicit `[autofocus]` /
+      // `[data-autofocus]` marker, then a field React already auto-focused during
+      // commit (leave it alone — focusing the close button here also overrode the
+      // danger-confirm "取消" autoFocus), then the first focusable control, then
+      // the card itself.
+      useEffect(() => {
+        if (!open) return undefined
         const card = cardRef.current
         if (card && typeof card.querySelector === 'function') {
-          const marked = card.querySelector('[data-autofocus="true"]')
-          const fallbackTarget = card.querySelector('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[href],[tabindex]')
-          const target = marked || fallbackTarget || card
-          if (target && typeof target.focus === 'function') target.focus()
+          const marked = card.querySelector('[autofocus]') || card.querySelector('[data-autofocus="true"]')
+          const active = typeof document === 'undefined' ? null : document.activeElement
+          const inside = Boolean(active && typeof card.contains === 'function' && card.contains(active))
+          if (marked && typeof marked.focus === 'function') {
+            marked.focus()
+          } else if (!inside) {
+            const fallbackTarget = card.querySelector('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[href],[tabindex]')
+            const target = fallbackTarget || card
+            if (target && typeof target.focus === 'function') target.focus()
+          }
         }
         return () => {
           const previous = restoreRef.current
           restoreRef.current = null
-          if (previous && typeof previous.focus === 'function') previous.focus()
+          // A detached opener (e.g. the row that opened a delete confirm can be
+          // removed by the action) must not swallow the restore; focus() on it is
+          // a no-op anyway, but skip it explicitly so the state stays honest.
+          if (previous && typeof previous.focus === 'function' && previous.isConnected !== false) previous.focus()
         }
-      }, [props.open])
+      }, [open])
       useEffect(() => {
         const onKey = (event) => {
           if (event.key === 'Escape' && props.onClose) {
