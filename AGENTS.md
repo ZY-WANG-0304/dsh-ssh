@@ -1,6 +1,6 @@
 # dsh-ssh 仓库工作规则（AGENTS.md）
 
-本文件是**永久规则**，适用于本仓库所有 agent、所有版本。功能契约基线（0.5.0）的详细内容在 `docs/0.5.0-spec.md`（A–Q 章），当前预发布版本（`0.6.0-next.6`）的迭代增量见同一文件 §0.7/附录 B 与 `docs/0.6.0-plan.md`、`docs/0.6.0-acceptance.md`；本文件管“怎么做”，规格管“做什么”。多插件拆分边界见 `docs/plugin-architecture.md`。
+本文件是**永久规则**，适用于本仓库所有 agent、所有版本。功能契约基线（0.5.0）的详细内容在 `docs/0.5.0-spec.md`（A–Q 章），当前版本（`0.6.0` 正式版）的迭代增量见同一文件 §0.7/附录 B 与 `docs/0.6.0-plan.md`、`docs/0.6.0-acceptance.md`；本文件管“怎么做”，规格管“做什么”。多插件拆分边界见 `docs/plugin-architecture.md`。
 
 > 仓库根 = `dsh-ssh-remote/`。workspace 根 = 它的上一级（`D:\deepseek workspace\dsh-ssh`）。命令默认在仓库根执行。
 
@@ -129,7 +129,7 @@ dsh-ssh-remote/
 
 ## 9. 当前版本契约
 
-- 功能契约基线仍是 0.5.0：字段、路由、文件编号、owner、验收以 `docs/0.5.0-spec.md` 为准；`package.json` 当前版本是预发布 `0.6.0-next.6`，0.6.0 迭代只加向后兼容的特化/优化，增量记录在同一文件 §0.7 与附录 B。
+- 功能契约基线仍是 0.5.0：字段、路由、文件编号、owner、验收以 `docs/0.5.0-spec.md` 为准；`package.json` 当前版本是 `0.6.0`（正式版），0.6.0 迭代只加向后兼容的特化/优化，增量记录在同一文件 §0.7 与附录 B。
 - 不做清单与已否决项在 `docs/BACKLOG.md`；不要把 BACKLOG 里的东西偷偷塞进 0.5.0。
 - 规格与代码冲突时：规格优先；但若规格本身矛盾/不可实现，停下来问 root，由 root 改规格并通知所有受影响 agent。
 - 0.5.x 稳定化（2026-11-26 批准）以 `docs/0.5.0-spec.md` §R–W 与 `analysis/0.5.0-baseline/baseline.md` 为准；任务板 M1–M6 优先于本节的旧“不要改”清单。

@@ -11,7 +11,7 @@
 
 A long-running dsh lives on the remote machine; the local app only picks folders, chats and shows state. Quit the local app and the remote agent keeps working — terminals, files and port forwards all stay inside the local dsh.
 
-> **0.6.0-next.6 is publicly published on npm's `next` channel (confirmed by root on 2026-12-04)**: it updates remote workspace sidebar icons by device type (cloud for SSH, monitor for WSL, box for Docker) while leaving local folder icons unchanged, with regression coverage for isolation and cleanup. npm `next` is 0.6.0-next.6, installable with `npm i -g @looooong/dsh-ssh@next`; the default `latest` remains 0.4.1. 0.6.0-next.3 / next.4 / next.5 were never published. Real-host SSH disconnect/recovery and soak acceptance are still outstanding, so this remains a prerelease, not a GA release.
+> **This release is the `0.6.0` GA release (2026-12-12)**: it contains all iterative work after `0.6.0-next.6` (Wave 1–7e). The current GA release is `0.6.0`, and the default `npm i -g @looooong/dsh-ssh` installs exactly that. The older `0.4.1` notes are kept for history and are no longer the current default. Real-host SSH disconnect/recovery, the 8-hour soak, and real-profile activation of the split packages are still unverified; those known gaps do not change with this release.
 >
 > For DeepSeek Harness Desktop 0.2.x (local Node ≥ 22). The remote dsh version follows the one installed locally; you do not pick a version per host.
 > Repository `dsh-ssh`, npm package `@looooong/dsh-ssh` (the plugin ID matches the package name).
@@ -127,14 +127,14 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **Note**: the default npm command above still installs `latest` (0.4.1), not a prerelease. 0.6.0-next.6 is publicly published on `next` and includes the remote-device sidebar icon fix; next.3 / next.4 / next.5 were never published. To try the prerelease, explicitly select `next`:
+> **Note**: the default npm command above installs `latest`, and the current GA release is `0.6.0` — the default `npm i -g @looooong/dsh-ssh` installs exactly that. The older `0.4.1` notes are kept for history and are no longer the current default. Only pick the earlier prerelease on the legacy `next` channel explicitly:
 
 ```bash
 npm i -g @looooong/dsh-ssh@next
 dsh-ssh-install --profile desktop
 ```
 
-> `next` remains a prerelease, not a GA release; real-host SSH disconnect/recovery and soak acceptance are still outstanding.
+> The `next` channel holds the older prerelease, which is behind the GA release; use the default install for the GA release. Real-host SSH disconnect/recovery and soak acceptance are still outstanding.
 
 Then **fully quit and restart** DeepSeek Harness (quit the process, not the window). An "SSH Remote" panel in the sidebar means it loaded. The installer only edits the profile manifest and a node_modules link; it never touches a remote server.
 
@@ -258,7 +258,7 @@ That npm package belongs to someone else. This project is `@looooong/dsh-ssh`, a
 - Text editing is capped at 10 MB and preview at 256 KiB; anything larger is download-only. The local editor is SSH-only;
 - The terminal needs a POSIX shell on the remote, and `-R` forwarding needs `AllowTcpForwarding` in sshd;
 - Port forwards bind loopback only and never `0.0.0.0`;
-- Real-host 30-second network-drop and 8-hour soak acceptance are unfinished; 0.6.0-next.6 remains a prerelease, not a GA release. Root confirmed npm `next` is 0.6.0-next.6 and can be explicitly installed; the default `latest` remains 0.4.1, and next.3 / next.4 / next.5 were never published. The historical stage success and direct E403 remain on record; the actual source of public publication is still unconfirmed. Public availability does not establish that direct OIDC is fixed or will work in future, and does not establish user approval.
+- Real-host 30-second network-drop and 8-hour soak acceptance are unfinished, and the split packages have no real-profile activation acceptance yet (B-45/B-49/B-63). The current GA release is `0.6.0`, and the default `npm i -g @looooong/dsh-ssh` installs exactly that; those unverified items do not change with this release. The older `0.4.1` notes are kept for history and are no longer the current default.
 
 ---
 

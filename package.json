@@ -1,6 +1,6 @@
 {
   "name": "@looooong/dsh-ssh",
-  "version": "0.6.0-next.6",
+  "version": "0.6.0",
   "description": "Remote workspaces for DeepSeek Harness: deploy and supervise a persistent dsh runtime on an SSH host, WSL distribution or Docker container, project it into the native workspace list, and use it from the local app: chat, terminal, files and port forwarding.",
   "license": "MIT",
   "author": "longguanhong0755",

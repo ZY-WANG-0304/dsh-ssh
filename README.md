@@ -11,7 +11,7 @@
 
 在远程机器上跑一个常驻的 dsh，本机只负责选目录、聊天、看状态。关掉本机 dsh，远程的 agent 和正在生成的回答继续跑；终端、文件、端口转发都在本机 dsh 里用。
 
-> **0.6.0-next.6 已公开发布到 npm 的 `next` 频道（2026-12-04 root 核对）**：本版改进侧栏远程工作区图标，SSH 显示云朵、WSL 显示器、Docker 盒子；本地工作区文件夹图标不变，并有回归测试覆盖图标隔离与清理。npm `next` 为 0.6.0-next.6，可用 `npm i -g @looooong/dsh-ssh@next` 安装；默认 `latest` 仍为 0.4.1。0.6.0-next.3 / next.4 / next.5 均未发布。SSH 真机断网恢复与长跑验收仍未完成，因此这仍是预发布，不是正式版。
+> **本版为 `0.6.0` 正式版（2026-12-12）**：包含 `0.6.0-next.6` 之后的全部迭代工作（Wave 1–7e）。当前正式版是 `0.6.0`，默认 `npm i -g @looooong/dsh-ssh` 安装的就是它。旧的 `0.4.1` 说明按历史保留，不再是当前默认。SSH 真机断网恢复与 8 小时长跑、拆分包真实 profile 激活仍未验收，这些已知未验证项不因本次发版改变。
 >
 > 适用 DeepSeek Harness Desktop 0.2.x（本机 Node ≥ 22）。远端 dsh 版本跟随你本机已装的那一个，不需要单独挑版本。
 >
@@ -128,14 +128,14 @@ npm i -g @looooong/dsh-ssh
 dsh-ssh-install --profile desktop
 ```
 
-> **注意**：上面的默认 npm 安装方式仍安装 `latest`（0.4.1），不自动切到预发布。0.6.0-next.6 已公开发布至 `next`，含侧栏远程设备图标修复；next.3 / next.4 / next.5 均未发布。要试用预发布，请显式选择 `next`：
+> **注意**：上面的默认 npm 安装方式装的是 `latest`，当前正式版 `0.6.0`，默认 `npm i -g @looooong/dsh-ssh` 安装的就是它。旧的 `0.4.1` 说明按历史保留，不再是当前默认。想装之前那个预发布版本，才需要显式指定历史通道 `next`：
 
 ```bash
 npm i -g @looooong/dsh-ssh@next
 dsh-ssh-install --profile desktop
 ```
 
-> `next` 仍是预发布，不是正式版；SSH 真机断网恢复与长跑验收仍待完成。
+> `next` 频道里是旧的预发布版本，比正式版旧；正式版用默认安装即可。SSH 真机断网恢复与长跑验收仍待完成。
 
 装完**完全退出并重启** DeepSeek Harness（不是关窗口，是退出进程），侧边栏出现「SSH 远程」即成功。插件只改 profile 清单和 node_modules 链接，不碰任何远程服务器。
 
@@ -259,7 +259,7 @@ dsh-ssh-install --profile desktop
 - 文本编辑上限 10 MB，预览上限 256 KiB，超过只能下载；本机编辑器只对 SSH 设备开放；
 - 终端需要远端是 POSIX shell 环境，`-R` 转发需要 sshd 允许 `AllowTcpForwarding`；
 - 端口转发只绑定回环地址，不监听 `0.0.0.0`；
-- 真机 30 秒断网与 8 小时长跑验收还没完成，0.6.0-next.6 仍是预发布，不是正式版。root 已确认 npm `next` 为 0.6.0-next.6，可显式安装；默认 `latest` 仍为 0.4.1，next.3 / next.4 / next.5 均未发布。历史 stage 成功与 direct E403 均保留，实际公开发布来源仍待核对；公开可用不证明 direct OIDC 已修复或未来可用，也不推断用户已审批。
+- 真机 30 秒断网与 8 小时长跑验收还没完成，拆分包也还没有真实 profile 激活验收（B-45/B-49/B-63）。当前正式版是 `0.6.0`，默认 `npm i -g @looooong/dsh-ssh` 安装的就是它；这些未验证项不因本次发版改变。旧的 `0.4.1` 说明按历史保留，不再是当前默认。
 
 ---
 
