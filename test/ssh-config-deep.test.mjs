@@ -20,6 +20,7 @@ import {
   normalizeKeyPath,
   parseConfigDirective,
   parseConfigText,
+  parseProxyJump,
   parseSshConfig,
   splitConfigWords,
   stripConfigComment,
@@ -277,12 +278,14 @@ Include extra.d/*.conf
   const plain = parsed.aliases.find((row) => row.alias === 'plain')
   assert.equal(plain.supported, true, 'ProxyJump none is a direct connection')
   const jumpy = parsed.aliases.find((row) => row.alias === 'jumpy')
-  assert.equal(jumpy.supported, false)
-  assert.match(jumpy.reason, /ProxyJump/u)
+  assert.equal(jumpy.supported, true, 'ProxyJump imports: each hop becomes a device and the line points at the last one')
+  assert.equal(jumpy.reason, '')
+  assert.equal(jumpy.proxyJump, 'bastion.example')
   const proxied = parsed.aliases.find((row) => row.alias === 'proxied')
   assert.match(proxied.reason, /ProxyCommand/u)
   const both = parsed.aliases.find((row) => row.alias === 'both')
-  assert.equal(both.unsupportedKind, 'proxy-jump+proxy-command')
+  assert.equal(both.unsupportedKind, 'proxy-command')
+  assert.match(both.reason, /ProxyCommand/u)
   // Match options are ignored; a Host line after the block starts a new block.
   assert.equal(parsed.aliases.find((row) => row.alias === 'after-match').user, '')
 
@@ -440,6 +443,9 @@ Host gamma
 Host jumpy
   HostName jump.example
   ProxyJump bastion.example
+Host proxied
+  HostName proxied.example
+  ProxyCommand ssh -W %h:%p bastion
 Host delta
   HostName delta.example
 `,
@@ -484,8 +490,8 @@ test('computeAliasStatus: imported / address-changed / duplicate / unsupported /
   assert.match(status.beta.reason, /同步/u)
   assert.equal(status.gamma.status, DUPLICATE, 'a route on another device has the same address+user')
   assert.match(status.gamma.reason, /可能重复/u)
-  assert.equal(status.jumpy.status, UNSUPPORTED)
-  assert.match(status.jumpy.reason, /ProxyJump/u)
+  assert.equal(status.jumpy.status, IMPORTABLE, 'ProxyJump is importable now; ProxyCommand is the unsupported one')
+  assert.equal(status.jumpy.reason, '')
   assert.equal(status.delta.status, IMPORTABLE)
 
   // Recompute against a changed address: same sourceAlias, different host.
@@ -563,15 +569,20 @@ test('registerSshConfigRoutes registers POST only unless includeRead is set', ()
 // POST /ssh-remote/ssh-config/apply
 // ---------------------------------------------------------------------------
 
-async function applyEnv(t, { hosts = [], osUser = 'tester', storeHook } = {}) {
-  const { root, home } = await statusFixture(t)
+async function applyEnv(t, { hosts = [], osUser = 'tester', storeHook, config } = {}) {
+  // `config` replaces the shared fixture when a case needs its own Host blocks.
+  const root = config === undefined ? null : await fixture(t, { '.ssh/config': config })
+  const { root: fixtureRoot, home } = root === null
+    ? await statusFixture(t)
+    : { root, home: join(root, '.ssh') }
+  const dir = root === null ? fixtureRoot : root
   // `hosts` may be a builder so a saved device can point at this fixture's
   // IdentityFile paths (status comparison is path-sensitive).
   const store = fakeStore(typeof hosts === 'function' ? hosts(home) : hosts)
   if (storeHook) await storeHook(store)
   const harness = routeHarness()
-  registerSshConfigRoutes({ route: harness.route, store, homeDir: root, osUser })
-  return { root, home, store, harness, apply: (body) => call(harness.routes, '/ssh-remote/ssh-config/apply', postRequest(body)) }
+  registerSshConfigRoutes({ route: harness.route, store, homeDir: dir, osUser })
+  return { root: dir, home, store, harness, apply: (body) => call(harness.routes, '/ssh-remote/ssh-config/apply', postRequest(body)) }
 }
 
 function appliedHost(store, alias) {
@@ -621,7 +632,7 @@ test('apply add: creates devices with spec fields, no passwords, then skips idem
   assert.equal(env.store.hosts.length, 3, 'a second apply never creates a second device')
 })
 
-test('apply add: address-changed and unsupported aliases are skipped, not imported', async (t) => {
+test('apply add: address-changed and ProxyCommand aliases are skipped, not imported', async (t) => {
   const env = await applyEnv(t, {
     hosts: (home) => [
       savedHost({
@@ -632,14 +643,107 @@ test('apply add: address-changed and unsupported aliases are skipped, not import
       })
     ]
   })
-  const out = await env.apply({ mode: 'add', aliases: ['beta', 'jumpy'] })
+  const out = await env.apply({ mode: 'add', aliases: ['beta', 'proxied'] })
   assert.deepEqual(out.body.added, [])
   assert.deepEqual(out.body.updated, [])
   assert.deepEqual(out.body.skipped, [
     { alias: 'beta', reason: ADDRESS_CHANGED },
-    { alias: 'jumpy', reason: UNSUPPORTED }
+    { alias: 'proxied', reason: UNSUPPORTED }
   ])
   assert.equal(env.store.host('hb').host, 'old.example', 'add mode never touches an existing address')
+})
+
+test('parseProxyJump: none/empty, alias names, user@host:port, IPv6 and hop order', () => {
+  assert.deepEqual(parseProxyJump(''), [])
+  assert.deepEqual(parseProxyJump('none'), [])
+  assert.deepEqual(parseProxyJump(' NONE '), [])
+  assert.deepEqual(parseProxyJump('bastion'), [{ user: '', host: 'bastion', port: 0 }])
+  assert.deepEqual(parseProxyJump('root@10.0.0.5:2222'), [{ user: 'root', host: '10.0.0.5', port: 2222 }])
+  assert.deepEqual(parseProxyJump('a,b@h:22'), [
+    { user: '', host: 'a', port: 0 },
+    { user: 'b', host: 'h', port: 22 }
+  ])
+  assert.deepEqual(parseProxyJump('[::1]:2200'), [{ user: '', host: '::1', port: 2200 }])
+  assert.deepEqual(parseProxyJump('a, ,b'), [
+    { user: '', host: 'a', port: 0 },
+    { user: '', host: 'b', port: 0 }
+  ])
+})
+
+test('apply add: a ProxyJump alias imports its hop as a device and points the line at it', async (t) => {
+  const env = await applyEnv(t, {
+    config: `Host bastion
+  HostName 10.0.0.5
+  User jump
+  IdentityFile id_jump
+Host target
+  HostName 10.0.0.9
+  ProxyJump bastion
+`
+  })
+  const out = await env.apply({ mode: 'add', aliases: ['target'] })
+  assert.deepEqual(out.body.added.map((row) => row.alias), ['target'])
+  assert.equal(env.store.hosts.length, 2, 'the hop becomes a device of its own')
+  const bastion = appliedHost(env.store, 'bastion')
+  const target = appliedHost(env.store, 'target')
+  assert.equal(bastion.host, '10.0.0.5')
+  assert.equal(bastion.username, 'jump')
+  assert.equal(bastion.auth.kind, 'password', 'the IdentityFile does not exist here, so the user fills the password in')
+  assert.equal(target.host, '10.0.0.9')
+  assert.deepEqual(target.routes[0].via, { deviceId: bastion.id })
+  assert.equal(bastion.routes[0].via, undefined, 'the first hop dials directly')
+})
+
+test('apply add: a multi-hop ProxyJump chain links the hops in connect order', async (t) => {
+  const env = await applyEnv(t, {
+    config: `Host j1
+  HostName 10.0.0.1
+Host j2
+  HostName 10.0.0.2
+Host target
+  HostName 10.0.0.3
+  ProxyJump j1,j2
+`
+  })
+  const out = await env.apply({ mode: 'add', aliases: ['target'] })
+  assert.deepEqual(out.body.added.map((row) => row.alias), ['target'])
+  const j1 = appliedHost(env.store, 'j1')
+  const j2 = appliedHost(env.store, 'j2')
+  const target = appliedHost(env.store, 'target')
+  assert.deepEqual(j2.routes[0].via, { deviceId: j1.id })
+  assert.deepEqual(target.routes[0].via, { deviceId: j2.id })
+  assert.equal(j1.routes[0].via, undefined)
+})
+
+test('apply add: a chain past the transport depth cap is skipped with a readable reason', async (t) => {
+  const env = await applyEnv(t, {
+    config: `Host target
+  HostName 10.0.0.9
+  ProxyJump a,b,c,d
+`
+  })
+  const out = await env.apply({ mode: 'add', aliases: ['target'] })
+  assert.deepEqual(out.body.added, [])
+  assert.equal(out.body.skipped.length, 1)
+  assert.match(out.body.skipped[0].reason, /超过 3 跳/u)
+  assert.equal(env.store.hosts.length, 0, 'nothing half-created')
+})
+
+test('apply add: a ProxyCommand hop blocks the import instead of building a dead device', async (t) => {
+  const env = await applyEnv(t, {
+    config: `Host pc
+  HostName 10.0.0.4
+  ProxyCommand ssh -W %h:%p bastion
+Host target
+  HostName 10.0.0.6
+  ProxyJump pc
+`
+  })
+  const out = await env.apply({ mode: 'add', aliases: ['target'] })
+  assert.deepEqual(out.body.added, [])
+  assert.equal(out.body.skipped.length, 1)
+  assert.match(out.body.skipped[0].reason, /不支持/u)
+  assert.equal(appliedHost(env.store, 'target'), undefined)
 })
 
 test('apply sync: updates only address/user/key, keeps name/password/other lines', async (t) => {
@@ -711,10 +815,10 @@ test('apply sync: no aliases processes every actionable row (importable/address-
   })
   const out = await env.apply({ mode: 'sync' })
   assert.equal(out.status, 200)
-  assert.deepEqual(out.body.added.map((row) => row.alias).sort(), ['delta', 'gamma'])
+  assert.deepEqual(out.body.added.map((row) => row.alias).sort(), ['delta', 'gamma', 'jumpy'])
   assert.deepEqual(out.body.updated.map((row) => row.alias), ['beta'])
   // Without an explicit alias list only actionable rows are attempted, so the
-  // already-imported and unsupported rows are not reported as skipped.
+  // already-imported and ProxyCommand rows are not reported as skipped.
   assert.deepEqual(out.body.skipped, [])
   assert.deepEqual(out.body.errors, [])
 })
